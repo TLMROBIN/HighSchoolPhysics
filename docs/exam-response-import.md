@@ -17,6 +17,8 @@
 
 复用已认证的 `POST /api/learning/answers`。用稳定 `request_key` 首次请求获取 `preview_token`，再次提交相同内容及 `confirm:true,preview_token` 保存。重复确认不重复写入；已发布的首次作答不能覆盖。
 
+考试创建后发现同范围内新转入学生时，管理员可先用现有 `POST /api/admin/import-student` 建立统一身份托管的本地学生档案，再通过已认证的 `POST /api/learning/participant-add` 提交 `assessment_id,student_id` 纳入考试。接口仅允许考试范围内的本校在校学生，新增动作写入审计记录；已经参试的学生重复请求保持幂等。完成名单调整后再预览作答导入。
+
 ```json
 {
   "assessment_id": "assess-…",

@@ -950,6 +950,60 @@ def confirm_missing_students(repo, user, p):
         conn.rollback(); raise
 
 
+def add_assessment_participant(repo, user, p):
+    """Add an active, same-school student from the assessment's class scope."""
+    conn = repo.conn
+    conn.commit()
+    conn.execute("begin immediate")
+    try:
+        a = assessment(repo, user, p["assessment_id"])
+        if a["grading_status"] == "published":
+            raise StateConflict("已发布的考试不能更改参试名单")
+        student_id = str(p.get("student_id") or "").strip()
+        if not student_id:
+            raise InvalidRequest("请选择要加入考试的学生")
+        student = conn.execute(
+            "select id,display_name,class_id,status,school_id,role from users where id=?",
+            (student_id,),
+        ).fetchone()
+        if (not student or student["school_id"] != user["school_id"]
+                or student["role"] != "student" or student["status"] != "active"):
+            raise InvalidRequest("学生账号不存在、未启用或不属于本校")
+        scope = loads(a.get("scope_json"), {})
+        class_ids = set(scope.get("class_ids", [])) | {a["class_id"]}
+        if not student["class_id"] or student["class_id"] not in class_ids:
+            raise InvalidRequest("学生所在班级不在本次考试范围内")
+        existing = conn.execute(
+            "select status from assessment_participants where assessment_id=? and student_id=?",
+            (a["id"], student_id),
+        ).fetchone()
+        if existing:
+            if existing["status"] == "present":
+                conn.rollback()
+                return {"message": "%s已在本次考试名单中" % student["display_name"], "added": False}
+            raise StateConflict("学生已有参试状态，请先核对名单")
+        if conn.execute(
+            "select 1 from student_responses where assessment_id=? and student_id=?",
+            (a["id"], student_id),
+        ).fetchone():
+            raise StateConflict("学生已有作答记录，不能重复加入参试名单")
+        conn.execute(
+            "insert into assessment_participants(assessment_id,student_id,status) values(?,?,'present')",
+            (a["id"], student_id),
+        )
+        _audit(conn, user, "assessment_participant_added", a["id"], {
+            "student_id": student_id,
+            "display_name": student["display_name"],
+            "class_id": student["class_id"],
+            "status": "present",
+        })
+        conn.commit()
+        return {"message": "%s已加入本次考试" % student["display_name"], "added": True}
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def review_batch(repo, user, p):
     records = p.get("records")
     if not isinstance(records,list) or not 1 <= len(records) <= 200 or any(not isinstance(r,dict) for r in records):

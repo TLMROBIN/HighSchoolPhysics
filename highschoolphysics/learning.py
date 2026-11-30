@@ -276,6 +276,8 @@ def api(repo,user,action,p,base_path=""):
         return response_workflow.confirm_missing_student(repo,user,p)
     if action=='unmatched-cards':
         return response_workflow.unmatched_cards(repo,user,p)
+    if action=='participant-add':
+        return response_workflow.add_assessment_participant(repo,user,p)
     if action in ('scan-upload','scan-status'):
         from .response_scans import api as scan_api
         return scan_api(repo,user,action,p)

@@ -183,6 +183,24 @@ class ResponseWorkflowTests(unittest.TestCase):
         with self.assertRaises(StateConflict):
             learning.api(self.repo,self.admin,'missing-student',dict(assessment_id=self.a,student_id='stu-1002',status='present'))
 
+    def test_add_assessment_participant_is_scoped_and_audited(self):
+        student_id=self.repo.import_student(self.admin['id'],'transfer14','转入学生','2024111422','class-physics-1','sso-managed')
+        payload=dict(assessment_id=self.a,student_id=student_id)
+        result=learning.api(self.repo,self.admin,'participant-add',payload)
+        self.assertTrue(result['added'])
+        self.assertEqual(self.c.execute('select status from assessment_participants where assessment_id=? and student_id=?',(self.a,student_id)).fetchone()[0],'present')
+        event=self.c.execute("select * from audit_events where action='assessment_participant_added' and resource_id=?",(self.a,)).fetchone()
+        self.assertEqual(event['actor_id'],self.admin['id'])
+        self.assertEqual(json.loads(event['detail_json'])['student_id'],student_id)
+        self.assertFalse(learning.api(self.repo,self.admin,'participant-add',payload)['added'])
+        self.assertEqual(self.c.execute("select count(*) from audit_events where action='assessment_participant_added' and resource_id=?",(self.a,)).fetchone()[0],1)
+        seed_other_class(self.c)
+        outside_id=self.repo.import_student(self.admin['id'],'outside14','范围外学生','outside','class-physics-2','sso-managed')
+        with self.assertRaises(InvalidRequest):
+            learning.api(self.repo,self.admin,'participant-add',dict(assessment_id=self.a,student_id=outside_id))
+        with self.assertRaises(PermissionDenied):
+            learning.api(self.repo,self.student,'participant-add',payload)
+
     def test_non_submission_does_not_bypass_pending_review(self):
         self.c.execute("update assessment_participants set status='present' where assessment_id=? and student_id='stu-1002'",(self.a,));self.c.commit()
         self.save(self.payload('E'))
