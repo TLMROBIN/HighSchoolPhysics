@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -180,6 +181,33 @@ def _norm_ts(value):
     return str(value or '').replace(' ', 'T')[:19]
 
 
+def _coerce_int_correct(item):
+    if isinstance(item, dict) and isinstance(item.get('correct'), str) and item['correct'].strip().lstrip('-').isdigit():
+        item['correct'] = int(item['correct'].strip())
+
+
+def _parse_diagnosis_json(content):
+    from .llm import _response_json, LLMProviderError
+    try:
+        return _response_json(content)
+    except LLMProviderError as exc:
+        text = ''.join(part.get('text', '') for part in content if isinstance(part, dict)) if isinstance(content, list) else content
+        if not isinstance(text, str):
+            raise
+        text = text.strip()
+        fenced = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', text, flags=re.IGNORECASE | re.DOTALL)
+        if fenced:
+            text = fenced.group(1)
+        repaired = re.sub(r'\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})', r'\\\\', text)
+        try:
+            value = json.loads(repaired)
+        except json.JSONDecodeError:
+            raise exc
+        if not isinstance(value, dict):
+            raise exc
+        return value
+
+
 def _normalize_generated_card(raw_card):
     if not isinstance(raw_card, dict):
         return raw_card
@@ -189,10 +217,14 @@ def _normalize_generated_card(raw_card):
             steps = steps[:6]
             raw_card['steps'] = steps
         for s in steps:
-            if isinstance(s, dict) and s.get('stage') in _STAGE_ALIASES:
-                s['stage'] = _STAGE_ALIASES[s['stage']]
+            if isinstance(s, dict):
+                _coerce_int_correct(s)
+                if s.get('stage') in _STAGE_ALIASES:
+                    s['stage'] = _STAGE_ALIASES[s['stage']]
     adaptive = raw_card.get('adaptive')
     if isinstance(adaptive, dict) and isinstance(adaptive.get('actions'), list):
+        if not isinstance(adaptive.get('version'), str) or not adaptive['version'].strip():
+            adaptive['version'] = 'adaptive-v1'
         actions = adaptive['actions']
         if len(actions) > 6:
             actions = actions[:6]
@@ -200,6 +232,9 @@ def _normalize_generated_card(raw_card):
         for i, a in enumerate(actions):
             if not isinstance(a, dict):
                 continue
+            _coerce_int_correct(a)
+            for k in ('foundation', 'practice', 'verify'):
+                _coerce_int_correct(a.get(k))
             if a.get('kind') == 'execution':
                 a['kind'] = 'calculation'
             parents = a.get('prerequisites')
@@ -209,6 +244,17 @@ def _normalize_generated_card(raw_card):
                     if type(p) is int and 0 <= p < i and p not in cleaned:
                         cleaned.append(p)
                 a['prerequisites'] = cleaned
+        for k in ('foundation', 'practice', 'verify'):
+            _coerce_int_correct(adaptive.get(k))
+            if not isinstance(adaptive.get(k), dict):
+                fallback = next((a[k] for a in actions if isinstance(a, dict) and isinstance(a.get(k), dict)), None)
+                if fallback is not None:
+                    adaptive[k] = dict(fallback)
+        if isinstance(adaptive.get('practice'), dict) and isinstance(adaptive.get('verify'), dict):
+            if adaptive['practice'].get('prompt') == adaptive['verify'].get('prompt'):
+                alt = next((a['verify'] for a in actions if isinstance(a, dict) and isinstance(a.get('verify'), dict) and a['verify'].get('prompt') != adaptive['practice'].get('prompt')), None)
+                if alt is not None:
+                    adaptive['verify'] = dict(alt)
     return raw_card
 
 
@@ -404,7 +450,7 @@ def generate(repo,cfg,data):
         with request.urlopen(req,timeout=120) as response:
             raw=response.read(512*1024+1)
         if len(raw)>512*1024:raise ValueError('oversize')
-        output=json.loads(raw);card=validate_card(_normalize_generated_card(_response_json(output['choices'][0]['message']['content'])))
+        output=json.loads(raw);card=validate_card(_normalize_generated_card(_parse_diagnosis_json(output['choices'][0]['message']['content'])))
         if 'adaptive' not in card or any(any(k not in a for k in ('foundation','practice','verify')) for a in card['adaptive']['actions']):raise InvalidRequest('模型未提供逐动作分支诊断内容')
     except Exception as exc:
         # Use only local messages: upstream bodies may contain credentials or data.
@@ -420,7 +466,10 @@ def generate(repo,cfg,data):
         elif isinstance(exc, (TimeoutError, URLError)):
             code='diagnosis_network_error'
             message='连接诊断模型服务失败或超时，请稍后重试'
-        repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,outcome='failed',error_category=code,detail={'message':message})
+        detail={'message':message}
+        if isinstance(exc, (InvalidRequest, LLMProviderError)):
+            detail['reason']=str(exc)
+        repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,outcome='failed',error_category=code,detail=detail)
         raise LLMProviderError(code,message) from exc
     usage=output.get('usage',{})
     repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,outcome='success',input_units=usage.get('prompt_tokens',0),output_units=usage.get('completion_tokens',0),detail={'message':'诊断结构校验通过'})

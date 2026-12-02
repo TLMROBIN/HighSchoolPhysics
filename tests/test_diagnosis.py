@@ -206,3 +206,26 @@ class DiagnosisTests(unittest.TestCase):
         html=diagnosis.admin_panel(self.repo,self.admin)
         self.assertIn('最近失败原因：诊断模型服务返回 HTTP 403',html)
         self.assertNotIn('secret-test',html)
+
+    def test_generate_repairs_unescaped_latex_and_missing_top_adaptive_fields(self):
+        from tests.test_diagnosis_adaptive import sample
+        diagnosis.save_config(self.repo,self.admin,dict(baseurl='https://api.example.com/v1',model='deepseek-v4-flash',apikey='secret-test'))
+        cfg=diagnosis.provider(self.c,self.admin['school_id'])
+        raw_card=copy.deepcopy(card())
+        raw_card['steps'][0]['prompt']=r'已知摩擦因数 \mu 与速度 \sqrt{2gh}'
+        raw_ad=copy.deepcopy(sample())
+        del raw_ad['foundation']
+        del raw_ad['practice']
+        del raw_ad['verify']
+        raw_card['adaptive']=raw_ad
+        with self.assertRaises(InvalidRequest):
+            diagnosis.validate_card(copy.deepcopy(raw_card))
+        raw_json=json.dumps(raw_card,ensure_ascii=False).replace(r'\\mu',r'\mu').replace(r'\\sqrt',r'\sqrt')
+        response=unittest.mock.MagicMock()
+        response.__enter__.return_value.read.return_value=json.dumps({'choices':[{'message':{'content':raw_json}}],'usage':{'prompt_tokens':10,'completion_tokens':20}}).encode()
+        with patch.object(diagnosis.request,'urlopen',return_value=response):
+            cleaned=diagnosis.generate(self.repo,cfg,{'stem':'test'})
+        self.assertIn(r'\mu',cleaned['steps'][0]['prompt'])
+        self.assertEqual(raw_ad['actions'][0]['foundation'],cleaned['adaptive']['foundation'])
+        self.assertEqual(raw_ad['actions'][0]['practice'],cleaned['adaptive']['practice'])
+        self.assertEqual(raw_ad['actions'][0]['verify'],cleaned['adaptive']['verify'])
