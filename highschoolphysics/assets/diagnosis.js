@@ -5,14 +5,25 @@
   const corrections={forgot:'这一步的知识当时不记得了',never_understood:'这一步的概念一直没理解清楚',not_recalled:'知识记得，但没想到用在这里',missed:'漏看或忽略了关键条件',untranslated:'读到了条件，但不懂它的物理含义',model_unrecognized:'条件理解了，但没认出物理模型',chain_broken:'相关规律都知道，但步骤接不起来',formula_misused:'公式适用、对象或列式不对',arithmetic:'计算、符号或单位出错',unchecked:'结果检查没有发现问题',ran_out:'当时时间不够',not_reached:'当时没做到',omitted:'会做，但漏答了',unsure:'还无法确定'};
   const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   document.querySelectorAll('[data-diagnosis-wrong]').forEach(panel=>{
-    const body=panel.querySelector('[data-diagnosis-body]'),target=panel.querySelector('[data-diagnosis-target]');let state=null,busy=false,generation=0;
+    const body=panel.querySelector('[data-diagnosis-body]'),target=panel.querySelector('[data-diagnosis-target]');let state=null,busy=false,generation=0,pollTimer=null,pollAttempts=0;
+    function clearPoll(){if(pollTimer){clearTimeout(pollTimer);pollTimer=null;}}
     const requestedTarget=new URLSearchParams(location.search).get('diagnosis_question');
     if(requestedTarget&&[...target.options].some(option=>option.value===requestedTarget))target.value=requestedTarget;
     async function call(action,p={}){const r=await fetch('api/learning/diagnosis-'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({protocol_version:3,wrong_id:panel.dataset.diagnosisWrong,question_id:target.value,...p})}),d=await r.json();if(!r.ok||!d.ok)throw new Error(d.error?.message||d.message||'操作失败，请重试');return d.result;}
     function event(name,p={}){return perform('event',{session_id:state.session_id,cursor:state.cursor,event:name,request_key:key(),...p});}
+    function renderUnavailable(result){
+      clearPoll();
+      body.innerHTML=`<p>${esc(result.message)}</p><button type="button" class="secondary" data-diagnosis-refresh>重新检查</button>`;
+      if((result.job_status==='queued'||result.job_status==='running')&&panel.open&&pollAttempts<12){
+        const gen=generation;
+        pollTimer=setTimeout(()=>{pollTimer=null;if(panel.open&&gen===generation){pollAttempts++;load(true);}},5000);
+      }
+    }
     function choose(result){
+      clearPoll();
       state=result.state;
-      if(!result.available){body.innerHTML='<p>'+esc(result.message)+'</p>';return;}
+      if(!result.available){renderUnavailable(result);return;}
+      pollAttempts=0;
       const report=state?.self_report||'unsure',checked=state?.checked_count||0;
       body.innerHTML=`<form data-diagnosis-start><p>选择这次怎样找卡点。全程只需点选，不影响正常重做。</p><label>回想最初做这道题时，最接近你的情况<select name="self_report" ${checked?'disabled':''}>${Object.entries(reports).map(([k,v])=>`<option value="${k}" ${k===report?'selected':''}>${v}</option>`).join('')}</select></label><div class="diagnosis-actions"><button name="mode" value="quick">粗略诊断</button><button name="mode" value="deep" class="secondary">精细诊断</button></div><p class="diagnosis-note">粗略：围绕一处困难做少量检查，保留待排查原因；精细：发现受阻动作后，追问前置理解与新应用，找到线索即可停止。</p></form>${state?`<p class="diagnosis-note">已有${state.mode==='quick'?'粗略':'精细'}诊断记录${checked?'，已检查 '+checked+' 个环节；选择另一方式会保留已有选择':''}。</p><button class="secondary" data-diagnosis-resume>${state.status==='active'?'继续已有诊断':'查看已有结果'}</button>`:''}`;
     }
@@ -39,8 +50,10 @@
       body.innerHTML=html;
     }
     function render(result){
+      clearPoll();
       state=result.state;
-      if(!result.available){body.innerHTML='<p>'+esc(result.message)+'</p>';return;}
+      if(!result.available){renderUnavailable(result);return;}
+      pollAttempts=0;
       if(!state){choose(result);return;}
       if(state.protocol_version===3){renderAdaptive();return;}
       const modern=state.protocol_version===2;
@@ -73,11 +86,12 @@
       if(state.assisted)html+='<p class="diagnosis-note">本次已有提示或讲解，今天接着重做会记为学习练习；之后独立复习再验证掌握。</p>';
       body.innerHTML=html;
     }
-    async function perform(action,p){if(busy)return;busy=true;target.disabled=true;body.querySelectorAll('button').forEach(b=>b.disabled=true);try{render(await call(action,p));}catch(error){let out=body.querySelector('[data-diagnosis-error]');if(!out){out=document.createElement('p');out.dataset.diagnosisError='';out.setAttribute('role','alert');body.append(out);}out.textContent=error.message;body.querySelectorAll('button').forEach(b=>b.disabled=false);}finally{busy=false;target.disabled=false;}}
+    async function perform(action,p){clearPoll();if(busy)return;busy=true;target.disabled=true;body.querySelectorAll('button').forEach(b=>b.disabled=true);try{render(await call(action,p));}catch(error){let out=body.querySelector('[data-diagnosis-error]');if(!out){out=document.createElement('p');out.dataset.diagnosisError='';out.setAttribute('role','alert');body.append(out);}out.textContent=error.message;body.querySelectorAll('button').forEach(b=>b.disabled=false);}finally{busy=false;target.disabled=false;}}
     body.addEventListener('submit',e=>{e.preventDefault();const f=e.target;if(f.matches('[data-adaptive-answer]')){event(f.dataset.adaptiveAnswer,{answer:Number(f.elements.answer.value)});}else if(f.matches('[data-diagnosis-start]')){const p={mode:e.submitter.value,self_report:f.elements.self_report.value};if(state?.protocol_version>=2)event('select-mode',p);else if(state){if(p.mode==='deep'&&state.mode==='quick')event('deepen');else render({available:true,state});}else perform('start',p);}else if(f.matches('[data-diagnosis-answer]'))event('answer',{answer:Number(f.elements.answer.value)});else if(f.matches('[data-diagnosis-locate]'))event('locate',{reason:f.elements.reason.value});else if(f.matches('[data-diagnosis-revise]'))event('revise',{reason:f.elements.reason.value});});
-    body.addEventListener('click',e=>{if(e.target.closest('[data-diagnosis-resume]')){render({available:true,state});return;}const b=e.target.closest('[data-diagnosis-event],[data-diagnosis-confirm]');if(b)event(b.dataset.diagnosisEvent||'finish',{confirmation:b.dataset.diagnosisConfirm||''});});
-    async function load(){const current=++generation;body.textContent='正在读取诊断…';try{const r=await call('state');if(current===generation){if(location.hash==='#diagnosis'&&r.state)render(r);else choose(r);}}catch(error){if(current===generation)body.textContent=error.message;}}
-    target.addEventListener('change',()=>{if(panel.open)load();});
+    body.addEventListener('click',e=>{if(e.target.closest('[data-diagnosis-refresh]')){pollAttempts=0;load();return;}if(e.target.closest('[data-diagnosis-resume]')){render({available:true,state});return;}const b=e.target.closest('[data-diagnosis-event],[data-diagnosis-confirm]');if(b)event(b.dataset.diagnosisEvent||'finish',{confirmation:b.dataset.diagnosisConfirm||''});});
+    async function load(silent=false){clearPoll();const current=++generation;if(!silent){pollAttempts=0;body.textContent='正在读取诊断…';}try{const r=await call('state');if(current===generation){if(location.hash==='#diagnosis'&&r.state)render(r);else choose(r);}}catch(error){if(current===generation)body.textContent=error.message;}}
+    target.addEventListener('change',()=>{clearPoll();pollAttempts=0;if(panel.open)load();});
+    panel.addEventListener('toggle',()=>{clearPoll();pollAttempts=0;if(!panel.open)return;});
     panel.addEventListener('toggle',()=>{if(panel.open)load();});
     // Following a learning-map suggestion explicitly opens this read-only view.
     if(location.hash==='#diagnosis' && panel===document.querySelector('[data-diagnosis-wrong]')){

@@ -127,3 +127,82 @@ class DiagnosisTests(unittest.TestCase):
             with patch.object(diagnosis,'generate',side_effect=RuntimeError('fail')):
                 for _ in range(12):diagnosis.run_once(path)
             self.assertFalse(c.execute('select 1 from diagnostic_jobs where attempts>3').fetchone());c.close()
+
+    def test_generate_disables_deepseek_thinking_and_normalizes_aliases(self):
+        from tests.test_diagnosis_adaptive import sample
+        diagnosis.save_config(self.repo,self.admin,dict(baseurl='https://api.example.com/v1',model='deepseek-v4-flash',apikey='secret-test'))
+        cfg=diagnosis.provider(self.c,self.admin['school_id'])
+        raw_card=copy.deepcopy(card())
+        raw_card['steps'][0]['stage']='check'
+        raw_ad=copy.deepcopy(sample())
+        raw_ad['actions'][0]['kind']='execution'
+        raw_ad['actions'][0]['prerequisites']=[0,2]
+        raw_card['adaptive']=raw_ad
+        with self.assertRaises(InvalidRequest):
+            diagnosis.validate_card(copy.deepcopy(raw_card))
+        response=unittest.mock.MagicMock()
+        response.__enter__.return_value.read.return_value=json.dumps({'choices':[{'message':{'content':json.dumps(raw_card)}}],'usage':{'prompt_tokens':10,'completion_tokens':20}}).encode()
+        with patch.object(diagnosis.request,'urlopen',return_value=response) as call:
+            cleaned=diagnosis.generate(self.repo,cfg,{'stem':'test'})
+        sent=json.loads(call.call_args[0][0].data)
+        self.assertEqual({'type':'disabled'},sent['thinking'])
+        self.assertEqual({'type':'json_object'},sent['response_format'])
+        self.assertEqual('execution',cleaned['steps'][0]['stage'])
+        self.assertEqual('calculation',cleaned['adaptive']['actions'][0]['kind'])
+        self.assertEqual([],cleaned['adaptive']['actions'][0]['prerequisites'])
+
+    def test_unavailable_state_reports_job_status_and_requeues_after_config_update(self):
+        with patch.object(diagnosis,'question_input',return_value={'stem':'new revision'}):
+            r_wait=self.api('state')
+            self.assertFalse(r_wait['available'])
+            self.assertEqual('waiting_config',r_wait['job_status'])
+            self.assertIn('尚未配置',r_wait['message'])
+            diagnosis.save_config(self.repo,self.admin,dict(baseurl='https://api.example.com/v1',model='deepseek-v4-flash',apikey='secret-test'))
+            r_queued=self.api('state')
+            self.assertEqual('queued',r_queued['job_status'])
+            self.assertIn('自动刷新',r_queued['message'])
+            job=self.c.execute("select id,status,error_code from diagnostic_jobs where question_id=? and status='queued'",(self.w['question_id'],)).fetchone()
+            self.assertEqual('student_requested',job['error_code'])
+            self.c.execute("update diagnostic_jobs set status='failed',attempts=3,error_code='diagnosis_http_403',updated_at='2020-01-01T00:00:00+00:00' where id=?",(job['id'],))
+            self.c.commit()
+            self.c.execute("update provider_configs set updated_at='2019-01-01 00:00:00' where id=(select id from provider_configs where provider_kind='diagnosis' and enabled=1)")
+            self.c.commit()
+            r_failed=self.api('state')
+            self.assertEqual('failed',r_failed['job_status'])
+            self.assertIn('未能生成',r_failed['message'])
+            self.c.execute("update provider_configs set updated_at='2099-01-01 00:00:00' where id=(select id from provider_configs where provider_kind='diagnosis' and enabled=1)")
+            self.c.commit()
+            r_requeued=self.api('state')
+            self.assertEqual('queued',r_requeued['job_status'])
+
+    def test_worker_prioritizes_student_requested_and_skips_redundant_reconcile(self):
+        with tempfile.TemporaryDirectory() as root:
+            path=str(Path(root)/'db.sqlite');c=connect(path);initialize_database(c);seed_demo_data(c);r=PhysicsRepository(c)
+            r.resolve_review_item('user-teacher-li','resp-1001-q2','C','核对')
+            r.grade_assessment('user-teacher-li','assess-week-1',publish=True)
+            user=dict(c.execute("select * from users where role='admin' limit 1").fetchone())
+            diagnosis.save_config(r,user,dict(baseurl='https://api.example.com/v1',model='deepseek-v4-flash',apikey='secret-test'))
+            other_q=c.execute("select id from questions where id<>'q-newton-2' limit 1").fetchone()[0]
+            c.execute("update diagnostic_jobs set updated_at='2020-01-01T00:00:00+00:00'")
+            c.execute("update diagnostic_jobs set error_code='student_requested',updated_at='2099-01-01T00:00:00+00:00' where question_id=?",(other_q,))
+            c.commit()
+            from highschoolphysics.llm import LLMProviderError
+            with patch.object(diagnosis,'generate',side_effect=LLMProviderError('diagnosis_http_403','forbidden')):
+                res=diagnosis.run_once(path)
+            job=c.execute('select question_id,error_code from diagnostic_jobs where id=?',(res['diagnostic_job_id'],)).fetchone()
+            self.assertEqual(other_q,job['question_id'])
+            self.assertEqual('diagnosis_http_403',job['error_code'])
+            with patch.object(diagnosis,'reconcile',side_effect=AssertionError('should not reconcile when watermark unchanged')):
+                with patch.object(diagnosis,'generate',return_value=card()):
+                    diagnosis.run_once(path)
+            c.close()
+
+    def test_admin_panel_surfaces_latest_diagnosis_failure_without_secret(self):
+        diagnosis.save_config(self.repo,self.admin,dict(baseurl='https://api.example.com/v1',model='deepseek-v4-flash',apikey='secret-test'))
+        cfg=diagnosis.provider(self.c,self.admin['school_id'])
+        self.c.execute("update diagnostic_jobs set status='failed',attempts=3")
+        self.repo.record_provider_usage(self.admin['id'],cfg['id'],'diagnosis',diagnosis.PROMPT_VERSION,outcome='failed',error_category='diagnosis_http_403',detail={'message':'诊断模型服务返回 HTTP 403：API Key 无权调用此模型'})
+        self.c.commit()
+        html=diagnosis.admin_panel(self.repo,self.admin)
+        self.assertIn('最近失败原因：诊断模型服务返回 HTTP 403',html)
+        self.assertNotIn('secret-test',html)
