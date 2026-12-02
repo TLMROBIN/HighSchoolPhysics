@@ -7,7 +7,7 @@
  if(wrongFilters){
   const storageKey='hsp-wrong-filters:'+location.pathname+':'+wrongFilters.dataset.rememberWrongFilters;
   const url=new URL(location.href);
-  const fields=['search','knowledge','ability','literacy','cause','type','level'];
+  const fields=['search','knowledge','ability','literacy','cause','weak_knowledge','type','level'];
   const selected=new URLSearchParams();
   for(const field of fields){
    const value=url.searchParams.get(field);
@@ -44,6 +44,74 @@
    }catch(err){status.textContent='保存未确认：'+err.message+'。请刷新后核对。';}
    finally{busy=false;buttons.forEach(b=>b.disabled=false);}
   });
+ });
+ const weakCatalog=(()=>{const el=document.querySelector('[data-weak-knowledge-catalog]');if(!el)return[];try{return JSON.parse(el.textContent||'[]');}catch{return[];}})();
+ const escHtml=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const parseJsonList=raw=>{try{const v=JSON.parse(raw||'[]');return Array.isArray(v)?v:[];}catch{return[];}};
+ const renderWeakList=panel=>{
+  const list=panel.querySelector('[data-weak-knowledge-list]');if(!list)return;
+  const search=panel.querySelector('[data-weak-knowledge-search]');
+  const term=(search?.value||'').trim().toLowerCase();
+  const selected=new Set(parseJsonList(panel.dataset.selectedIds));
+  const matched=weakCatalog.filter(t=>!term||t.name.toLowerCase().includes(term)||t.path.toLowerCase().includes(term)||(t.aliases||'').toLowerCase().includes(term));
+  if(!matched.length){list.innerHTML='<p class="weak-knowledge-list-empty">没有找到匹配的知识点标签。</p>';return;}
+  const shown=matched.slice(0,80);
+  const groups=[];const byBook=new Map();
+  for(const t of shown){if(!byBook.has(t.book)){const g={book:t.book,items:[]};byBook.set(t.book,g);groups.push(g);}byBook.get(t.book).items.push(t);}
+  let html=`<p class="weak-knowledge-list-count">共匹配 ${matched.length} 个知识点${matched.length>shown.length?'（仅显示前 '+shown.length+' 个，可继续输入关键词缩小范围）':''}</p>`;
+  for(const g of groups){
+   html+=`<div class="weak-knowledge-group"><p class="weak-knowledge-group-title">${escHtml(g.book)}</p><div class="weak-knowledge-group-items">`+g.items.map(t=>{
+    const pressed=selected.has(t.id)?'true':'false';
+    const sub=t.chapter&&t.chapter!==t.name?`<small>${escHtml(t.chapter)}</small>`:'';
+    return `<button type="button" class="weak-knowledge-chip weak-knowledge-item" data-tag-id="${escHtml(t.id)}" aria-pressed="${pressed}" title="${escHtml(t.path)}"><span class="weak-knowledge-check" aria-hidden="true">✓</span><span>${escHtml(t.name)}${sub}</span></button>`;
+   }).join('')+'</div></div>';
+  }
+  list.innerHTML=html;
+ };
+ const syncWeakChips=(panel,tags,selectedIds)=>{
+  const box=panel.querySelector('[data-weak-knowledge-chips]');if(!box)return;
+  const selected=new Set(selectedIds);
+  for(const tag of tags){
+   if(box.querySelector(`[data-tag-id="${CSS.escape(tag.id)}"]`))continue;
+   const btn=document.createElement('button');
+   btn.type='button';btn.className='weak-knowledge-chip';btn.dataset.tagId=tag.id;
+   btn.setAttribute('aria-pressed','true');btn.title=tag.path_text||tag.name;
+   btn.innerHTML=`<span class="weak-knowledge-check" aria-hidden="true">✓</span><span>${escHtml(tag.name)}</span>`;
+   box.append(btn);
+  }
+  if(box.querySelector('[data-tag-id]')){const empty=box.querySelector('[data-weak-knowledge-empty]');if(empty)empty.remove();}
+  panel.querySelectorAll('[data-tag-id]').forEach(btn=>btn.setAttribute('aria-pressed',String(selected.has(btn.dataset.tagId))));
+ };
+ document.addEventListener('toggle',e=>{
+  const picker=e.target.closest('[data-weak-knowledge-picker]');if(!picker||!picker.open)return;
+  const panel=picker.closest('[data-weak-knowledge]');if(panel)renderWeakList(panel);
+ },true);
+ document.addEventListener('input',e=>{
+  const search=e.target.closest('[data-weak-knowledge-search]');if(!search)return;
+  const panel=search.closest('[data-weak-knowledge]');if(panel)renderWeakList(panel);
+ });
+ document.addEventListener('keydown',e=>{
+  const search=e.target.closest('[data-weak-knowledge-search]');
+  if(search&&e.key==='Enter'&&!e.isComposing)e.preventDefault();
+ });
+ document.addEventListener('click',async e=>{
+  const button=e.target.closest('[data-weak-knowledge] [data-tag-id]');if(!button)return;
+  const panel=button.closest('[data-weak-knowledge]');if(!panel||panel.dataset.busy==='1')return;
+  const status=panel.querySelector('[role=status]'),tagId=button.dataset.tagId;
+  const selected=parseJsonList(panel.dataset.selectedIds);
+  let nextIds=selected.includes(tagId)?selected.filter(x=>x!==tagId):[...selected,tagId];
+  if(nextIds.length>20){status.textContent='每道题最多标记 20 个薄弱知识点。';return;}
+  panel.dataset.busy='1';
+  panel.querySelectorAll('[data-tag-id]').forEach(b=>b.disabled=true);
+  status.textContent='正在保存…';
+  try{
+   const d=await request('weak-knowledge',{wrong_id:panel.dataset.weakKnowledge,scope_key:panel.dataset.scopeKey,revision:Number(panel.dataset.revision),tag_ids:nextIds,request_key:key()});
+   panel.dataset.revision=d.revision;
+   panel.dataset.selectedIds=JSON.stringify(d.tag_ids||[]);
+   syncWeakChips(panel,d.tags||[],d.tag_ids||[]);
+   status.textContent=(d.tags&&d.tags.length)?'已标记薄弱知识点：'+d.tags.map(t=>t.name).join('、'):'已取消所有薄弱知识点标记';
+  }catch(err){status.textContent='保存未确认：'+err.message+'。请刷新后核对。';}
+  finally{delete panel.dataset.busy;panel.querySelectorAll('[data-tag-id]').forEach(b=>b.disabled=false);}
  });
  const compactFilters=matchMedia('(max-width:1100px)');
  const viewportHeight=()=>document.documentElement.style.setProperty('--student-viewport-height',Math.min(innerHeight,globalThis.visualViewport?.height||innerHeight)+'px');

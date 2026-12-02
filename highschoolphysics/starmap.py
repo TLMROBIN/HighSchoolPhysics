@@ -16,7 +16,7 @@ from urllib.parse import quote
 from .errors import InvalidRequest, PermissionDenied
 from .repository import loads
 
-ASSET_VERSION = '20261031-starmap-v1'
+ASSET_VERSION = '20261202-weak-knowledge-v1'
 WINDOWS = (('all', '全部测评'), ('90', '最近90天'), ('30', '最近30天'))
 
 
@@ -143,11 +143,29 @@ def build(repo, user, params=None):
             first.setdefault((r['student_id'], key), (r['id'], r['snapshot_id'], r['outcome']))
 
     wrong_by_response = {}
+    active_wrong_ids = set()
     if user['role'] == 'student' and viewed:
         wrong_by_response = {r['response_id']: r['id'] for r in c.execute(
             'select id,response_id from wrong_questions where school_id=? and student_id=? and is_active=1 '
             'and id not in (select wrong_id from student_mastered_wrongs where student_id=?)',
             (school, viewed, viewed)) if r['response_id']}
+        active_wrong_ids.update(wrong_by_response.values())
+        active_wrong_ids.update(
+            r[0] for r in c.execute(
+                'select w.id from student_personal_wrongs w join student_bank_trials t on t.id=w.trial_id '
+                'where w.student_id=? and t.school_id=? '
+                'and w.id not in (select wrong_id from student_mastered_wrongs where student_id=?)',
+                (viewed, school, viewed),
+            )
+        )
+
+    from .weak_knowledge import summary_for_starmap
+    self_weak = {
+        k: v for k, v in summary_for_starmap(
+            c, school, peers, viewed, cutoff=cutoff,
+            active_wrong_ids=active_wrong_ids, audience=user['role']
+        ).items() if k in ids
+    }
 
     tally = defaultdict(lambda: [0, 0])
     for (sid, key), (_, snap_id, outcome) in first.items():
@@ -194,7 +212,7 @@ def build(repo, user, params=None):
                 class_size=len(peers), class_name=class_name, classes=classes, class_id=class_id,
                 students=[dict(id=k, name=v.get('display_name') or '', no=v.get('student_no') or '')
                           for k, v in peers.items()] if user['role'] != 'student' else [],
-                viewed=viewed or '', window=window,
+                viewed=viewed or '', window=window, self_weak=self_weak,
                 assessments=len({questions[r[0]]['title'] for r in records}))
 
 
@@ -248,7 +266,7 @@ def page(repo, user, params=None):
             '<label><input type="checkbox" data-layer="cotest" checked><i class="line cotest"></i>知识关联</label>'
             '<label><input type="checkbox" data-layer="ability" checked><i class="line ability"></i>能力关联</label></div>'
             '<div class="starmap-overlay starmap-legend"><div><span><i class="dot weak"></i>薄弱</span><span><i class="dot shaky"></i>待巩固</span>'
-            '<span><i class="dot solid"></i>掌握较好</span><span><i class="dot none"></i>题目不足/未考</span></div>'
+            '<span><i class="dot solid"></i>掌握较好</span><span><i class="dot none"></i>题目不足/未考</span><span><i class="dot self-weak"></i>主动标记薄弱</span></div>'
             '<div class="starmap-legend-shapes"><span>● 知识点（越大题越多）</span><span>✦ 能力</span><span>◎ 章节/教材</span><span>星云 = 章节整体</span></div></div>'
             '<div class="starmap-overlay starmap-zoom"><button type="button" data-zoom="in" aria-label="放大">＋</button>'
             '<button type="button" data-zoom="out" aria-label="缩小">−</button></div>'

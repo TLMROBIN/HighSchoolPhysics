@@ -149,6 +149,9 @@ def _api(repo, user, action, p, base_path=''):
     if action == 'wrong-causes':
         from .wrong_causes import save
         return save(repo, user, p)
+    if action == 'weak-knowledge':
+        from .weak_knowledge import save
+        return save(repo, user, p)
     if action == 'wrong-mastered':
         if p.get('confirmed') is not True:
             raise InvalidRequest('请先确认已掌握并移出错题本')
@@ -425,14 +428,16 @@ def group_attempt_count(c,user,g):
     return len({r['request_key'].split(':')[1] if (r['request_key'] or '').startswith('group:') else r['id'] for r in rows})
 
 
-def group_practice(repo,user,g,base_path,next_url):
+def group_practice(repo,user,g,base_path,next_url,catalog_items=None):
     from .learning_views import hidden
     c=repo.conn;members=review_members(g)
     # Preserve the ordinary choice workflow for a stand-alone question.
     if not g['document'].get('children'):
-        return practice(repo,user,g['anchor'],base_path,next_url)
+        return practice(repo,user,g['anchor'],base_path,next_url,group=g,catalog_items=catalog_items)
     from .diagnosis import panel
-    body=wrong_render(c,g['anchor'],user,base_path)+group_first_record(c,g,user)+panel(g['id'],g['members'])
+    from .weak_knowledge import panel as weak_panel
+    weak_html=weak_panel(repo,user,g,catalog_items=catalog_items,variant='diagnosis')
+    body=wrong_render(c,g['anchor'],user,base_path)+group_first_record(c,g,user)+panel(g['id'],g['members'],extra_html=weak_html)
     fields=[]
     for i,w in enumerate(members):
         label=esc(w['part_label'])
@@ -500,6 +505,7 @@ def knowledge_picker(items,selected):
 def filters(repo,user,module,params,bank=False):
     from .learning_views import hidden
     from .wrong_causes import CAUSES
+    from .weak_knowledge import marked_tags_for_student
     catalog=question_bank.taxonomy(repo,user)
     selected=lambda key:(params.get(key) or [''])[0]
     def picker(key,label,items):
@@ -508,7 +514,7 @@ def filters(repo,user,module,params,bank=False):
     remember = ' data-remember-wrong-filters="%s"' % esc(user['id']) if module == 'wrong' else ''
     reset_url = 'app?module='+module+('&filters=1' if remember else '')
     return '<aside class="student-filter-sidebar"><details class="student-filter-drawer" data-filter-scope="'+module+'" open><summary aria-label="展开或收起筛选条件" title="筛选条件"><svg class="student-filter-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8Z"/></svg><span class="student-filter-title">筛选条件</span></summary><form method="get" class="student-filters"'+remember+'>'+hidden('module',module)+(hidden('filters','1') if remember else '')+'<label>搜索题目<input type="search" name="search" value="'+esc(selected('search'))+'"></label>'+knowledge_picker(catalog['knowledge'],selected('knowledge'))+''.join(
-        picker(k,label,[(t['id'],t['path_text']) for t in catalog[k]]) for k,label in KINDS.items() if k!='knowledge')+(picker('cause','我标记的错因',[('unmarked','尚未标记')]+list(CAUSES.items())) if module=='wrong' else '')+picker('type','题型',list(TYPES.items()))+picker('level','难度',[(l,l) for l in LEVELS])+(
+        picker(k,label,[(t['id'],t['path_text']) for t in catalog[k]]) for k,label in KINDS.items() if k!='knowledge')+(picker('cause','我标记的错因',[('unmarked','尚未标记')]+list(CAUSES.items()))+picker('weak_knowledge','我标记的薄弱知识点',[('marked','已主动标记薄弱'),('unmarked','尚未标记薄弱')]+marked_tags_for_student(repo.conn,user)) if module=='wrong' else '')+picker('type','题型',list(TYPES.items()))+picker('level','难度',[(l,l) for l in LEVELS])+(
         picker('batch','导入批次',[(r['id'],r['source_file_name']) for r in repo.conn.execute('select id,source_file_name from question_import_batches where school_id=? order by created_at desc',(user['school_id'],))])+
         picker('paper','试卷',[(r['id'],r['title']) for r in question_bank.list_papers(repo,user)]) if bank else '')+'<button>筛选</button><a href="'+esc(reset_url)+'">重置筛选</a></form></details></aside>'
 
@@ -542,7 +548,7 @@ def controls(rows,kind):
         '<label class="student-option"><input type="%s" name="answer" value="%s"><span class="option-key">%s.</span><span class="option-body">%s</span></label>'%(control,esc(r['key']),esc(r['key']),r['html']) for r in rows))
 
 
-def practice(repo,user,w,base_path,next_url):
+def practice(repo,user,w,base_path,next_url,group=None,catalog_items=None):
     from .learning_views import hidden,form,question_fragment,question_part_context
     from .question_content import render_snapshot_options
     c=repo.conn;personal=w.get('personal',False);trial='snapshot' not in w and 'trial_id' not in w and 'document_json' in w and not personal
@@ -572,7 +578,9 @@ def practice(repo,user,w,base_path,next_url):
                 options=[dict(key=k,html=render_markdown(v)) for k,v in raw.items()]
     if not trial:
         from .diagnosis import panel
-        stem+=panel(w['id'],[w])
+        from .weak_knowledge import panel as weak_panel
+        g=group or dict(id=w['id'],key='question:'+w['question_id'],members=[w])
+        stem+=panel(w['id'],[w],extra_html=weak_panel(repo,user,g,catalog_items=catalog_items,variant='diagnosis'))
     choice=kind in CHOICE
     answer=controls(options,kind)+'<button type="submit">提交作答</button>' if choice else '<p>在纸上完成这道题，查看答案后标注本次结果。</p><div data-self-controls hidden><button type="submit" name="self_outcome" value="correct">我做对了</button><button type="submit" name="self_outcome" value="wrong">我做错了</button></div>'
     f=form(action,identifier+answer)
@@ -712,6 +720,10 @@ def page(repo,user,params,base_path=''):
     nav_module = 'starmap' if module == 'graph' else module
     out.append('<nav class="student-module-nav" aria-label="学习模块">'+''.join('<a href="app?module=%s"%s>%s</a>'%(k,' aria-current="page"' if k==nav_module else '',v) for k,v in modules)+'</nav>')
     back_today = value('back') == 'today'
+    wk_catalog = None
+    if wid or module == 'wrong':
+        from .weak_knowledge import catalog as weak_catalog, catalog_script as weak_catalog_script
+        wk_catalog = weak_catalog(repo, user)
     if value('trial'):
         t=owned_trial(c,user,value('trial'));out.append(practice(repo,user,t,base_path,'app?module=today' if back_today else 'app?module=bank'))
     elif wid:
@@ -723,7 +735,7 @@ def page(repo,user,params,base_path=''):
         suffix='&back=today' if back_today else ''
         done_url='app?module=today&completed=1' if back_today else 'app?module=history&completed=1'
         next_url='app?practice='+quote(remaining[0])+'&queue='+quote(','.join(remaining[1:]))+suffix if remaining else done_url
-        out.append(group_practice(repo,user,w,base_path,next_url))
+        out.append(group_practice(repo,user,w,base_path,next_url,catalog_items=wk_catalog))
     elif module=='today':
         from .daily import render as daily_render
         out.append(daily_render(repo,user,all_wrongs,due,params))
@@ -732,12 +744,13 @@ def page(repo,user,params,base_path=''):
         if value('mastered'):out.append('<p role="status">已移出错题本，不再提示复习。</p>')
         tag_sets=tag_filters(repo,user,params)
         from .wrong_causes import matches as cause_matches
-        matched=[g for g in all_wrongs if any(match(w,params,tag_sets) for w in g['members']) and cause_matches(c,user,g,value('cause'))]
+        from .weak_knowledge import matches as weak_matches, panel as weak_panel
+        matched=[g for g in all_wrongs if any(match(w,params,tag_sets) for w in g['members']) and cause_matches(c,user,g,value('cause')) and weak_matches(c,user,g,value('weak_knowledge'))]
         cards=['<p>共 %s 道错题</p>'%len(matched)]
         from .wrong_causes import panel as cause_panel
         for i,g in enumerate(matched,1):
             w=g['anchor'];title=('第 %s 题'%g['number']) if g['number'] else ('错题 %s'%i)
-            cards.append('<article class="student-wrong"><h3>%s</h3>%s%s%s<a href="app?practice=%s">查看、诊断与重做</a>%s</article>'%(esc(title),wrong_render(c,w,user,base_path),group_first_record(c,g,user),cause_panel(c,user,g),quote(g['id']),form('wrong-mastered',hidden('wrong_id',g['id'])+'<button type="submit">已掌握</button>')))
+            cards.append('<article class="student-wrong"><h3>%s</h3>%s%s%s%s<a href="app?practice=%s">查看、诊断与重做</a>%s</article>'%(esc(title),wrong_render(c,w,user,base_path),group_first_record(c,g,user),cause_panel(c,user,g),weak_panel(repo,user,g,catalog_items=wk_catalog,variant='wrong'),quote(g['id']),form('wrong-mastered',hidden('wrong_id',g['id'])+'<button type="submit">已掌握</button>')))
         if not matched:cards.append('<p>没有匹配的错题，请调整筛选条件。</p>')
         out.append(library_layout(filters(repo,user,'wrong',params),''.join(cards)))
     elif module=='history':
@@ -748,7 +761,9 @@ def page(repo,user,params,base_path=''):
     elif module=='bank':out.append('<h2>题库</h2>'+bank(repo,user,params,base_path))
     elif module!='home':raise InvalidRequest('学习模块不存在')
     if value('review') and not wid:out.append('<p>当前关注范围内暂无待复习题目，可进入题库试做。</p>')
-    out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261008-adaptive-v1"><script src="assets/diagnosis.js?v=20261202-poll-v3" defer></script>')
-    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261109-daily-v1"><script src="assets/student-learning.js?v=20261123-wrong-filters" defer></script>')
+    if wk_catalog is not None:
+        out.append(weak_catalog_script(wk_catalog))
+    out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261202-weak-knowledge-v1"><script src="assets/diagnosis.js?v=20261202-poll-v3" defer></script>')
+    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261202-weak-knowledge-v1"><script src="assets/student-learning.js?v=20261202-weak-knowledge-v1" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()

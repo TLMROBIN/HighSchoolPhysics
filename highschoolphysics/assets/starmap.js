@@ -16,6 +16,7 @@
   document.querySelectorAll('[data-starmap]').forEach(root => {
     const DATA = JSON.parse(root.querySelector('[data-starmap-data]').textContent);
     const q = s => root.querySelector(s);
+    const selfWeak = DATA.self_weak || {};
     const classMode = DATA.mode === 'class';
 
     // ---------- graph model ----------
@@ -197,6 +198,7 @@
           if (lv !== 'none') { ctx.fillStyle = 'rgba(255,255,255,.75)'; ctx.beginPath(); ctx.arc(x, y, r * 0.35, 0, Math.PI * 2); ctx.fill(); }
         }
         if (n.id === selected || n.id === hover) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(x, y, r + 5, 0, Math.PI * 2); ctx.stroke(); }
+        if (selfWeak[n.id]) { ctx.save(); ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 1.6; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.arc(x, y, r + 3.5, 0, Math.PI * 2); ctx.stroke(); ctx.restore(); }
         ctx.globalAlpha = 1;
       });
       // labels in priority order; a label that would overlap one already drawn is skipped
@@ -246,7 +248,9 @@
       if (id !== hover) { hover = id; dirty = true; }
       if (n) {
         const s = stats.get(n.id);
-        tip.innerHTML = `<b>${esc(n.name)}</b> · ${typeName(n)}<br>` + (s ? `答对 ${Math.round(s.c)} / ${Math.round(s.n)}（${pct(s.rate)}）` + (classMode ? '' : ` · 同班同题 ${pct(s.classRate)}`) + `<br><span style="color:${COLORS[s.level]}">● ${LABEL[s.level]}</span> · 涉及 ${s.qs} 题` : '还没有相关题目');
+        const wk = selfWeak[n.id];
+        const wkTip = wk ? `<br><span style="color:#f59e0b">◎ ${classMode ? `${wk.students} 名学生主动标记薄弱` : `主动标记薄弱 · ${wk.count} 道错题`}</span>` : '';
+        tip.innerHTML = `<b>${esc(n.name)}</b> · ${typeName(n)}<br>` + (s ? `答对 ${Math.round(s.c)} / ${Math.round(s.n)}（${pct(s.rate)}）` + (classMode ? '' : ` · 同班同题 ${pct(s.classRate)}`) + `<br><span style="color:${COLORS[s.level]}">● ${LABEL[s.level]}</span> · 涉及 ${s.qs} 题` : '还没有相关题目') + wkTip;
         tip.style.left = Math.min(W - 270, px + 14) + 'px'; tip.style.top = Math.min(H - 80, py + 14) + 'px'; tip.hidden = false;
       } else tip.hidden = true;
     });
@@ -292,6 +296,9 @@
       const chapters = rank(nodes.filter(n => n.kind === 'knowledge' && n.depth === 2)).slice(0, 6);
       const points = rank(sections.filter(n => stats.get(n.id)?.qs >= 3)).slice(0, 8);
       const abil = rank(abilities).slice(0, 5);
+      const selfWeakNodes = Object.entries(selfWeak).map(([id, w]) => ({n:byId.get(id), w})).filter(x => x.n)
+        .sort((a, b) => classMode ? (b.w.students - a.w.students || b.w.marks - a.w.marks) : (b.w.count - a.w.count)).slice(0, 8);
+      const selfWeakTitle = classMode ? '学生主动标记较多的知识点' : (DATA.audience === 'student' ? '我主动标记的薄弱知识点' : '该生主动标记的薄弱知识点');
       const chapterMeta = n => { const s = stats.get(n.id); return relative() ? '比同班低 ' + Math.round(-s.delta * 100) + '%' : pct(s.rate) + ' · ' + s.qs + '题'; };
       const scope = classMode ? `${esc(DATA.class_name || '班级')} · ${DATA.class_size} 人 · ${DATA.assessments} 次已发布测评` : `已发布测评首次作答 · ${DATA.records.length} 题 · ${DATA.assessments} 次测评`;
       panel.innerHTML = `<p class="starmap-caption">${scope}</p><h3>${esc(DATA.label)}</h3>
@@ -299,6 +306,7 @@
         <p class="starmap-note">共 ${sections.length} 个知识点${relative() ? '，颜色按“和同班同学做同样题目”对比，排除试题难易的影响。' : '，颜色按正确率：低于 45% 为薄弱，45%–70% 为待巩固。'}</p>
         <h4>最需要关注的区域</h4>${chapters.map(n => row(n.id, chapterMeta(n))).join('') || '<p class="starmap-note">暂无明显薄弱的章节。</p>'}
         <h4>优先复习的知识点</h4>${points.map(n => row(n.id)).join('') || '<p class="starmap-note">暂无。</p>'}
+        ${selfWeakNodes.length ? `<h4>${selfWeakTitle}</h4>${selfWeakNodes.map(x => row(x.n.id, classMode ? `${x.w.students} 人标记` : `标记 ${x.w.count} 题`)).join('')}` : ''}
         <h4>能力短板</h4>${abil.map(n => row(n.id)).join('') || '<p class="starmap-note">暂无明显短板。</p>'}
         <details class="starmap-help"><summary>怎么看这张图？</summary><ul>
           <li>外圈的星系是教材，每团星座是一个章节，小星星是具体知识点；中心一圈 ✦ 是学科能力。</li>
@@ -334,6 +342,13 @@
           <p>${describe(s)}</p>${s && s.qs >= 2 && s.qs < 4 ? '<p class="starmap-warn">题目还比较少，结论仅供参考。</p>' : ''}
         </div>
         ${weakNeighbours && lv === 'weak' ? `<p class="starmap-alert">与它经常一起考的知识点中有 ${weakNeighbours} 个也偏弱，可能是一片连锁薄弱区域，建议一起复习。</p>` : ''}
+        ${selfWeak[n.id] ? (() => {
+          const wk = selfWeak[n.id];
+          const linksHtml = !classMode && DATA.audience === 'student'
+            ? wk.items.filter(it => it.active && it.url).map((it, idx) => `<a href="${esc(it.url)}">查看标记错题 ${idx + 1}</a>`).join(' · ')
+            : '';
+          return `<div class="starmap-self-weak"><strong>主动标记薄弱</strong><p>${classMode ? `本班共有 ${wk.students} 名学生在错题中主动标记过此知识点（共 ${wk.marks} 条标记）。` : `${DATA.audience === 'student' ? '你' : '该生'}在 ${wk.count} 道错题中主动标记了此知识点薄弱。`}此标记来自学生自我判断，独立于考试正确率统计。</p>${linksHtml ? `<p class="starmap-self-weak-links">${linksHtml}</p>` : ''}</div>`;
+        })() : ''}
         ${n.children.length ? `<h4>下级内容 <small>${n.children.length}</small></h4>${n.children.map(c => row(c.id)).join('')}` : ''}
         ${kn.length ? `<h4>知识关联 <small>常在同一道题里一起考</small></h4>${kn.slice(0, 10).map(e => row(other(e), '同考 ' + e.w + ' 题')).join('')}` : ''}
         ${ab.length ? `<h4>${n.kind === 'ability' ? '用到这项能力的知识点' : '需要的能力'}</h4>${ab.slice(0, 10).map(e => row(other(e), e.w + ' 题')).join('')}` : ''}

@@ -61,6 +61,7 @@ BACKUP_TABLES = [
     "learning_graph_releases",
     "diagnostic_sessions",
     "diagnostic_events",
+    "student_weak_knowledge_events",
 ]
 
 

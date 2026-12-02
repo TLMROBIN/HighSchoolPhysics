@@ -36,6 +36,11 @@
 .starmap i.line.tree { background: #8fb0ff; } .starmap i.line.cotest { background: #7fd3ff; } .starmap i.line.ability { background: #c59bff; }
 .starmap i.dot { display: inline-block; flex: none; width: 10px; height: 10px; border-radius: 50%; }
 .starmap i.dot.weak { background: var(--sm-weak); } .starmap i.dot.shaky { background: var(--sm-shaky); } .starmap i.dot.solid { background: var(--sm-solid); } .starmap i.dot.none { background: var(--sm-none); }
+.starmap i.dot.self-weak { background: transparent; border: 2px dashed #f59e0b; box-sizing: border-box; }
+.starmap-self-weak { margin: 12px 0 0; padding: 10px 12px; border-radius: 8px; border: 1px solid #f5d08a; background: #fff9eb; color: #5c3d00; font-size: 13px; line-height: 1.6; }
+.starmap-self-weak p { margin: 4px 0 0; }
+.starmap-self-weak-links { display: flex; flex-wrap: wrap; gap: 8px; }
+.starmap-self-weak-links a { color: var(--teal, #08766f); font-weight: 500; }
 .starmap-panel { max-height: clamp(520px, 74vh, 860px); overflow: auto; padding: 16px; border-left: 1px solid var(--line, #d8dee8); font-size: 14px; outline: none; }
 .starmap-panel h3 { margin: 4px 0 0; font-size: 18px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .starmap-panel h4 { margin: 18px 0 4px; font-size: 15px; }

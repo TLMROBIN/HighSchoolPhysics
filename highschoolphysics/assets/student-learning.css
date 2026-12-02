@@ -173,3 +173,26 @@
  .daily-item { flex-direction:column; align-items:stretch; }
  .daily-actions { min-width:0; }
 }
+
+.weak-knowledge { margin:1rem 0; padding:1rem 0; border-top:1px solid #d9e5e2; }
+.weak-knowledge h4 { margin:0 0 .4rem; }
+.weak-knowledge p { font-size:.9rem; color:#536d68; line-height:1.6; }
+.weak-knowledge-chips { display:flex; flex-wrap:wrap; gap:.5rem; margin:.6rem 0; }
+.weak-knowledge-empty { margin:0; }
+.weak-knowledge .weak-knowledge-chip { display:inline-flex; align-items:center; gap:.4rem; min-height:44px; padding:.5rem .8rem; margin:0; background:#fff; color:#315750; border:1px solid #adc6bf; border-radius:7px; font:inherit; cursor:pointer; text-align:left; }
+.weak-knowledge .weak-knowledge-chip .weak-knowledge-check { display:none; font-weight:700; }
+.weak-knowledge .weak-knowledge-chip[aria-pressed="true"] { background:#0f766e; color:#fff; border-color:#0f766e; }
+.weak-knowledge .weak-knowledge-chip[aria-pressed="true"] .weak-knowledge-check { display:inline; }
+.weak-knowledge .weak-knowledge-chip:focus-visible { outline:3px solid #08766f; outline-offset:3px; }
+.weak-knowledge .weak-knowledge-chip:disabled { opacity:.6; }
+.weak-knowledge-picker { margin:.75rem 0; border:1px solid #d9e5e2; border-radius:8px; padding:.4rem .8rem; background:#fbfdfc; }
+.weak-knowledge-picker > summary { cursor:pointer; min-height:44px; display:flex; align-items:center; font-weight:500; color:#163b36; }
+.weak-knowledge-browser { display:grid; gap:.6rem; padding:.5rem 0 .4rem; }
+.weak-knowledge-browser label { display:grid; gap:.35rem; font-size:.9rem; color:#315750; }
+.weak-knowledge-browser input[type="search"] { width:100%; min-height:44px; font:inherit; }
+.weak-knowledge-list { max-height:280px; overflow-y:auto; display:grid; gap:.6rem; padding-right:2px; }
+.weak-knowledge-list-count, .weak-knowledge-list-empty { margin:0; font-size:.85rem; color:#536d68; }
+.weak-knowledge-group-title { margin:0 0 .35rem; font-size:.85rem; font-weight:600; color:#315750; }
+.weak-knowledge-group-items { display:flex; flex-wrap:wrap; gap:.45rem; }
+.weak-knowledge-item small { display:block; font-size:.78rem; opacity:.85; }
+.weak-knowledge [role=status] { min-height:1.5em; margin-bottom:0; }

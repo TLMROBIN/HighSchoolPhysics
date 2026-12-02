@@ -282,6 +282,8 @@ def initialize_database(conn):
     migrate_reasoning(conn)
     from .wrong_causes import migrate as migrate_wrong_causes
     migrate_wrong_causes(conn)
+    from .weak_knowledge import migrate as migrate_weak_knowledge
+    migrate_weak_knowledge(conn)
     from .diagnosis_adaptive import migrate as migrate_adaptive
     migrate_adaptive(conn)
     from .learning_goals import install as install_shared_goals
