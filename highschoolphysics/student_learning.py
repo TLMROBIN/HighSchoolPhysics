@@ -20,6 +20,8 @@ TYPES = {'single_choice': '单选题', 'multiple_choice': '多选题', 'fill': '
 LEVELS = ('送分', '基础', '巩固', '拔高', '挑战', '未分级')
 KINDS = {'knowledge': '知识点', 'ability': '能力点', 'literacy': '素养点'}
 CHOICE = ('single_choice', 'multiple_choice')
+BANK_PAGE_SIZES = (10, 20, 50)
+DEFAULT_BANK_PAGE_SIZE = 10
 
 
 def migrate(c):
@@ -52,6 +54,7 @@ def migrate(c):
         c.execute('alter table redo_attempts add column self_reported integer not null default 0')
     from .daily import migrate as migrate_daily
     migrate_daily(c)
+    c.execute('create index if not exists idx_question_tags_lookup on question_tags(tag_type,tag_id,enabled,question_id)')
     c.commit()
 
 
@@ -464,6 +467,8 @@ def library_layout(sidebar,body):
 
 
 def tag_filters(repo,user,params):
+    if not any((params.get(kind) or [''])[0] for kind in KINDS):
+        return {}
     catalog=question_bank.taxonomy(repo,user);result={}
     for kind in KINDS:
         selected=(params.get(kind) or [''])[0]
@@ -513,10 +518,17 @@ def filters(repo,user,module,params,bank=False):
             '<option value="%s"%s>%s</option>'%(esc(k),' selected' if selected(key)==k else '',esc(v)) for k,v in items))
     remember = ' data-remember-wrong-filters="%s"' % esc(user['id']) if module == 'wrong' else ''
     reset_url = 'app?module='+module+('&filters=1' if remember else '')
+    page_size_picker = ''
+    if bank:
+        current_size = selected('page_size') or str(DEFAULT_BANK_PAGE_SIZE)
+        page_size_picker = '<label>每页题数<select name="page_size">' + ''.join(
+            '<option value="%s"%s>%s</option>' % (str(sz), ' selected' if current_size == str(sz) else '', '%s 道题' % sz)
+            for sz in BANK_PAGE_SIZES
+        ) + '</select></label>'
     return '<aside class="student-filter-sidebar"><details class="student-filter-drawer" data-filter-scope="'+module+'" open><summary aria-label="展开或收起筛选条件" title="筛选条件"><svg class="student-filter-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8Z"/></svg><span class="student-filter-title">筛选条件</span></summary><form method="get" class="student-filters"'+remember+'>'+hidden('module',module)+(hidden('filters','1') if remember else '')+'<label>搜索题目<input type="search" name="search" value="'+esc(selected('search'))+'"></label>'+knowledge_picker(catalog['knowledge'],selected('knowledge'))+''.join(
         picker(k,label,[(t['id'],t['path_text']) for t in catalog[k]]) for k,label in KINDS.items() if k!='knowledge')+(picker('cause','我标记的错因',[('unmarked','尚未标记')]+list(CAUSES.items()))+picker('weak_knowledge','我标记的薄弱知识点',[('marked','已主动标记薄弱'),('unmarked','尚未标记薄弱')]+marked_tags_for_student(repo.conn,user)) if module=='wrong' else '')+picker('type','题型',list(TYPES.items()))+picker('level','难度',[(l,l) for l in LEVELS])+(
         picker('batch','导入批次',[(r['id'],r['source_file_name']) for r in repo.conn.execute('select id,source_file_name from question_import_batches where school_id=? order by created_at desc',(user['school_id'],))])+
-        picker('paper','试卷',[(r['id'],r['title']) for r in question_bank.list_papers(repo,user)]) if bank else '')+'<button>筛选</button><a href="'+esc(reset_url)+'">重置筛选</a></form></details></aside>'
+        picker('paper','试卷',[(r['id'],r['title']) for r in question_bank.list_papers(repo,user)]) + page_size_picker if bank else '')+'<button>筛选</button><a href="'+esc(reset_url)+'">重置筛选</a></form></details></aside>'
 
 
 def first_record(c,w):
@@ -649,44 +661,240 @@ def history(repo,user):
     out.append('</ul>');return ''.join(out)
 
 
-def bank(repo,user,params,base_path):
-    value=lambda k:(params.get(k) or [''])[0]
-    # Reuse the teacher library's grouping, source order, content and taxonomy.
-    result=question_bank.library(repo,user,batch_id=value('batch'),paper_id=value('paper'),search=value('search'),page_size=50,base_path=base_path)
-    ids=result['scope_question_ids'];stats=statistics(repo.conn,ids)
-    matching=[];tag_sets=tag_filters(repo,user,params)
-    for qid in ids:
-        q=repo.get_question(qid);w=dict(kind=q['question_type'],filter_kind='structured' if q.get('bank_type')=='solution' else q.get('bank_type') if q.get('bank_type','unknown')!='unknown' else q['question_type'],level=stats[qid]['label'],stem=q['stem'],tag_list=repo.tags_for_question(qid))
-        if match(w,params,tag_sets):matching.append(qid)
-    try:page=max(1,int(value('page') or '1'))
-    except ValueError:raise InvalidRequest('页码无效')
-    visible=set(matching[(page-1)*10:page*10]);sidebar=filters(repo,user,'bank',params,bank=True);out=['<p>匹配 %s 个作答单元</p>'%len(matching)]
-    from .learning_views import form,hidden
-    rendered=set()
-    for qid in matching:
-        if qid not in visible:continue
-        binding=question_bank.content(repo.conn,qid,user['school_id']);group=binding['group_id'] if binding else qid
-        if group in rendered:continue
-        rendered.add(group);q=repo.get_question(qid)
-        url=lambda aid:base_path+'/api/student-question-assets/'+quote(aid)+'?question_id='+quote(qid)
+def _bank_page_numbers(current, total):
+    if total <= 7:
+        return list(range(1, total + 1))
+    pages = [1]
+    left = max(2, current - 1)
+    right = min(total - 1, current + 1)
+    if left > 2:
+        pages.append(None)
+    pages.extend(range(left, right + 1))
+    if right < total - 1:
+        pages.append(None)
+    pages.append(total)
+    return pages
+
+
+def bank_page_data(repo, user, params, base_path=''):
+    require_student(user)
+    value = lambda k: (params.get(k) or [''])[0]
+    try:
+        page = max(1, int(value('page') or '1'))
+    except ValueError:
+        raise InvalidRequest('页码无效')
+    try:
+        page_size = int(value('page_size') or DEFAULT_BANK_PAGE_SIZE)
+    except ValueError:
+        raise InvalidRequest('每页数量无效')
+    if page_size not in BANK_PAGE_SIZES:
+        raise InvalidRequest('每页数量无效')
+
+    c = repo.conn
+    school_id = user['school_id']
+    batch = value('batch')
+    paper = value('paper')
+    scoped_ids = None
+    if batch:
+        if not c.execute('select 1 from question_import_batches where id=? and school_id=?', (batch, school_id)).fetchone():
+            raise ResourceNotFound('导入批次不存在')
+        scoped_ids = question_bank.batch_question_ids(c, batch, school_id)
+    if paper:
+        if not c.execute('select 1 from papers where id=? and school_id=?', (paper, school_id)).fetchone():
+            raise ResourceNotFound('试卷不存在')
+        scoped_ids = [r[0] for r in c.execute('select question_id from paper_questions where paper_id=? order by position', (paper,))]
+    if scoped_ids is not None and not scoped_ids:
+        return {
+            'items_html': '',
+            'page': page,
+            'page_size': page_size,
+            'total_groups': 0,
+            'total_units': 0,
+            'total_pages': 1,
+            'shown_groups': 0,
+            'start_index': 0,
+            'end_index': 0,
+            'has_prev': False,
+            'has_next': False,
+        }
+
+    where = ['q.school_id=?']
+    args = [school_id]
+    kind_filter = value('type')
+    if kind_filter:
+        where.append("(case when q.bank_type='solution' then 'structured' when q.bank_type!='unknown' then q.bank_type else q.question_type end)=?")
+        args.append(kind_filter)
+    tag_sets = tag_filters(repo, user, params)
+    for kind, ids_set in tag_sets.items():
+        ordered_ids = sorted(ids_set)
+        where.append(
+            'exists (select 1 from question_tags qt where qt.question_id=q.id and qt.enabled=1 and qt.tag_type=? and qt.tag_id in (%s))'
+            % ','.join('?' for _ in ordered_ids)
+        )
+        args.extend([kind, *ordered_ids])
+    if scoped_ids is not None and len(scoped_ids) <= 400:
+        where.append('q.id in (%s)' % ','.join('?' for _ in scoped_ids))
+        args.extend(scoped_ids)
+
+    sql = '''select q.id,q.stem,q.question_type,q.bank_type,q.original_question_number,
+        b.group_id,b.child_key
+        from questions q left join question_content_bindings b on b.question_id=q.id
+        where ''' + ' and '.join(where) + '''
+        order by q.created_at desc,cast(q.original_question_number as integer),q.original_question_number,b.rowid,q.id'''
+    rows = [dict(r) for r in c.execute(sql, args)]
+    if scoped_ids is not None:
+        by_id = {r['id']: r for r in rows}
+        rows = [by_id[qid] for qid in scoped_ids if qid in by_id]
+
+    needle = value('search').strip().lower()
+    if needle:
+        rows = [
+            r for r in rows
+            if needle in (r['stem'] or '').lower() or needle in (r['original_question_number'] or '').lower()
+        ]
+
+    level = value('level')
+    stats = None
+    if level:
+        stats = statistics(c, [r['id'] for r in rows])
+        rows = [r for r in rows if stats[r['id']]['label'] == level]
+
+    groups = {}
+    for r in rows:
+        key = r['group_id'] or r['id']
+        g = groups.setdefault(key, {'key': key, 'group_id': r['group_id'], 'rows': []})
+        g['rows'].append(r)
+    group_list = list(groups.values())
+    total_groups = len(group_list)
+    total_units = len(rows)
+    total_pages = max(1, (total_groups + page_size - 1) // page_size)
+    offset = (page - 1) * page_size
+    visible_groups = group_list[offset:offset + page_size]
+
+    visible_qids = [r['id'] for g in visible_groups for r in g['rows']]
+    if stats is None:
+        stats = statistics(c, visible_qids)
+    docs_by_group = question_bank.contents_by_group(
+        c, [g['group_id'] for g in visible_groups if g['group_id']], school_id
+    )
+    tags_by_qid = question_bank.tags_by_question(c, visible_qids)
+    missing_qids = [
+        g['rows'][0]['id'] for g in visible_groups
+        if not (g['group_id'] and g['group_id'] in docs_by_group)
+    ]
+    legacy_by_id = {}
+    for start in range(0, len(missing_qids), 400):
+        chunk = missing_qids[start:start + 400]
+        for r in c.execute(
+            'select id,stem,question_type,options_json,answer_json,analysis,original_question_number from questions where id in (%s)'
+            % ','.join('?' for _ in chunk), chunk
+        ):
+            legacy_by_id[r['id']] = dict(r)
+
+    from .learning_views import form, hidden
+    items = []
+    for g in visible_groups:
+        first = g['rows'][0]
+        qid = first['id']
+        binding = docs_by_group.get(g['group_id']) if g['group_id'] else None
+        url = lambda aid, _qid=qid: base_path + '/api/student-question-assets/' + quote(aid) + '?question_id=' + quote(_qid)
         if binding:
-            content=render_question(binding['document'],asset_url=url,compact_layout=True)
+            content = render_question(binding['document'], asset_url=url, compact_layout=True)
+            labels = {part['key']: part.get('label', part['key']) for part in binding['document'].get('children', [])}
         else:
-            content=render_question(loads(frozen_question(repo,user,qid)['document_json'],{}),compact_layout=True)
-        out.append('<article class="student-bank-question">'+content)
-        group_ids=[mid for mid in matching if mid in visible and (question_bank.content(repo.conn,mid,user['school_id']) or {}).get('group_id',mid)==group]
-        labels={part['key']:part['label'] for part in (binding['document'].get('children',[]) if binding else [])}
-        for mid in group_ids:
-            m=repo.get_question(mid);b=question_bank.content(repo.conn,mid,user['school_id'])
-            label='小问 '+labels.get(b['child_key'],b['child_key']) if b and b['child_key'] else '本题'
-            out.append(badge(stats[mid],label)+'<p>'+''.join('<span class="pill">%s：%s</span>'%(KINDS.get(t['tag_type'],'标签'),esc(t['name'])) for t in repo.tags_for_question(mid))+'</p>'+form('bank-start',hidden('question_id',mid)+'<button>试做%s</button>'%esc(label)))
-        out.append('</article>')
-    if not matching:out.append('<p>没有匹配的题目，请调整筛选条件。</p>')
-    out.append('<nav class="student-pagination" aria-label="题库翻页">')
-    for p,label in ((page-1,'上一页'),(page+1,'下一页')):
-        if p>=1 and (p-1)*10<len(matching):
-            query={k:v[0] for k,v in params.items()};query.update(module='bank',page=str(p));out.append('<a href="app?%s">%s</a>'%(esc(urlencode(query)),label))
-    out.append('</nav>');return library_layout(sidebar,''.join(out))
+            lq = legacy_by_id[qid]
+            raw_opts = loads(lq['options_json'], {})
+            if isinstance(raw_opts, list):
+                raw_opts = {chr(65 + i): v for i, v in enumerate(raw_opts)}
+            raw_ans = loads(lq['answer_json'], '')
+            doc = dict(
+                number=lq.get('original_question_number') or '',
+                kind=lq['question_type'],
+                stem_md=lq['stem'],
+                options=[dict(key=k, markdown=v) for k, v in raw_opts.items()],
+                children=[],
+                answer_md=str(raw_ans.get('answer', '') if isinstance(raw_ans, dict) else raw_ans),
+                analysis_md=lq['analysis'],
+            )
+            content = render_question(doc, compact_layout=True)
+            labels = {}
+        parts = ['<article class="student-bank-question">', content]
+        for r in g['rows']:
+            mid = r['id']
+            label = '小问 ' + labels.get(r['child_key'], r['child_key']) if binding and r['child_key'] else '本题'
+            parts.append(
+                badge(stats[mid], label)
+                + '<p>'
+                + ''.join('<span class="pill">%s：%s</span>' % (KINDS.get(t['tag_type'], '标签'), esc(t['name'])) for t in tags_by_qid.get(mid, []))
+                + '</p>'
+                + form('bank-start', hidden('question_id', mid) + '<button>试做%s</button>' % esc(label))
+            )
+        parts.append('</article>')
+        items.append(''.join(parts))
+
+    shown_groups = len(visible_groups)
+    start_index = offset + 1 if shown_groups else 0
+    end_index = offset + shown_groups
+    return {
+        'items_html': ''.join(items),
+        'page': page,
+        'page_size': page_size,
+        'total_groups': total_groups,
+        'total_units': total_units,
+        'total_pages': total_pages,
+        'shown_groups': shown_groups,
+        'start_index': start_index,
+        'end_index': end_index,
+        'has_prev': page > 1,
+        'has_next': page < total_pages,
+    }
+
+
+def bank(repo,user,params,base_path):
+    data = bank_page_data(repo, user, params, base_path)
+    sidebar = filters(repo, user, 'bank', params, bank=True)
+    page = data['page']
+    total_pages = data['total_pages']
+    if data['shown_groups']:
+        summary = '匹配 %s 道题（%s 个作答单元）· 当前第 %s / %s 页（第 %s–%s 题）' % (
+            data['total_groups'], data['total_units'], page, total_pages, data['start_index'], data['end_index']
+        )
+    else:
+        summary = '匹配 %s 道题（%s 个作答单元）' % (data['total_groups'], data['total_units'])
+    out = [
+        '<div class="student-bank-toolbar"><p data-bank-summary role="status" aria-live="polite">%s</p></div>' % esc(summary),
+        '<div class="student-bank-list" data-student-bank-list data-page="%s" data-page-size="%s" data-total-groups="%s" data-total-units="%s" data-total-pages="%s" data-loaded-end="%s">' % (
+            page, data['page_size'], data['total_groups'], data['total_units'], total_pages, page
+        ),
+        data['items_html'] if data['items_html'] else '<p class="student-bank-empty">没有匹配的题目，请调整筛选条件。</p>',
+        '</div>',
+        '<div class="student-bank-batch-actions"><button type="button" class="secondary student-bank-load-more" data-bank-load-more%s>加载下一批（第 %s / %s 页）</button><p class="student-bank-load-status" data-bank-load-status role="status" aria-live="polite"></p></div>' % (
+            '' if data['has_next'] else ' hidden', min(page + 1, total_pages), total_pages
+        ),
+    ]
+    base_query = {k: v[0] for k, v in params.items()}
+    base_query['module'] = 'bank'
+    base_query['page_size'] = str(data['page_size'])
+    def page_href(p):
+        q = dict(base_query)
+        q['page'] = str(p)
+        return 'app?' + urlencode(q)
+    nav_parts = ['<nav class="student-pagination" aria-label="题库翻页" data-student-bank-pagination>']
+    if data['has_prev']:
+        nav_parts.append('<a href="%s" data-bank-page="%s">上一页</a>' % (esc(page_href(page - 1)), page - 1))
+    if data['total_groups'] > 0:
+        for num in _bank_page_numbers(page, total_pages):
+            if num is None:
+                nav_parts.append('<span class="student-pagination-ellipsis" aria-hidden="true">…</span>')
+            elif num == page:
+                nav_parts.append('<a href="%s" data-bank-page="%s" aria-current="page">%s</a>' % (esc(page_href(num)), num, num))
+            else:
+                nav_parts.append('<a href="%s" data-bank-page="%s">%s</a>' % (esc(page_href(num)), num, num))
+    if data['has_next']:
+        nav_parts.append('<a href="%s" data-bank-page="%s">下一页</a>' % (esc(page_href(page + 1)), page + 1))
+    nav_parts.append('<span class="student-pagination-info" data-bank-page-info>第 %s / %s 页</span></nav>' % (page, total_pages))
+    out.append(''.join(nav_parts))
+    return library_layout(sidebar, ''.join(out))
 
 
 def due_groups(c, uid, all_wrongs):
@@ -764,6 +972,6 @@ def page(repo,user,params,base_path=''):
     if wk_catalog is not None:
         out.append(weak_catalog_script(wk_catalog))
     out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261202-weak-knowledge-v1"><script src="assets/diagnosis.js?v=20261202-poll-v3" defer></script>')
-    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261202-weak-knowledge-v1"><script src="assets/student-learning.js?v=20261202-weak-knowledge-v1" defer></script>')
+    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261203-bank-pagination"><script src="assets/student-learning.js?v=20261203-bank-pagination" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()

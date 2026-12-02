@@ -334,6 +334,19 @@ class QuestionBankTests(unittest.TestCase):
         self.assertEqual(status,200);self.assertIn(b'data-question-bank',body);self.assertIn(b'data-base-path="/physics"',body)
         self.assertIn(b'question-bank.js',body)
 
+    def test_library_batches_tag_queries_with_and_without_tag_filter(self):
+        result=self.import_batch('paper')
+        ids=question_bank.batch_question_ids(self.conn,result['batch_id'],self.user['school_id'])
+        self.post('/api/question-bank/tags',{'entries':[self.entry(ids[0])]})
+        tag_id=self.entry(ids[0])['knowledge'][0]
+        with patch.object(self.repo,'tags_for_question',side_effect=AssertionError('library must batch tag queries')):
+            unfiltered=question_bank.library(self.repo,self.user,batch_id=result['batch_id'])
+            filtered=question_bank.library(self.repo,self.user,batch_id=result['batch_id'],tag_family='knowledge',tag_id=tag_id)
+        self.assertEqual(unfiltered['total'],2)
+        self.assertEqual(unfiltered['groups'][0]['tagged_count'] + unfiltered['groups'][1]['tagged_count'],1)
+        self.assertEqual(filtered['total'],1)
+        self.assertEqual(filtered['groups'][0]['question_ids'],[ids[0]])
+
 
 if __name__=='__main__':
     unittest.main()

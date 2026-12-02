@@ -287,3 +287,90 @@ class StudentLearningTests(unittest.TestCase):
         self.assertEqual('correct',result['outcome'])
         self.assertEqual([],student_learning.review_members(student_learning.group_for(self.repo,self.user,g['id'])))
         self.assertEqual(result,student_learning.api(self.repo,self.user,'group-submit',done))
+
+    def test_bank_pagination_avoids_full_bank_loading_and_keeps_groups_intact(self):
+        from highschoolphysics.document_models import canonical_sha256
+        teacher=dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone())
+        part_ids=[]
+        for n in range(1,4):
+            q=self.repo.create_question(teacher['id'],'分页实验小问%s'%n,{},{'answer':'2'},'解析','experiment','分页测试','高三','','medium')
+            part_ids.append(q['id'])
+        doc=dict(schema_version=1,number='99',kind='experiment',stem_md='分页完整大题题干。',options=[],answer_md='',analysis_md='',answer_state='verified',grading_rule=None,source_spans=[],asset_refs=[],issues=[],children=[dict(key='part-%s'%n,label='(%s)'%n,kind='experiment',stem_md='小问%s'%n,options=[],answer_md='2',analysis_md='',answer_state='verified',source_spans=[]) for n in range(1,4)])
+        self.c.execute('insert into question_content_groups(id,school_id,current_revision_id,created_by) values(?,?,NULL,?)',('bank-page-group',teacher['school_id'],teacher['id']))
+        self.c.execute('insert into question_content_revisions(id,group_id,revision_no,schema_version,document_json,content_sha256,review_state,answer_state,created_by,change_reason) values(?,?,1,1,?,?,?,?,?,?)',('bank-page-rev','bank-page-group',json.dumps(doc),canonical_sha256(doc),'verified','verified',teacher['id'],'fixture'))
+        self.c.execute('update question_content_groups set current_revision_id=? where id=?',('bank-page-rev','bank-page-group'))
+        for n,qid in enumerate(part_ids,1):
+            self.c.execute('insert into question_content_bindings(question_id,group_id,child_key) values(?,?,?)',(qid,'bank-page-group','part-%s'%n))
+        for i in range(12):
+            self.repo.create_question(teacher['id'],'分页独立题%02d'%i,{'A':'甲','B':'乙'},{'answer':'A'},'解析','single_choice','分页测试','高三','','medium')
+        self.c.commit()
+        total_qids=self.c.execute('select count(*) from questions where school_id=?',(self.user['school_id'],)).fetchone()[0]
+        seen_stats_counts=[]
+        orig_stats=student_learning.statistics
+        def tracked_stats(conn,qids):
+            seen_stats_counts.append(len(list(dict.fromkeys(qids))))
+            return orig_stats(conn,qids)
+        with patch.object(question_bank,'library',side_effect=AssertionError('bank must not call full library()')):
+            with patch.object(self.repo,'get_question',side_effect=AssertionError('bank must not call get_question per item')):
+                with patch.object(student_learning,'statistics',side_effect=tracked_stats):
+                    page1=student_learning.bank_page_data(self.repo,self.user,{'module':['bank'],'page':['1']})
+                    page2=student_learning.bank_page_data(self.repo,self.user,{'module':['bank'],'page':['2']})
+                    page20=student_learning.bank_page_data(self.repo,self.user,{'module':['bank'],'page':['1'],'page_size':['20']})
+                    level_page=student_learning.bank_page_data(self.repo,self.user,{'module':['bank'],'level':['未分级']})
+        self.assertEqual(10,page1['shown_groups'])
+        self.assertTrue(page1['has_next'])
+        self.assertFalse(page1['has_prev'])
+        self.assertEqual(page1['total_groups'],page2['total_groups'])
+        self.assertEqual(page1['total_groups']-10,page2['shown_groups'])
+        self.assertTrue(page2['has_prev'])
+        self.assertLess(seen_stats_counts[0],total_qids)
+        self.assertLess(seen_stats_counts[1],total_qids)
+        self.assertEqual(page1['total_groups'],page20['shown_groups'])
+        self.assertEqual(1,level_page['page'])
+        self.assertGreater(level_page['total_groups'],0)
+        # Ensure multi-part group appears intact on one page, never split across pages.
+        in_p1='分页完整大题题干' in page1['items_html']
+        in_p2='分页完整大题题干' in page2['items_html']
+        self.assertNotEqual(in_p1,in_p2)
+        target_html=page1['items_html'] if in_p1 else page2['items_html']
+        for n in range(1,4):
+            self.assertIn('试做小问 (%s)'%n,target_html)
+        with self.assertRaises(InvalidRequest):
+            student_learning.bank_page_data(self.repo,self.user,{'module':['bank'],'page':['bad']})
+        with self.assertRaises(InvalidRequest):
+            student_learning.bank_page_data(self.repo,self.user,{'module':['bank'],'page_size':['999']})
+
+    def test_http_student_bank_api_pagination_and_auth(self):
+        import tempfile,sqlite3
+        from pathlib import Path
+        from tests.http_support import LivePhysicsServer
+        teacher=dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone())
+        for i in range(12):
+            self.repo.create_question(teacher['id'],'接口分页题%02d'%i,{'A':'甲','B':'乙'},{'answer':'A'},'解析','single_choice','接口测试','高三','','medium')
+        self.c.commit()
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'bank_api.sqlite3'
+            with sqlite3.connect(path) as dest:self.c.backup(dest)
+            with LivePhysicsServer(path,seed=False) as server:
+                code,_,_=server.request('GET','/api/learning/bank')
+                self.assertEqual(401,code)
+                _,teacher_cookie,_=server.login('teacher_li','teacher123')
+                code,_,_=server.request('GET','/api/learning/bank',headers={'Cookie':teacher_cookie})
+                self.assertEqual(403,code)
+                _,cookie,_=server.login('stu_1001','student123')
+                code,_,body1=server.request('GET','/api/learning/bank?page=1&page_size=10',headers={'Cookie':cookie,'X-Forwarded-Prefix':'/physics'})
+                self.assertEqual(200,code)
+                d1=json.loads(body1)['result']
+                self.assertEqual(1,d1['page'])
+                self.assertEqual(10,d1['shown_groups'])
+                self.assertTrue(d1['has_next'])
+                code,_,body2=server.request('GET','/api/learning/bank?page=2&page_size=10',headers={'Cookie':cookie,'X-Forwarded-Prefix':'/physics'})
+                self.assertEqual(200,code)
+                d2=json.loads(body2)['result']
+                self.assertEqual(2,d2['page'])
+                self.assertGreater(d2['shown_groups'],0)
+                self.assertNotEqual(d1['items_html'],d2['items_html'])
+                code,_,_=server.request('GET','/api/learning/bank?page=abc',headers={'Cookie':cookie})
+                self.assertEqual(400,code)
+                code,_,_=server.request('GET','/api/learning/bank?page_size=15',headers={'Cookie':cookie})
+                self.assertEqual(400,code)

@@ -63,6 +63,44 @@ def content(conn, qid, school_id):
     return None
 
 
+def tags_by_question(conn, question_ids):
+    ids = list(dict.fromkeys(qid for qid in question_ids if qid))
+    result = {qid: [] for qid in ids}
+    for start in range(0, len(ids), 400):
+        batch = ids[start:start + 400]
+        rows = conn.execute('''select qt.question_id,qt.tag_type,qt.tag_id,
+            coalesce(kn.name,ab.name,lt.name,qt.tag_id) as name
+            from question_tags qt
+            left join knowledge_nodes kn on qt.tag_type='knowledge' and kn.id=qt.tag_id
+            left join ability_tags ab on qt.tag_type='ability' and ab.id=qt.tag_id
+            left join literacy_tags lt on qt.tag_type='literacy' and lt.id=qt.tag_id
+            where qt.enabled=1 and qt.question_id in (%s)
+            order by qt.tag_type,name''' % ','.join('?' for _ in batch), batch).fetchall()
+        for row in rows:
+            item = dict(row)
+            qid = item.pop('question_id')
+            result[qid].append(item)
+    return result
+
+
+def contents_by_group(conn, group_ids, school_id):
+    ids = list(dict.fromkeys(gid for gid in group_ids if gid))
+    result = {}
+    for start in range(0, len(ids), 400):
+        batch = ids[start:start + 400]
+        rows = conn.execute('''select g.id as group_id,g.current_revision_id,r.document_json
+            from question_content_groups g
+            join question_content_revisions r on r.id=g.current_revision_id
+            where g.school_id=? and g.id in (%s)''' % ','.join('?' for _ in batch), [school_id, *batch]).fetchall()
+        for row in rows:
+            result[row['group_id']] = {
+                'group_id': row['group_id'],
+                'current_revision_id': row['current_revision_id'],
+                'document': loads(row['document_json'], {}),
+            }
+    return result
+
+
 def batch_question_ids(conn, batch_id, school_id):
     # Publications preserve original item and small-part ordering; legacy imports use source number.
     rows = conn.execute('''select p.question_ids_json from import_item_publications p
@@ -144,6 +182,7 @@ def library(repo, user, batch_id='', paper_id='', search='', offset=0, page_size
         scoped_ids = [r[0] for r in c.execute('select question_id from paper_questions where paper_id=? order by position', (paper_id,))]
     by_id = {r['id']: dict(r) for r in rows}
     ordered = [by_id[qid] for qid in scoped_ids if qid in by_id] if scoped_ids is not None else list(by_id.values())
+    tag_map = tags_by_question(c, [r['id'] for r in ordered]) if tag_ids else None
     groups = {}
     for row in ordered:
         key = row['group_id'] or row['id']
@@ -151,19 +190,35 @@ def library(repo, user, batch_id='', paper_id='', search='', offset=0, page_size
         group['question_ids'].append(row['id'])
         group['types'].append(row['question_type'])
         group['search_text'] += ' ' + row['stem']
-        tags = repo.tags_for_question(row['id'])
-        group['tags'].extend(tags)
-        if tags:
-            group['tagged_count'] += 1
+        if tag_map is not None:
+            tags = tag_map.get(row['id'], [])
+            group['tags'].extend(tags)
+            if tags:
+                group['tagged_count'] += 1
     matches = [g for g in groups.values()
                if (not search or search.lower() in (g['search_text'] + ' ' + g['number']).lower())
                and (not question_type or g['bank_type'] == question_type)
                and (not tag_ids or any(t['tag_type'] == tag_family and t['tag_id'] in tag_ids for t in g['tags']))]
     visible = matches[offset:offset+page_size]
+    if tag_map is None and visible:
+        visible_tag_map = tags_by_question(c, [qid for g in visible for qid in g['question_ids']])
+        for group in visible:
+            for qid in group['question_ids']:
+                tags = visible_tag_map.get(qid, [])
+                group['tags'].extend(tags)
+                if tags:
+                    group['tagged_count'] += 1
     difficulty = statistics(c, [qid for g in visible for qid in g["question_ids"]])
+    visible_group_ids = [g['id'] for g in visible]
+    docs_by_group = contents_by_group(c, visible_group_ids, user['school_id'])
+    units_by_group = {}
+    for start in range(0, len(visible_group_ids), 400):
+        batch = visible_group_ids[start:start + 400]
+        for r in c.execute('select group_id,question_id,child_key from question_content_bindings where group_id in (%s)' % ','.join('?' for _ in batch), batch):
+            units_by_group.setdefault(r['group_id'], []).append(dict(r))
     for group in visible:
         qid = group['question_ids'][0]
-        binding = content(c, qid, user['school_id'])
+        binding = docs_by_group.get(group['id'])
         url = lambda aid: base_path+'/api/question-bank/assets/'+quote(aid)+'?question_id='+quote(qid)
         if binding:
             group['html'] = render_question(binding['document'], asset_url=url, compact_layout=True)
@@ -177,7 +232,7 @@ def library(repo, user, batch_id='', paper_id='', search='', offset=0, page_size
             answer = q['answer'].get('answer', '') if isinstance(q['answer'], dict) else q['answer']
             group['solution_html'] = render_markdown('参考答案：'+str(answer or '待确认')) + render_markdown(q['analysis'])
         children = {child['key']: child.get('label', child['key']) for child in (binding['document'].get('children', []) if binding else [])}
-        units = [dict(r) for r in c.execute('select question_id,child_key from question_content_bindings where group_id=?', (group['id'],))]
+        units = units_by_group.get(group['id'], [])
         labels = {r['question_id']: children.get(r['child_key'], '') for r in units}
         group['difficulty_units'] = [{'id': qid, 'label': labels.get(qid, ''), 'difficulty_stats': difficulty[qid]} for qid in group['question_ids']]
         group['html'] = '<div class="question-difficulty-list">' + ''.join(badge(unit['difficulty_stats'], unit['label']) for unit in group['difficulty_units']) + '</div>' + group['html']

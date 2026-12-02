@@ -3306,6 +3306,23 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                         self._send_html(teacher_page)
                 else:
                     self._send_error(HTTPStatus.FORBIDDEN, "教师或管理员账号才能进入教师工作台。", user=user)
+            elif path == "/api/learning/bank":
+                if not user:
+                    self._send_json({"error": "unauthorized", "message": "请先登录"}, status=HTTPStatus.UNAUTHORIZED)
+                    return
+                if user.get("must_change_password"):
+                    raise PasswordChangeRequired("请先完成密码修改")
+                from . import student_learning
+                student_learning.require_student(user)
+                if not learning.enabled(conn):
+                    raise ResourceNotFound("学习模块未启用")
+                result = student_learning.bank_page_data(
+                    PhysicsRepository(conn),
+                    user,
+                    parse_qs(parsed.query),
+                    self._base_path(),
+                )
+                self._send_json({"ok": True, "result": result})
             elif path == "/api/admin/users":
                 if not user or user["role"] != "admin":
                     self._send_json(

@@ -126,22 +126,172 @@
   drawer.addEventListener('keydown',e=>{if(e.key==='Escape'&&drawer.open){e.preventDefault();close();}if(e.key==='Tab'&&drawer.open&&compactFilters.matches){const nodes=[summary,...drawer.querySelectorAll('input,select,button,a,details>summary')].filter(n=>n.getClientRects().length&&!n.disabled);const first=nodes[0],last=nodes.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}});
   compactFilters.addEventListener('change',()=>{if(compactFilters.matches)close();else sync();});sync();
  });
- document.querySelectorAll('.student-workspace .learning-form').forEach(f=>{
-  const action=f.dataset.action;if(!['bank-start','bank-add-wrong','student-preferences','wrong-mastered','daily-similar','daily-more'].includes(action))return;
-  const requestKey=key();f.addEventListener('submit',async e=>{
-   e.preventDefault();e.stopImmediatePropagation();if(action==='wrong-mastered'&&!confirm('确认已掌握这道题？确认后整道题将移出错题本，不再提示复习。首次作答和重做记录会保留。'))return;const status=f.querySelector('[role=status]'),button=f.querySelector('button[type=submit],button:not([type])');button.disabled=true;status.textContent='正在保存…';
-   try{
-    const d=await request(action,{...payload(f),request_key:requestKey,...(action==='wrong-mastered'?{confirmed:true}:{})});
-    if(action==='wrong-mastered'&&wrongFilters){
-     const url=new URL(location.href);
-     url.searchParams.set('mastered','1');
-     if(url.href===location.href)location.reload();
-     else location.replace(url.href);
-    }else location.assign(d.url||'app');
-   }
-   catch(err){status.textContent=err.message;button.disabled=false;}
+ const bindLearningForms=scope=>{
+  scope.querySelectorAll('.learning-form').forEach(f=>{
+   if(f.dataset.studentBound==='1')return;
+   const action=f.dataset.action;if(!['bank-start','bank-add-wrong','student-preferences','wrong-mastered','daily-similar','daily-more'].includes(action))return;
+   f.dataset.studentBound='1';
+   const requestKey=key();f.addEventListener('submit',async e=>{
+    e.preventDefault();e.stopImmediatePropagation();if(action==='wrong-mastered'&&!confirm('确认已掌握这道题？确认后整道题将移出错题本，不再提示复习。首次作答和重做记录会保留。'))return;const status=f.querySelector('[role=status]'),button=f.querySelector('button[type=submit],button:not([type])');button.disabled=true;status.textContent='正在保存…';
+    try{
+     const d=await request(action,{...payload(f),request_key:requestKey,...(action==='wrong-mastered'?{confirmed:true}:{})});
+     if(action==='wrong-mastered'&&wrongFilters){
+      const url=new URL(location.href);
+      url.searchParams.set('mastered','1');
+      if(url.href===location.href)location.reload();
+      else location.replace(url.href);
+     }else location.assign(d.url||'app');
+    }
+    catch(err){status.textContent=err.message;button.disabled=false;}
+   });
   });
- });
+ };
+ bindLearningForms(document.querySelector('.student-workspace')||document);
+ const bankList=document.querySelector('[data-student-bank-list]');
+ if(bankList){
+  const summaryEl=document.querySelector('[data-bank-summary]');
+  const loadMoreBtn=document.querySelector('[data-bank-load-more]');
+  const loadStatusEl=document.querySelector('[data-bank-load-status]');
+  const paginationEl=document.querySelector('[data-student-bank-pagination]');
+  const toolbarEl=document.querySelector('.student-bank-toolbar');
+  let loadedStart=Number(bankList.dataset.page)||1;
+  let loadedEnd=Number(bankList.dataset.loadedEnd)||loadedStart;
+  let pageSize=Number(bankList.dataset.pageSize)||10;
+  let totalGroups=Number(bankList.dataset.totalGroups)||0;
+  let totalUnits=Number(bankList.dataset.totalUnits)||0;
+  let totalPages=Number(bankList.dataset.totalPages)||1;
+  let activeController=null;
+
+  const buildPageNumbers=(current,total)=>{
+   if(total<=7)return Array.from({length:total},(_,i)=>i+1);
+   const pages=[1];
+   const left=Math.max(2,current-1),right=Math.min(total-1,current+1);
+   if(left>2)pages.push(null);
+   for(let i=left;i<=right;i++)pages.push(i);
+   if(right<total-1)pages.push(null);
+   pages.push(total);
+   return pages;
+  };
+
+  const pageHref=p=>{
+   const u=new URL(location.href);
+   u.searchParams.set('module','bank');
+   u.searchParams.set('page_size',String(pageSize));
+   u.searchParams.set('page',String(p));
+   return 'app?'+u.searchParams.toString();
+  };
+
+  const updateControls=()=>{
+   if(summaryEl){
+    if(totalGroups===0){
+     summaryEl.textContent='匹配 0 道题（0 个作答单元）';
+    }else if(loadedStart===loadedEnd){
+     const startIdx=(loadedStart-1)*pageSize+1;
+     const endIdx=Math.min(totalGroups,loadedEnd*pageSize);
+     summaryEl.textContent=`匹配 ${totalGroups} 道题（${totalUnits} 个作答单元）· 当前第 ${loadedStart} / ${totalPages} 页（第 ${startIdx}–${endIdx} 题）`;
+    }else{
+     const startIdx=(loadedStart-1)*pageSize+1;
+     const endIdx=Math.min(totalGroups,loadedEnd*pageSize);
+     summaryEl.textContent=`匹配 ${totalGroups} 道题（${totalUnits} 个作答单元）· 已加载第 ${loadedStart}–${loadedEnd} / ${totalPages} 页（第 ${startIdx}–${endIdx} 题）`;
+    }
+   }
+   if(loadMoreBtn){
+    const hasNext=loadedEnd<totalPages&&totalGroups>0;
+    loadMoreBtn.hidden=!hasNext;
+    loadMoreBtn.disabled=false;
+    if(hasNext)loadMoreBtn.textContent=`加载下一批（第 ${loadedEnd+1} / ${totalPages} 页）`;
+   }
+   if(paginationEl){
+    const parts=[];
+    if(loadedStart>1)parts.push(`<a href="${pageHref(loadedStart-1)}" data-bank-page="${loadedStart-1}">上一页</a>`);
+    if(totalGroups>0){
+     for(const num of buildPageNumbers(loadedEnd,totalPages)){
+      if(num===null)parts.push('<span class="student-pagination-ellipsis" aria-hidden="true">…</span>');
+      else if(num===loadedEnd)parts.push(`<a href="${pageHref(num)}" data-bank-page="${num}" aria-current="page">${num}</a>`);
+      else parts.push(`<a href="${pageHref(num)}" data-bank-page="${num}">${num}</a>`);
+     }
+    }
+    if(loadedEnd<totalPages)parts.push(`<a href="${pageHref(loadedEnd+1)}" data-bank-page="${loadedEnd+1}">下一页</a>`);
+    parts.push(`<span class="student-pagination-info" data-bank-page-info>第 ${loadedEnd} / ${totalPages} 页</span>`);
+    paginationEl.innerHTML=parts.join('');
+   }
+  };
+
+  const fetchBankPage=async(targetPage,mode)=>{
+   if(activeController)activeController.abort();
+   const controller=new AbortController();
+   activeController=controller;
+   if(loadMoreBtn)loadMoreBtn.disabled=true;
+   if(loadStatusEl)loadStatusEl.textContent=mode==='append'?`正在加载第 ${targetPage} 页…`:`正在切换到第 ${targetPage} 页…`;
+   const q=new URLSearchParams(location.search);
+   q.set('module','bank');
+   q.set('page',String(targetPage));
+   q.set('page_size',String(pageSize));
+   try{
+    const r=await fetch('api/learning/bank?'+q.toString(),{signal:controller.signal,cache:'no-store'});
+    const d=await r.json();
+    if(!r.ok||d.ok===false)throw Error(d.error?.message||d.message||'加载失败，请重试');
+    if(controller!==activeController)return;
+    const res=d.result;
+    pageSize=res.page_size;
+    totalGroups=res.total_groups;
+    totalUnits=res.total_units;
+    totalPages=res.total_pages;
+    if(mode==='append'){
+     if(res.items_html){
+      const batch=document.createElement('div');
+      batch.className='student-bank-batch';
+      batch.innerHTML=res.items_html;
+      bankList.append(batch);
+      bindLearningForms(batch);
+      window.HSPRenderQuestionMath?.(batch);
+     }
+     loadedEnd=res.page;
+    }else{
+     bankList.innerHTML=res.items_html||'<p class="student-bank-empty">没有匹配的题目，请调整筛选条件。</p>';
+     bindLearningForms(bankList);
+     window.HSPRenderQuestionMath?.(bankList);
+     loadedStart=res.page;
+     loadedEnd=res.page;
+     if(mode==='navigate'){
+      const nextUrl=new URL(location.href);
+      nextUrl.searchParams.set('module','bank');
+      nextUrl.searchParams.set('page_size',String(pageSize));
+      nextUrl.searchParams.set('page',String(res.page));
+      history.pushState({bankPage:res.page},'',nextUrl.toString());
+      toolbarEl?.scrollIntoView({block:'start'});
+     }
+    }
+    bankList.dataset.page=String(loadedStart);
+    bankList.dataset.loadedEnd=String(loadedEnd);
+    if(loadStatusEl)loadStatusEl.textContent='';
+    updateControls();
+   }catch(err){
+    if(err.name==='AbortError')return;
+    if(loadStatusEl)loadStatusEl.textContent=err.message||'加载失败，请重试';
+    if(loadMoreBtn)loadMoreBtn.disabled=false;
+   }finally{
+    if(activeController===controller)activeController=null;
+   }
+  };
+
+  loadMoreBtn?.addEventListener('click',()=>{
+   if(loadedEnd<totalPages)fetchBankPage(loadedEnd+1,'append');
+  });
+  paginationEl?.addEventListener('click',e=>{
+   const link=e.target.closest('a[data-bank-page]');
+   if(!link||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+   e.preventDefault();
+   const targetPage=Number(link.dataset.bankPage);
+   if(targetPage>=1&&targetPage<=totalPages)fetchBankPage(targetPage,'navigate');
+  });
+  window.addEventListener('popstate',()=>{
+   const u=new URL(location.href);
+   if((u.searchParams.get('module')||'today')!=='bank')return;
+   const targetPage=Math.max(1,Number(u.searchParams.get('page')||'1'));
+   fetchBankPage(targetPage,'popstate');
+  });
+ }
  document.querySelectorAll('.student-practice-form').forEach(f=>{
   const status=f.querySelector('[role=status]'),id=f.elements.wrong_id?.value||f.elements.trial_id?.value;
   const draft='hsp-student-practice-'+id;let requestKey=key();
