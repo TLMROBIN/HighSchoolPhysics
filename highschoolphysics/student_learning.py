@@ -12,7 +12,7 @@ from .repository import loads, dumps
 from . import learning, question_bank
 from .question_difficulty import statistics, badge
 from .question_rendering import render_question, render_markdown
-from .question_content import render_snapshot_solution, snapshot_content
+from .question_content import render_snapshot_solution, snapshot_content, snapshot_contents_bulk
 from .exam_views import esc
 
 TYPES = {'single_choice': '单选题', 'multiple_choice': '多选题', 'fill': '填空题',
@@ -20,6 +20,9 @@ TYPES = {'single_choice': '单选题', 'multiple_choice': '多选题', 'fill': '
 LEVELS = ('送分', '基础', '巩固', '拔高', '挑战', '未分级')
 KINDS = {'knowledge': '知识点', 'ability': '能力点', 'literacy': '素养点'}
 CHOICE = ('single_choice', 'multiple_choice')
+WRONG_PAGE_SIZE = 10
+WRONG_PAGE_SIZES = (5, 10, 20)
+WRONG_FILTER_FIELDS = ('search', 'knowledge', 'ability', 'literacy', 'cause', 'weak_knowledge', 'type', 'level')
 BANK_PAGE_SIZES = (10, 20, 50)
 DEFAULT_BANK_PAGE_SIZE = 10
 
@@ -55,6 +58,8 @@ def migrate(c):
     from .daily import migrate as migrate_daily
     migrate_daily(c)
     c.execute('create index if not exists idx_question_tags_lookup on question_tags(tag_type,tag_id,enabled,question_id)')
+    if 'is_active' in {r['name'] for r in c.execute('pragma table_info(wrong_questions)')}:
+        c.execute('create index if not exists idx_wrong_questions_student_active on wrong_questions(student_id,is_active,created_at desc)')
     c.commit()
 
 
@@ -314,11 +319,12 @@ def group_result(results):
     return {'outcome':outcome,'parts':results}
 
 
-def personal_progress(c, w):
+def personal_progress(c, w, *, redo_rows=None):
     today=datetime.now(learning.TZ).date()
     due=learning.day(w['submitted_at'])+timedelta(days=1)
     count=0; last='需再练'; pending=False
-    for a in c.execute('select * from student_personal_redos where wrong_id=? order by submitted_at,id',(w['id'],)):
+    rows = redo_rows if redo_rows is not None else c.execute('select * from student_personal_redos where wrong_id=? order by submitted_at,id',(w['id'],))
+    for a in rows:
         if a['purpose']=='learn': continue
         if a['outcome']=='pending': pending=True; continue
         d=learning.day(a['submitted_at']);last=learning.LABELS[a['outcome']]
@@ -331,23 +337,60 @@ def personal_progress(c, w):
 
 def wrongs(repo, user, *, include_difficulty=True):
     c=repo.conn
-    rows=[dict(r) for r in c.execute('''select w.* from wrong_questions w join assessment_sessions a on a.id=w.assessment_id
-        where w.student_id=? and w.is_active=1 and a.grading_status='published' order by w.created_at desc,w.id''',(user['id'],))]
+    rows=c.execute('''select w.*,
+            s.id as _snap_id, s.assessment_id as _snap_assessment_id, s.question_id as _snap_question_id,
+            s.question_version as _snap_question_version, s.position as _snap_position, s.stem as _snap_stem,
+            s.options_json as _snap_options_json, s.answer_json as _snap_answer_json,
+            s.grading_rule_json as _snap_grading_rule_json, s.points as _snap_points,
+            s.ontology_version_id as _snap_ontology_version_id,
+            s.tag_snapshot_json as _snap_tag_snapshot_json
+        from wrong_questions w
+        join assessment_sessions a on a.id=w.assessment_id
+        join student_responses r on r.id=w.response_id
+        join question_version_snapshots s on s.id=r.snapshot_id
+        where w.student_id=? and w.is_active=1 and a.grading_status='published'
+        order by w.created_at desc,w.id''',(user['id'],)).fetchall()
     mastered={r[0] for r in c.execute('select wrong_id from student_mastered_wrongs where student_id=?', (user['id'],))}
     unique={}
-    for w in rows:
-        if w['id'] in mastered: continue
-        if w['question_id'] in unique: continue
-        s=learning.snapshot(c,w)
-        w.update(snapshot=s,kind=s['question_type'],tag_list=loads(s['tag_snapshot_json'],[]),stem=s['stem'],personal=False)
-        w['progress']=learning.progress(c,w)
-        unique[w['question_id']]=w
-    for r in c.execute('''select w.id,w.trial_id,w.created_at,t.* from student_personal_wrongs w
-        join student_bank_trials t on t.id=w.trial_id where w.student_id=? order by w.created_at desc''',(user['id'],)):
+    exam_items=[]
+    for row in rows:
+        raw=dict(row)
+        s={
+            'id': raw.pop('_snap_id'),
+            'assessment_id': raw.pop('_snap_assessment_id'),
+            'question_id': raw.pop('_snap_question_id'),
+            'question_version': raw.pop('_snap_question_version'),
+            'position': raw.pop('_snap_position'),
+            'stem': raw.pop('_snap_stem'),
+            'options_json': raw.pop('_snap_options_json'),
+            'answer_json': raw.pop('_snap_answer_json'),
+            'grading_rule_json': raw.pop('_snap_grading_rule_json'),
+            'points': raw.pop('_snap_points'),
+            'ontology_version_id': raw.pop('_snap_ontology_version_id'),
+            'tag_snapshot_json': raw.pop('_snap_tag_snapshot_json'),
+        }
+        s['question_type']=loads(s['grading_rule_json'],{}).get('type','fill')
+        if raw['id'] in mastered or raw['question_id'] in unique:
+            continue
+        raw.update(snapshot=s,kind=s['question_type'],tag_list=loads(s['tag_snapshot_json'],[]),stem=s['stem'],personal=False)
+        unique[raw['question_id']]=raw
+        exam_items.append((raw, s))
+    if exam_items:
+        progress_map=learning.progress_bulk(c, user['id'], exam_items, mastered_ids=mastered)
+        for raw, _ in exam_items:
+            raw['progress']=progress_map[raw['id']]
+    personal_rows=c.execute('''select w.id,w.trial_id,w.created_at,t.* from student_personal_wrongs w
+        join student_bank_trials t on t.id=w.trial_id where w.student_id=? order by w.created_at desc''',(user['id'],)).fetchall()
+    personal_redos=defaultdict(list)
+    if personal_rows:
+        for redo in c.execute('select * from student_personal_redos where student_id=? order by submitted_at,id',(user['id'],)):
+            personal_redos[redo['wrong_id']].append(redo)
+    for r in personal_rows:
         w=dict(r);w['id']=r[0];w['trial_id']=r[1]
         if w['id'] in mastered or w['question_id'] in unique: continue
         w.update(personal=True,kind=w['question_type'],tag_list=loads(w['tags_json'],[]),stem=loads(w['document_json'],{})['stem_md'])
-        w['progress']=personal_progress(c,w);unique[w['question_id']]=w
+        w['progress']=personal_progress(c,w,redo_rows=personal_redos.get(w['id'],()))
+        unique[w['question_id']]=w
     stats = statistics(c, list(unique)) if include_difficulty else {}
     # Only bank_type is needed here; get_question would repeat the already
     # batched difficulty calculation once per wrong question.
@@ -360,6 +403,7 @@ def wrongs(repo, user, *, include_difficulty=True):
     for w in unique.values():
         if include_difficulty:
             w['level'] = stats[w['question_id']]['label']
+            w['_difficulty_stats'] = stats[w['question_id']]
         bank_kind=bank_kinds.get(w['question_id'],'unknown')
         w['filter_kind']='structured' if bank_kind=='solution' else bank_kind if bank_kind!='unknown' else w['kind']
     return list(unique.values())
@@ -367,9 +411,13 @@ def wrongs(repo, user, *, include_difficulty=True):
 
 def group_wrongs(repo, user, *, include_difficulty=True):
     """Merge display/review by the frozen parent revision, never by a paper number."""
+    wrong_list = wrongs(repo, user, include_difficulty=include_difficulty)
+    snapshot_ids = [w['snapshot']['id'] for w in wrong_list if not w['personal']]
+    contents = snapshot_contents_bulk(repo.conn, snapshot_ids, user['school_id'])
     groups={}
-    for w in wrongs(repo, user, include_difficulty=include_difficulty):
-        content=None if w['personal'] else snapshot_content(repo.conn,w['snapshot']['id'],user['school_id'])
+    for w in wrong_list:
+        content=None if w['personal'] else contents.get(w['snapshot']['id'])
+        w['_content']=content
         revision=w.get('revision_id') if w['personal'] else (content or {}).get('revision_id')
         document=loads(w['document_json'],{}) if w['personal'] else (content or {}).get('document',{})
         child=w.get('child_key','') if w['personal'] else (content or {}).get('child_key','')
@@ -459,7 +507,8 @@ def group_practice(repo,user,g,base_path,next_url,catalog_items=None):
     else:
         body+='<p>当前没有可提交的小问，待确认的小问需等待教师处理。</p>'
     # Load all active-exercise figures, including options, without a viewport gate.
-    return ('<article class="student-practice" id="practice"><h2>第 %s 次重做</h2>%s%s<button type="button" class="secondary" data-student-solution="group-solution" data-id="%s">查看答案与解析</button><div class="solution-output" role="status"></div><a class="practice-next" href="%s" hidden>下一题</a></article>'%(group_attempt_count(c,user,g)+1,body,form,esc(g['id']),esc(next_url))).replace('loading="lazy"', 'loading="eager"')
+    tags_html = tag_links([t for m in g['members'] for t in m.get('tag_list', [])])
+    return ('<article class="student-practice" id="practice"><h2>第 %s 次重做</h2>%s%s%s<button type="button" class="secondary" data-student-solution="group-solution" data-id="%s">查看答案与解析</button><div class="solution-output" role="status"></div><a class="practice-next" href="%s" hidden>下一题</a></article>'%(group_attempt_count(c,user,g)+1,tags_html,body,form,esc(g['id']),esc(next_url))).replace('loading="lazy"', 'loading="eager"')
 
 
 def library_layout(sidebar,body):
@@ -518,6 +567,7 @@ def filters(repo,user,module,params,bank=False):
             '<option value="%s"%s>%s</option>'%(esc(k),' selected' if selected(key)==k else '',esc(v)) for k,v in items))
     remember = ' data-remember-wrong-filters="%s"' % esc(user['id']) if module == 'wrong' else ''
     reset_url = 'app?module='+module+('&filters=1' if remember else '')
+    reset_attr = ' data-wrong-reset' if module == 'wrong' else ''
     page_size_picker = ''
     if bank:
         current_size = selected('page_size') or str(DEFAULT_BANK_PAGE_SIZE)
@@ -528,7 +578,7 @@ def filters(repo,user,module,params,bank=False):
     return '<aside class="student-filter-sidebar"><details class="student-filter-drawer" data-filter-scope="'+module+'" open><summary aria-label="展开或收起筛选条件" title="筛选条件"><svg class="student-filter-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8Z"/></svg><span class="student-filter-title">筛选条件</span></summary><form method="get" class="student-filters"'+remember+'>'+hidden('module',module)+(hidden('filters','1') if remember else '')+'<label>搜索题目<input type="search" name="search" value="'+esc(selected('search'))+'"></label>'+knowledge_picker(catalog['knowledge'],selected('knowledge'))+''.join(
         picker(k,label,[(t['id'],t['path_text']) for t in catalog[k]]) for k,label in KINDS.items() if k!='knowledge')+(picker('cause','我标记的错因',[('unmarked','尚未标记')]+list(CAUSES.items()))+picker('weak_knowledge','我标记的薄弱知识点',[('marked','已主动标记薄弱'),('unmarked','尚未标记薄弱')]+marked_tags_for_student(repo.conn,user)) if module=='wrong' else '')+picker('type','题型',list(TYPES.items()))+picker('level','难度',[(l,l) for l in LEVELS])+(
         picker('batch','导入批次',[(r['id'],r['source_file_name']) for r in repo.conn.execute('select id,source_file_name from question_import_batches where school_id=? order by created_at desc',(user['school_id'],))])+
-        picker('paper','试卷',[(r['id'],r['title']) for r in question_bank.list_papers(repo,user)]) + page_size_picker if bank else '')+'<button>筛选</button><a href="'+esc(reset_url)+'">重置筛选</a></form></details></aside>'
+        picker('paper','试卷',[(r['id'],r['title']) for r in question_bank.list_papers(repo,user)]) + page_size_picker if bank else '')+'<button>筛选</button><a href="'+esc(reset_url)+'"'+reset_attr+'>重置筛选</a></form></details></aside>'
 
 
 def first_record(c,w):
@@ -546,12 +596,33 @@ def first_record(c,w):
     return '<p class="first-score">首次作答得分：%s</p>'%esc(score)
 
 
-def wrong_render(c,w,user,base_path):
-    from .learning_views import question_fragment,question_part_context
+def wrong_render(c,w,user,base_path,*,difficulty_stats=None):
+    from .learning_views import question_fragment
     if w['personal']:
         t=dict(w,id=w['trial_id'])
         return trial_render(t,base_path,whole_group=True)
-    return question_fragment(c,w['snapshot'],user,base_path,whole_group=True)
+    return question_fragment(c,w['snapshot'],user,base_path,whole_group=True,difficulty_stats=difficulty_stats,content=w.get('_content'))
+
+
+def tag_links(tags, *, active=None):
+    order = {'knowledge': 0, 'ability': 1, 'literacy': 2}
+    seen = set()
+    items = []
+    for t in sorted(tags or (), key=lambda item: order.get(item.get('tag_type'), 9)):
+        kind = t.get('tag_type')
+        tid = t.get('tag_id')
+        name = t.get('name')
+        if kind not in KINDS or not tid or not name or (kind, tid) in seen:
+            continue
+        seen.add((kind, tid))
+        is_active = bool(active and active.get(kind) == tid)
+        cls = 'pill tag-link tag-link-%s%s' % (esc(kind), ' is-active' if is_active else '')
+        aria = ' aria-current="true"' if is_active else ''
+        items.append(
+            '<a class="%s" href="app?module=bank&amp;%s=%s" title="前往题库查看该%s相关题目"%s>%s：%s</a>'
+            % (cls, esc(kind), quote(tid), esc(KINDS[kind]), aria, esc(KINDS[kind]), esc(name))
+        )
+    return '<div class="student-tag-links" aria-label="相关标签">%s</div>' % ''.join(items) if items else ''
 
 
 def controls(rows,kind):
@@ -604,7 +675,9 @@ def practice(repo,user,w,base_path,next_url,group=None,catalog_items=None):
             result+=form('bank-add-wrong',hidden('trial_id',w['id'])+'<p>是否将这道题加入错题本？</p><button>加入错题本</button><a href="app?module=bank">暂不加入</a>')
         f=''
     # Load all active-exercise figures, including options, without a viewport gate.
-    return ('<article class="student-practice" id="practice"><h2>%s</h2>%s%s%s<button type="button" class="secondary" data-student-solution="%s" data-id="%s">查看答案与解析</button><div class="solution-output" role="status"></div><a class="practice-next" href="%s" hidden>下一题</a></article>'%(number,stem,f,result,solution,esc(sid),esc(next_url))).replace('loading="lazy"', 'loading="eager"')
+    practice_tags = loads(w.get('tags_json'), []) if trial else [t for m in (group['members'] if group else [w]) for t in m.get('tag_list', [])]
+    tags_html = tag_links(practice_tags)
+    return ('<article class="student-practice" id="practice"><h2>%s</h2>%s%s%s%s<button type="button" class="secondary" data-student-solution="%s" data-id="%s">查看答案与解析</button><div class="solution-output" role="status"></div><a class="practice-next" href="%s" hidden>下一题</a></article>'%(number,tags_html,stem,f,result,solution,esc(sid),esc(next_url))).replace('loading="lazy"', 'loading="eager"')
 
 
 def graph(repo,user):
@@ -819,14 +892,13 @@ def bank_page_data(repo, user, params, base_path=''):
             content = render_question(doc, compact_layout=True)
             labels = {}
         parts = ['<article class="student-bank-question">', content]
+        active_tags = {k: value(k) for k in KINDS if value(k)}
         for r in g['rows']:
             mid = r['id']
             label = '小问 ' + labels.get(r['child_key'], r['child_key']) if binding and r['child_key'] else '本题'
             parts.append(
                 badge(stats[mid], label)
-                + '<p>'
-                + ''.join('<span class="pill">%s：%s</span>' % (KINDS.get(t['tag_type'], '标签'), esc(t['name'])) for t in tags_by_qid.get(mid, []))
-                + '</p>'
+                + tag_links(tags_by_qid.get(mid, []), active=active_tags)
                 + form('bank-start', hidden('question_id', mid) + '<button>试做%s</button>' % esc(label))
             )
         parts.append('</article>')
@@ -861,8 +933,24 @@ def bank(repo,user,params,base_path):
         )
     else:
         summary = '匹配 %s 道题（%s 个作答单元）' % (data['total_groups'], data['total_units'])
+    value = lambda k: (params.get(k) or [''])[0]
+    active_banner = ''
+    if any(value(k) for k in KINDS):
+        catalog = question_bank.taxonomy(repo, user)
+        labels = []
+        for kind, title in KINDS.items():
+            selected = value(kind)
+            if not selected:
+                continue
+            item = next((t for t in catalog[kind] if t['id'] == selected), None)
+            labels.append('%s：%s' % (title, item.get('path_text') or item['name'] if item else selected))
+        if labels:
+            active_banner = (
+                '<div class="student-active-filter"><span>当前筛选：<strong>%s</strong></span>'
+                '<a href="app?module=bank">查看全部题目</a></div>' % esc(' · '.join(labels))
+            )
     out = [
-        '<div class="student-bank-toolbar"><p data-bank-summary role="status" aria-live="polite">%s</p></div>' % esc(summary),
+        '<div class="student-bank-toolbar"><p data-bank-summary role="status" aria-live="polite">%s</p>%s</div>' % (esc(summary), active_banner),
         '<div class="student-bank-list" data-student-bank-list data-page="%s" data-page-size="%s" data-total-groups="%s" data-total-units="%s" data-total-pages="%s" data-loaded-end="%s">' % (
             page, data['page_size'], data['total_groups'], data['total_units'], total_pages, page
         ),
@@ -900,6 +988,224 @@ def bank(repo,user,params,base_path):
 def due_groups(c, uid, all_wrongs):
     types, levels = preferences(c, uid)
     return [g for g in all_wrongs if any(w['progress']['available'] and (not types or w.get('filter_kind',w['kind']) in types) and (not levels or w['level'] in levels) for w in g['members'])]
+
+
+def _wrong_page_window(page, total_pages):
+    return _bank_page_numbers(page, total_pages)
+
+
+def _wrong_query_url(params, page, page_size):
+    query = {'module': 'wrong', 'filters': '1'}
+    for field in WRONG_FILTER_FIELDS:
+        val = (params.get(field) or [''])[0]
+        if val:
+            query[field] = val
+    if page > 1:
+        query['page'] = str(page)
+    if page_size != WRONG_PAGE_SIZE:
+        query['page_size'] = str(page_size)
+    return 'app?' + urlencode(query)
+
+
+def _wrong_active_filter_summary(repo, user, params):
+    from .wrong_causes import CAUSES
+    value = lambda k: (params.get(k) or [''])[0]
+    labels = []
+    if value('search'):
+        labels.append('搜索：%s' % value('search'))
+    if any(value(k) for k in KINDS):
+        catalog = question_bank.taxonomy(repo, user)
+        for kind, title in KINDS.items():
+            selected = value(kind)
+            if not selected:
+                continue
+            item = next((t for t in catalog[kind] if t['id'] == selected), None)
+            labels.append('%s：%s' % (title, item['name'] if item else selected))
+    if value('cause'):
+        c_val = value('cause')
+        labels.append('错因：%s' % ('尚未标记' if c_val == 'unmarked' else CAUSES.get(c_val, c_val)))
+    if value('weak_knowledge'):
+        wk_val = value('weak_knowledge')
+        if wk_val == 'marked':
+            labels.append('薄弱知识点：已主动标记薄弱')
+        elif wk_val == 'unmarked':
+            labels.append('薄弱知识点：尚未标记薄弱')
+        else:
+            from .weak_knowledge import _school_nodes
+            node = _school_nodes(repo.conn, user['school_id']).get(wk_val)
+            labels.append('薄弱知识点：%s' % (node['name'] if node else wk_val))
+    if value('type'):
+        t_val = value('type')
+        labels.append('题型：%s' % TYPES.get(t_val, t_val))
+    if value('level'):
+        labels.append('难度：%s' % value('level'))
+    return labels
+
+
+def _visible_difficulty_stats(c, visible_groups):
+    needed = set()
+    existing = {}
+    pairs = set()
+    for g in visible_groups:
+        for w in g['members']:
+            needed.add(w['question_id'])
+            if '_difficulty_stats' in w:
+                existing[w['question_id']] = w['_difficulty_stats']
+        anchor = g['anchor']
+        if not anchor['personal'] and g.get('revision_id') and g['document'].get('children'):
+            pairs.add((anchor['assessment_id'], g['revision_id']))
+    for aid, rev_id in pairs:
+        for row in c.execute(
+            """select s.question_id
+               from question_version_snapshots s
+               left join snapshot_content_bindings b on b.snapshot_id=s.id
+               left join historical_content_corrections correction on correction.snapshot_id=s.id and correction.state='active'
+               where s.assessment_id=? and coalesce(correction.revision_id,b.revision_id)=?""",
+            (aid, rev_id),
+        ):
+            needed.add(row['question_id'])
+    missing = [qid for qid in needed if qid not in existing]
+    if missing:
+        existing.update(statistics(c, missing))
+    return existing
+
+
+def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, due_count=None, catalog_items=None):
+    require_student(user)
+    c = repo.conn
+    value = lambda k: (params.get(k) or [''])[0]
+    try:
+        page = max(1, int(value('page') or '1'))
+    except ValueError:
+        raise InvalidRequest('页码无效')
+    try:
+        page_size = int(value('page_size') or WRONG_PAGE_SIZE)
+    except ValueError:
+        raise InvalidRequest('每页数量无效')
+    if page_size not in WRONG_PAGE_SIZES:
+        raise InvalidRequest('每页数量无效')
+
+    if all_wrongs is None:
+        types, levels = preferences(c, user['id'])
+        all_wrongs = group_wrongs(
+            repo, user, include_difficulty=bool(levels or value('level'))
+        )
+        if due_count is None:
+            due_count = len(due_groups(c, user['id'], all_wrongs))
+    elif due_count is None:
+        due_count = len(due_groups(c, user['id'], all_wrongs))
+
+    tag_sets = tag_filters(repo, user, params)
+    cause_filter = value('cause')
+    weak_filter = value('weak_knowledge')
+    from .wrong_causes import matches as cause_matches, panel as cause_panel, states_for_groups
+    from .weak_knowledge import catalog as weak_catalog, matches as weak_matches, panel as weak_panel
+    from .learning_views import form, hidden
+
+    if catalog_items is None:
+        catalog_items = weak_catalog(repo, user)
+
+    cause_states = None
+    if cause_filter:
+        cause_states = states_for_groups(c, user, all_wrongs)
+        matched = [
+            g for g in all_wrongs
+            if any(match(w, params, tag_sets) for w in g['members'])
+            and cause_matches(c, user, g, cause_filter, states=cause_states)
+            and weak_matches(c, user, g, weak_filter)
+        ]
+    else:
+        matched = [
+            g for g in all_wrongs
+            if any(match(w, params, tag_sets) for w in g['members'])
+            and weak_matches(c, user, g, weak_filter)
+        ]
+
+    total = len(matched)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = min(page, total_pages)
+    offset = (page - 1) * page_size
+    visible = matched[offset:offset + page_size]
+    start = offset + 1 if total else 0
+    end = min(offset + page_size, total)
+
+    parts = []
+    if value('mastered'):
+        parts.append('<p class="student-wrong-status" role="status">已移出错题本，不再提示复习。</p>')
+
+    summary_text = (
+        '共 %s 道错题 · 第 %s / %s 页（当前显示第 %s–%s 题）' % (total, page, total_pages, start, end)
+        if total
+        else '共 0 道错题'
+    )
+    size_options = ''.join(
+        '<option value="%s"%s>%s 题/页</option>' % (sz, ' selected' if sz == page_size else '', sz)
+        for sz in WRONG_PAGE_SIZES
+    )
+    active_labels = _wrong_active_filter_summary(repo, user, params)
+    active_html = ''
+    if active_labels:
+        active_html = '<div class="student-wrong-active-filters">' + ''.join(
+            '<span class="pill">%s</span>' % esc(lbl) for lbl in active_labels
+        ) + '<a href="app?module=wrong&amp;filters=1" data-wrong-reset>重置筛选</a></div>'
+    parts.append(
+        '<div class="student-wrong-toolbar">'
+        '<div class="student-wrong-summary-row">'
+        '<p class="student-wrong-summary" role="status" aria-live="polite">%s</p>'
+        '<label class="student-page-size">每页<select data-wrong-page-size aria-label="每页显示题数">%s</select></label>'
+        '</div>%s</div>' % (esc(summary_text), size_options, active_html)
+    )
+
+    if visible:
+        diff_stats = _visible_difficulty_stats(c, visible)
+        if cause_states is None:
+            cause_states = states_for_groups(c, user, visible)
+        for idx, g in enumerate(visible, start):
+            w = g['anchor']
+            title = ('第 %s 题' % g['number']) if g['number'] else ('错题 %s' % idx)
+            wrong_tags = tag_links([t for m in g['members'] for t in m.get('tag_list', [])])
+            parts.append(
+                '<article class="student-wrong"><h3>%s</h3>%s%s%s%s%s<a href="app?practice=%s">查看、诊断与重做</a>%s</article>'
+                % (
+                    esc(title),
+                    wrong_tags,
+                    wrong_render(c, w, user, base_path, difficulty_stats=diff_stats),
+                    group_first_record(c, g, user),
+                    cause_panel(c, user, g, states=cause_states),
+                    weak_panel(repo, user, g, catalog_items=catalog_items, variant='wrong'),
+                    quote(g['id']),
+                    form('wrong-mastered', hidden('wrong_id', g['id']) + '<button type="submit">已掌握</button>'),
+                )
+            )
+    else:
+        parts.append('<p>没有匹配的错题，请调整筛选条件。</p>')
+
+    if total_pages > 1:
+        nav = ['<nav class="student-pagination" aria-label="错题本翻页" data-wrong-pagination>']
+        if page > 1:
+            nav.append('<a href="%s" data-wrong-page="%s">上一页</a>' % (esc(_wrong_query_url(params, page - 1, page_size)), page - 1))
+        for num in _wrong_page_window(page, total_pages):
+            if num is None:
+                nav.append('<span class="student-pagination-ellipsis" aria-hidden="true">…</span>')
+            elif num == page:
+                nav.append('<a href="%s" data-wrong-page="%s" aria-current="page">%s</a>' % (esc(_wrong_query_url(params, num, page_size)), num, num))
+            else:
+                nav.append('<a href="%s" data-wrong-page="%s">%s</a>' % (esc(_wrong_query_url(params, num, page_size)), num, num))
+        if page < total_pages:
+            nav.append('<a href="%s" data-wrong-page="%s">下一页</a>' % (esc(_wrong_query_url(params, page + 1, page_size)), page + 1))
+        nav.append('<span class="student-pagination-info">第 %s / %s 页</span></nav>' % (page, total_pages))
+        parts.append(''.join(nav))
+
+    return {
+        'html': ''.join(parts),
+        'total': total,
+        'page': page,
+        'page_size': page_size,
+        'total_pages': total_pages,
+        'start': start,
+        'end': end,
+        'due_count': due_count,
+    }
 
 
 def page(repo,user,params,base_path=''):
@@ -949,18 +1255,11 @@ def page(repo,user,params,base_path=''):
         out.append(daily_render(repo,user,all_wrongs,due,params))
     elif module=='wrong':
         out.append('<h2>错题本</h2>')
-        if value('mastered'):out.append('<p role="status">已移出错题本，不再提示复习。</p>')
-        tag_sets=tag_filters(repo,user,params)
-        from .wrong_causes import matches as cause_matches
-        from .weak_knowledge import matches as weak_matches, panel as weak_panel
-        matched=[g for g in all_wrongs if any(match(w,params,tag_sets) for w in g['members']) and cause_matches(c,user,g,value('cause')) and weak_matches(c,user,g,value('weak_knowledge'))]
-        cards=['<p>共 %s 道错题</p>'%len(matched)]
-        from .wrong_causes import panel as cause_panel
-        for i,g in enumerate(matched,1):
-            w=g['anchor'];title=('第 %s 题'%g['number']) if g['number'] else ('错题 %s'%i)
-            cards.append('<article class="student-wrong"><h3>%s</h3>%s%s%s%s<a href="app?practice=%s">查看、诊断与重做</a>%s</article>'%(esc(title),wrong_render(c,w,user,base_path),group_first_record(c,g,user),cause_panel(c,user,g),weak_panel(repo,user,g,catalog_items=wk_catalog,variant='wrong'),quote(g['id']),form('wrong-mastered',hidden('wrong_id',g['id'])+'<button type="submit">已掌握</button>')))
-        if not matched:cards.append('<p>没有匹配的错题，请调整筛选条件。</p>')
-        out.append(library_layout(filters(repo,user,'wrong',params),''.join(cards)))
+        wrong_data = wrong_book_page_data(repo, user, params, base_path, all_wrongs=all_wrongs, due_count=len(due), catalog_items=wk_catalog)
+        results_html = '<div class="student-wrong-results" data-wrong-results data-page="%s" data-page-size="%s" data-total-pages="%s">%s</div>' % (
+            wrong_data['page'], wrong_data['page_size'], wrong_data['total_pages'], wrong_data['html']
+        )
+        out.append(library_layout(filters(repo,user,'wrong',params), results_html))
     elif module=='history':
         out.append('<h2>历史测试</h2>'+('<p role="status">本轮复习已完成。</p>' if value('completed') else '')+history(repo,user))
     elif module in ('starmap', 'graph'):
@@ -972,6 +1271,6 @@ def page(repo,user,params,base_path=''):
     if wk_catalog is not None:
         out.append(weak_catalog_script(wk_catalog))
     out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261202-weak-knowledge-v1"><script src="assets/diagnosis.js?v=20261202-poll-v3" defer></script>')
-    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261203-bank-pagination"><script src="assets/student-learning.js?v=20261203-bank-pagination" defer></script>')
+    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261202-tag-jump-pagination-v1"><script src="assets/student-learning.js?v=20261202-tag-jump-pagination-v1" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()

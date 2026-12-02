@@ -140,7 +140,7 @@ def list_papers(repo, user):
         group by p.id order by p.created_at desc,p.id''', (user['school_id'],))]
 
 
-def library(repo, user, batch_id='', paper_id='', search='', offset=0, page_size=20, question_type='', tag_family='', tag_id='', base_path=''):
+def library(repo, user, batch_id='', paper_id='', search='', offset=0, page_size=20, question_type='', tag_family='', tag_id='', base_path='', render_items=True):
     reader(user)
     try:
         offset = max(0, int(offset))
@@ -200,6 +200,10 @@ def library(repo, user, batch_id='', paper_id='', search='', offset=0, page_size
                and (not question_type or g['bank_type'] == question_type)
                and (not tag_ids or any(t['tag_type'] == tag_family and t['tag_id'] in tag_ids for t in g['tags']))]
     visible = matches[offset:offset+page_size]
+    if not render_items:
+        return {'batches': batches, 'papers': [], 'groups': [],
+                'total': len(matches), 'offset': offset, 'page_size': page_size,
+                'scope_question_ids': [qid for g in matches for qid in g['question_ids']]}
     if tag_map is None and visible:
         visible_tag_map = tags_by_question(c, [qid for g in visible for qid in g['question_ids']])
         for group in visible:

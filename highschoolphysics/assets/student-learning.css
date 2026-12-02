@@ -178,13 +178,29 @@
 .daily-go:hover { background:#dff3ef; }
 .daily-rules { color:#41556f; }
 .daily-rules ul { margin:8px 0 0; padding-left:20px; line-height:1.7; }
-@media (max-width:720px) {
+ @media (max-width:720px) {
  .student-workspace .student-module-nav { display:flex; gap:4px; overflow-x:auto; scrollbar-width:thin; }
  .student-workspace .student-module-nav a { flex:0 0 auto; min-width:88px; padding-inline:12px; font-size:14px; }
  .daily-stats { grid-template-columns:repeat(2,minmax(0,1fr)); }
  .daily-item { flex-direction:column; align-items:stretch; }
  .daily-actions { min-width:0; }
 }
+
+.student-wrong-results { transition:opacity .15s ease; }
+.student-wrong-results.is-loading { opacity:.6; }
+.student-wrong-toolbar { display:flex; flex-direction:column; gap:10px; margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid #d8dee8; }
+.student-wrong-summary-row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.student-wrong-summary { margin:0; color:#41556f; }
+.student-page-size { display:inline-flex; align-items:center; gap:8px; color:#41556f; font-size:14px; }
+.student-page-size select { min-height:44px; width:auto; }
+.student-wrong-active-filters { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.student-wrong-active-filters .pill { margin:0; }
+.student-wrong-status { margin:0 0 12px; padding:10px 14px; border-radius:6px; background:#dff3ef; color:#08766f; }
+.student-wrong-error { margin:0 0 12px; padding:10px 14px; border-radius:6px; background:#fdecec; color:#9c1f1f; }
+.student-workspace .student-pagination a { display:inline-flex; align-items:center; justify-content:center; min-width:44px; min-height:44px; padding:0 12px; border:1px solid #d8dee8; border-radius:6px; text-decoration:none; color:#17212f; }
+.student-workspace .student-pagination a[aria-current="page"] { background:#08766f; border-color:#08766f; color:#fff; font-weight:600; }
+.student-workspace .student-pagination a:hover:not([aria-current="page"]) { background:#f4f7f9; }
+.student-workspace .student-wrong:nth-of-type(n+3) { content-visibility:auto; contain-intrinsic-size:auto none auto 28rem; }
 
 .weak-knowledge { margin:1rem 0; padding:1rem 0; border-top:1px solid #d9e5e2; }
 .weak-knowledge h4 { margin:0 0 .4rem; }
@@ -208,3 +224,16 @@
 .weak-knowledge-group-items { display:flex; flex-wrap:wrap; gap:.45rem; }
 .weak-knowledge-item small { display:block; font-size:.78rem; opacity:.85; }
 .weak-knowledge [role=status] { min-height:1.5em; margin-bottom:0; }
+
+.student-tag-links { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0 12px; }
+.student-workspace a.tag-link { display:inline-flex; align-items:center; min-height:34px; padding:4px 10px; border-radius:6px; border:1px solid #c7e0dd; background:#edf5f6; color:#0b5f58; font-size:.85rem; text-decoration:none; transition:background-color .15s,border-color .15s; }
+.student-workspace a.tag-link:hover { border-color:#08766f; background:#dff2ef; text-decoration:underline; text-underline-offset:3px; }
+.student-workspace a.tag-link-ability { background:#fdf3e1; color:#7c4a03; border-color:#efd6a8; }
+.student-workspace a.tag-link-ability:hover { border-color:#b7791f; background:#fbe7c2; }
+.student-workspace a.tag-link-literacy { background:#eef2f7; color:#334155; border-color:#cbd5e1; }
+.student-workspace a.tag-link-literacy:hover { border-color:#64748b; background:#e2e8f0; }
+.student-workspace a.tag-link.is-active { background:#08766f; color:#fff; border-color:#08766f; font-weight:600; }
+.student-workspace a.tag-link-ability.is-active { background:#b7791f; color:#fff; border-color:#b7791f; }
+.student-workspace a.tag-link-literacy.is-active { background:#475569; color:#fff; border-color:#475569; }
+.student-active-filter { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; margin:8px 0 14px; padding:10px 14px; border:1px solid #c7e0dd; border-radius:8px; background:#f0f8f6; color:#0b5f58; }
+.student-active-filter a { color:#08766f; font-weight:600; text-decoration:underline; text-underline-offset:3px; }

@@ -278,9 +278,12 @@
 
     // ---------- side panel ----------
     const panel = q('[data-starmap-panel]');
+    const bankUrl = n => DATA.audience === 'student'
+      ? `app?module=bank&${n.kind === 'ability' ? 'ability' : 'knowledge'}=${encodeURIComponent(n.id)}`
+      : `question-bank?tag_family=${encodeURIComponent(n.kind)}&tag_id=${encodeURIComponent(n.id)}`;
     const row = (id, extra = '') => {
       const n = byId.get(id), s = stats.get(id), lv = levelOf(id);
-      return `<button type="button" class="starmap-row" data-go="${esc(id)}"><i class="dot ${lv}"></i><span class="name">${esc(n.name)}</span><span class="meta">${esc(extra || (s ? pct(s.rate) + ' · ' + s.qs + '题' : '未考'))}</span></button>`;
+      return `<div class="starmap-row-item"><button type="button" class="starmap-row" data-go="${esc(id)}"><i class="dot ${lv}"></i><span class="name">${esc(n.name)}</span><span class="meta">${esc(extra || (s ? pct(s.rate) + ' · ' + s.qs + '题' : '未考'))}</span></button><a class="starmap-row-bank" href="${esc(bankUrl(n))}" title="前往题库筛选“${esc(n.name)}”相关题目" aria-label="前往题库查看${esc(n.name)}相关题目">题库</a></div>`;
     };
     const describe = s => {
       if (!s) return '还没有考过这个内容，星星保持暗色。';
@@ -337,6 +340,7 @@
       panel.innerHTML = `<button type="button" class="starmap-back" data-go="">← 返回概况</button>
         <p class="starmap-caption">${path || typeName(n)}</p>
         <h3>${esc(n.name)} <span class="starmap-chip">${typeName(n)}</span></h3>
+        <a class="starmap-bank-link" href="${esc(bankUrl(n))}">${DATA.audience === 'student' ? '前往题库练习' : '前往题库查看'}该${n.kind === 'ability' ? '能力' : '知识点'}相关题目 →</a>
         <div class="starmap-score" style="border-left-color:${COLORS[lv]}">
           <div><strong style="color:${lv === 'none' ? 'inherit' : COLORS[lv]}">${s ? pct(s.rate) : '—'}</strong><span>${classMode ? '全班正确率' : '正确率'}</span><em class="starmap-chip" style="color:${COLORS[lv]};border-color:${COLORS[lv]}">${LABEL[lv]}</em></div>
           <p>${describe(s)}</p>${s && s.qs >= 2 && s.qs < 4 ? '<p class="starmap-warn">题目还比较少，结论仅供参考。</p>' : ''}

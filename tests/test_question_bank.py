@@ -347,6 +347,22 @@ class QuestionBankTests(unittest.TestCase):
         self.assertEqual(filtered['total'],1)
         self.assertEqual(filtered['groups'][0]['question_ids'],[ids[0]])
 
+    def test_library_ability_filter_and_question_bank_url_tag_route(self):
+        ab=self.entry()['ability'][0]
+        kn=self.entry()['knowledge'][0]
+        for n in range(12):
+            qid=self.repo.create_question(self.user['id'],'能力分页题 %02d'%n,{'A':'1','B':'2'},{'answer':'A'},'解析','single_choice','测试','高三','','medium')['id']
+            self.repo.confirm_question_tags(self.user['id'],qid,knowledge_node_ids=[kn],ability_tag_ids=[ab],literacy_tag_ids=[])
+        page1=question_bank.library(self.repo,self.user,tag_family='ability',tag_id=ab,offset=0,page_size=10)
+        page2=question_bank.library(self.repo,self.user,tag_family='ability',tag_id=ab,offset=10,page_size=10)
+        self.assertGreaterEqual(page1['total'],12)
+        self.assertEqual(len(page1['groups']),10)
+        self.assertGreaterEqual(len(page2['groups']),2)
+        self.assertFalse({g['id'] for g in page1['groups']} & {g['id'] for g in page2['groups']})
+        status,_,body=self.server.request('GET','/question-bank?tag_family=knowledge&tag_id='+kn,headers={'Cookie':self.cookie})
+        self.assertEqual(status,200)
+        self.assertIn(b'data-question-bank',body)
+
 
 if __name__=='__main__':
     unittest.main()

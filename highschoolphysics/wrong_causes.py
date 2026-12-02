@@ -47,6 +47,20 @@ def scope(group):
     return hashlib.sha256(frozen.encode()).hexdigest(), frozen
 
 
+def states_for_groups(c, user, groups):
+    keys = {scope(g)[0] for g in groups}
+    if not keys:
+        return {}
+    result = {key: dict(scope_key=key, revision=0, causes=[]) for key in keys}
+    for row in c.execute('''select scope_key,revision,causes_json from student_wrong_cause_events
+        where student_id=? and school_id=? order by revision desc''',
+        (user['id'], user['school_id'])):
+        key = row['scope_key']
+        if key in keys and result[key]['revision'] == 0:
+            result[key] = dict(scope_key=key, revision=row['revision'], causes=json.loads(row['causes_json']))
+    return result
+
+
 def state(c, user, group):
     key, _ = scope(group)
     row = c.execute('''select revision,causes_json from student_wrong_cause_events
@@ -90,8 +104,8 @@ def save(repo, user, p):
     return state(repo.conn, user, group)
 
 
-def panel(c, user, group):
-    current = state(c, user, group)
+def panel(c, user, group, *, states=None):
+    current = states[scope(group)[0]] if states is not None else state(c, user, group)
     buttons = ''.join('<button type="button" class="wrong-cause-chip" data-cause="%s" aria-pressed="%s">%s</button>' %
                       (code, 'true' if code in current['causes'] else 'false', esc(label)) for code, label in CAUSES.items())
     status = '已保存：' + '、'.join(CAUSES[x] for x in current['causes']) if current['causes'] else '尚未标记'
@@ -102,8 +116,8 @@ def panel(c, user, group):
             esc(group['id']), current['scope_key'], current['revision'], buttons, esc(status))
 
 
-def matches(c,user,group,cause):
+def matches(c,user,group,cause,*,states=None):
     if not cause:return True
     if cause not in CAUSES and cause!='unmarked':return False
-    causes=state(c,user,group)['causes']
+    causes=(states[scope(group)[0]] if states is not None else state(c,user,group))['causes']
     return not causes if cause=='unmarked' else cause in causes

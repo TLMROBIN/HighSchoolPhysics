@@ -107,31 +107,104 @@ def outcome_for_snapshot(conn, snapshot_row, school_id, answer):
     from .response_workflow import snapshot_decision
     return snapshot_decision(conn,snapshot_row,school_id,answer)['outcome']
 
+def _evaluate_progress(originals, attempts, similar, is_mastered, today):
+    events = [(ts, 'wrong', 'original') for ts in originals]
+    events += [(submitted_at, outcome, purpose) for submitted_at, outcome, purpose, _ in attempts if purpose == 'verify']
+    events += [(ts, outcome, 'similar') for ts, outcome in similar]
+    count = 0
+    due = today
+    last = '需再练'
+    for date, result, purpose in sorted(events, key=lambda event: instant(event[0])):
+        d = day(date)
+        if result == 'pending':
+            continue
+        last = LABELS[result]
+        if result in ('wrong', 'blank'):
+            count = 0
+            due = d + timedelta(days=1)
+        elif count < 3 and d >= due and (purpose != 'similar' or count >= 1):
+            count += 1
+            due = d + timedelta(days=(3 if count == 1 else 7))
+    pending = any(outcome == 'pending' and active for _, outcome, _, active in attempts)
+    if not originals:
+        return dict(count=0, due=str(today), status='本次错误记录已撤销', last='已更正', pending=False, available=False)
+    if is_mastered:
+        return dict(count=count, due=str(due), status='学生标记已掌握', last=last, pending=pending, available=False, manually_mastered=True)
+    status = '待教师确认' if pending else '本题已巩固' if count >= 3 else '等待下次验证' if due > today else '需再练'
+    return dict(count=count, due=str(due), status=status, last=last, pending=pending, available=not pending and count < 3 and due <= today)
+
+
 def progress(conn, wrong, today=None):
-    today=today or datetime.now(TZ).date()
-    version=snapshot(conn,wrong)['question_version']
-    originals=conn.execute("select coalesce(r.effective_from,r.created_at) from student_responses r join assessment_sessions a on a.id=r.assessment_id join question_version_snapshots s on s.id=r.snapshot_id join assessment_participants participant on participant.assessment_id=r.assessment_id and participant.student_id=r.student_id where participant.status='present' and r.student_id=? and r.question_id=? and s.question_version=? and r.outcome in ('wrong','blank') and a.grading_status='published'",(wrong['student_id'],wrong['question_id'],version)).fetchall()
-    events=[(r[0],'wrong','original') for r in originals]
-    attempts=conn.execute('select a.* from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id join student_responses r on r.id=w.response_id join question_version_snapshots s on s.id=r.snapshot_id where a.student_id=? and w.question_id=? and s.question_version=? order by a.submitted_at,a.id',(wrong['student_id'],wrong['question_id'],version)).fetchall()
-    events += [(a['submitted_at'],a['outcome'],a['purpose']) for a in attempts if a['purpose']=='verify']
+    today = today or datetime.now(TZ).date()
+    version = snapshot(conn, wrong)['question_version']
+    originals = [r[0] for r in conn.execute("select coalesce(r.effective_from,r.created_at) from student_responses r join assessment_sessions a on a.id=r.assessment_id join question_version_snapshots s on s.id=r.snapshot_id join assessment_participants participant on participant.assessment_id=r.assessment_id and participant.student_id=r.student_id where participant.status='present' and r.student_id=? and r.question_id=? and s.question_version=? and r.outcome in ('wrong','blank') and a.grading_status='published'", (wrong['student_id'], wrong['question_id'], version)).fetchall()]
+    attempt_rows = conn.execute('select a.submitted_at,a.outcome,a.purpose,w.is_active from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id join student_responses r on r.id=w.response_id join question_version_snapshots s on s.id=r.snapshot_id where a.student_id=? and w.question_id=? and s.question_version=? order by a.submitted_at,a.id', (wrong['student_id'], wrong['question_id'], version)).fetchall()
+    attempts = [(a['submitted_at'], a['outcome'], a['purpose'], bool(a['is_active'])) for a in attempt_rows]
     # A similar bank question chosen from the daily task may stand in for a later verification.
     from .daily import similar_events
-    events += [(s[0],s[1],'similar') for s in similar_events(conn,wrong['student_id'],wrong['question_id'])]
-    count=0; due=today; last='需再练'
-    for date,result,purpose in sorted(events,key=lambda event: instant(event[0])):
-        d=day(date)
-        if result=='pending': continue
-        last=LABELS[result]
-        if result in ('wrong','blank'): count=0; due=d+timedelta(days=1)
-        elif count<3 and d>=due and (purpose!='similar' or count>=1):
-            count+=1; due=d+timedelta(days=(3 if count==1 else 7))
-    pending=any(a['outcome']=='pending' and c_active(conn,a['wrong_question_id']) for a in attempts)
-    if not originals:
-        return dict(count=0,due=str(today),status='本次错误记录已撤销',last='已更正',pending=False,available=False)
-    if conn.execute('select 1 from student_mastered_wrongs where student_id=? and wrong_id=?', (wrong['student_id'], wrong['id'])).fetchone():
-        return dict(count=count,due=str(due),status='学生标记已掌握',last=last,pending=pending,available=False,manually_mastered=True)
-    status='待教师确认' if pending else '本题已巩固' if count>=3 else '等待下次验证' if due>today else '需再练'
-    return dict(count=count,due=str(due),status=status,last=last,pending=pending,available=not pending and count<3 and due<=today)
+    similar = [(s[0], s[1]) for s in similar_events(conn, wrong['student_id'], wrong['question_id'])]
+    is_mastered = bool(conn.execute('select 1 from student_mastered_wrongs where student_id=? and wrong_id=?', (wrong['student_id'], wrong['id'])).fetchone())
+    return _evaluate_progress(originals, attempts, similar, is_mastered, today)
+
+
+def progress_bulk(conn, student_id, items, mastered_ids=None, today=None):
+    """Compute learning.progress for many (wrong, snapshot) pairs in batched queries."""
+    if not items:
+        return {}
+    today = today or datetime.now(TZ).date()
+    if mastered_ids is None:
+        mastered_ids = {r[0] for r in conn.execute('select wrong_id from student_mastered_wrongs where student_id=?', (student_id,))}
+    qids = list(dict.fromkeys(w['question_id'] for w, _ in items))
+    originals_map = {}
+    attempts_map = {}
+    similar_map = {}
+    for start in range(0, len(qids), 400):
+        batch = qids[start:start + 400]
+        placeholders = ','.join('?' for _ in batch)
+        for qid, version, ts in conn.execute(
+            """select r.question_id,s.question_version,coalesce(r.effective_from,r.created_at)
+               from student_responses r
+               join assessment_sessions a on a.id=r.assessment_id
+               join question_version_snapshots s on s.id=r.snapshot_id
+               join assessment_participants participant on participant.assessment_id=r.assessment_id and participant.student_id=r.student_id
+               where participant.status='present' and r.student_id=? and r.question_id in (%s)
+                 and r.outcome in ('wrong','blank') and a.grading_status='published'""" % placeholders,
+            (student_id, *batch),
+        ):
+            originals_map.setdefault((qid, version), []).append(ts)
+        for qid, version, submitted_at, outcome, purpose, is_active in conn.execute(
+            """select w.question_id,s.question_version,a.submitted_at,a.outcome,a.purpose,w.is_active
+               from redo_attempts a
+               join wrong_questions w on w.id=a.wrong_question_id
+               join student_responses r on r.id=w.response_id
+               join question_version_snapshots s on s.id=r.snapshot_id
+               where a.student_id=? and w.question_id in (%s)
+               order by a.submitted_at,a.id""" % placeholders,
+            (student_id, *batch),
+        ):
+            attempts_map.setdefault((qid, version), []).append((submitted_at, outcome, purpose, bool(is_active)))
+        try:
+            for qid, submitted_at, outcome in conn.execute(
+                """select l.question_id,t.submitted_at,t.outcome
+                   from daily_similar_links l
+                   join student_bank_trials t on t.id=l.trial_id
+                   where l.student_id=? and l.question_id in (%s)
+                     and t.outcome is not null and t.submitted_at is not null""" % placeholders,
+                (student_id, *batch),
+            ):
+                similar_map.setdefault(qid, []).append((submitted_at, outcome))
+        except sqlite3.OperationalError:
+            pass
+    return {
+        w['id']: _evaluate_progress(
+            originals_map.get((w['question_id'], snap['question_version']), ()),
+            attempts_map.get((w['question_id'], snap['question_version']), ()),
+            similar_map.get(w['question_id'], ()),
+            w['id'] in mastered_ids,
+            today,
+        )
+        for w, snap in items
+    }
 
 def c_active(conn, wrong_id):
     row=conn.execute('select is_active from wrong_questions where id=?',(wrong_id,)).fetchone()

@@ -127,6 +127,7 @@ class WeakKnowledgeTests(unittest.TestCase):
         # but can still uncheck another tag while the old disabled tag remains in state.
         self.save([self.tags[0], self.tags[1]])
         self.c.execute('update knowledge_nodes set enabled=0 where id=?', (self.tags[0],))
+        self.c.commit()
         self.c.execute('update knowledge_nodes set enabled=0 where id=?', (self.tags[2],))
         self.c.commit()
         with self.assertRaises(InvalidRequest):

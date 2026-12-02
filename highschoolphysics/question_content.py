@@ -329,6 +329,35 @@ def content_revision_sha256(document):
     return canonical_sha256(validate_question_document(document))
 
 
+def _content_from_row(row, documents_by_revision=None):
+    revision_id = row["revision_id"]
+    if documents_by_revision is not None and revision_id in documents_by_revision:
+        document = documents_by_revision[revision_id]
+    else:
+        document = json.loads(row["document_json"])
+        if documents_by_revision is not None:
+            documents_by_revision[revision_id] = document
+    child_key = row["child_key"]
+    answer_state = row["answer_state"]
+    if child_key:
+        child = next((item for item in document.get("children", []) if item.get("key") == child_key), None)
+        if child is None:
+            return None
+        answer_state = child.get("answer_state", "missing")
+        child_label = child.get("label", "")
+    else:
+        child_label = ""
+    return {
+        "revision_id": revision_id,
+        "school_id": row["school_id"],
+        "child_key": child_key,
+        "child_label": child_label,
+        "answer_state": answer_state,
+        "review_state": row["review_state"],
+        "document": document,
+    }
+
+
 def snapshot_content(conn, snapshot_id, school_id=None):
     """Return the immutable content version fixed when an assessment was created."""
     row = conn.execute(
@@ -347,26 +376,40 @@ def snapshot_content(conn, snapshot_id, school_id=None):
     ).fetchone()
     if row is None or (school_id is not None and row["school_id"] != school_id):
         return None
-    document = json.loads(row["document_json"])
-    child_key = row["child_key"]
-    answer_state = row["answer_state"]
-    if child_key:
-        child = next((item for item in document.get("children", []) if item.get("key") == child_key), None)
-        if child is None:
-            return None
-        answer_state = child.get("answer_state", "missing")
-        child_label = child.get("label", "")
-    else:
-        child_label = ""
-    return {
-        "revision_id": row["revision_id"],
-        "school_id": row["school_id"],
-        "child_key": child_key,
-        "child_label": child_label,
-        "answer_state": answer_state,
-        "review_state": row["review_state"],
-        "document": document,
-    }
+    return _content_from_row(row)
+
+
+def snapshot_contents_bulk(conn, snapshot_ids, school_id=None):
+    """Batch-load immutable snapshot contents and reuse parsed parent documents."""
+    ids = list(dict.fromkeys(sid for sid in snapshot_ids if sid))
+    if not ids:
+        return {}
+    result = {}
+    documents_by_revision = {}
+    for start in range(0, len(ids), 400):
+        batch = ids[start:start + 400]
+        rows = conn.execute(
+            """select snapshot.id as snapshot_id,
+                      revision.document_json,revision.answer_state,revision.review_state,
+                      revision.id as revision_id,group_row.school_id,
+                      coalesce(correction.child_key,bind.child_key,'') as child_key
+               from question_version_snapshots snapshot
+               left join snapshot_content_bindings bind on bind.snapshot_id=snapshot.id
+               left join historical_content_corrections correction
+                 on correction.snapshot_id=snapshot.id and correction.state='active'
+               join question_content_revisions revision
+                 on revision.id=coalesce(correction.revision_id,bind.revision_id)
+               join question_content_groups group_row on group_row.id=revision.group_id
+               where snapshot.id in (%s)""" % ",".join("?" for _ in batch),
+            batch,
+        ).fetchall()
+        for row in rows:
+            if school_id is not None and row["school_id"] != school_id:
+                continue
+            content = _content_from_row(row, documents_by_revision)
+            if content is not None:
+                result[row["snapshot_id"]] = content
+    return result
 
 
 def visible_question_asset_ids(document, child_key=None, include_solution=False):

@@ -277,23 +277,53 @@ def form(action, body):
 
 def hidden(k,v): return '<input type="hidden" name="%s" value="%s">'%(esc(k),esc(v))
 def select(name, rows, selected=None): return '<select name="%s" required><option value="">请选择</option>%s</select>'%(name,''.join('<option value="%s"%s>%s</option>'%(esc(k),' selected' if k == selected else '',esc(v)) for k,v in rows))
-def tags(s):
+def tags(s, user=None):
     labels = {'knowledge': '知识点', 'ability': '能力', 'literacy': '素养'}
-    return '<p>'+''.join('<span class="pill">%s：%s</span> '%(labels[t['tag_type']],esc(t['name'])) for t in loads(s['tag_snapshot_json'],[]) if t['tag_type'] in labels)+'</p>'
+    items = []
+    for t in loads(s['tag_snapshot_json'], []):
+        kind = t.get('tag_type')
+        if kind not in labels:
+            continue
+        name = t.get('name') or ''
+        tid = t.get('tag_id') or ''
+        if user and tid:
+            href = (
+                'app?module=bank&%s=%s' % (kind, quote(tid))
+                if user.get('role') == 'student'
+                else 'question-bank?tag_family=%s&tag_id=%s' % (kind, quote(tid))
+            )
+            items.append(
+                '<a class="pill %s" href="%s" title="前往题库查看相关题目">%s：%s</a> '
+                % (esc(kind), esc(href), labels[kind], esc(name))
+            )
+        else:
+            items.append('<span class="pill">%s：%s</span> ' % (labels[kind], esc(name)))
+    return '<p>' + ''.join(items) + '</p>'
 def images(c,q): return ''.join(image_html(r[0]) for r in c.execute('select id from exam_assets where question_id=?',(q,)))
-def question_fragment(c, snapshot_row, user, base_path="", include_solution=False, include_options=True, whole_group=False, *, difficulty_stats=None):
-    rendered = render_snapshot_content(
-        c,
-        snapshot_row["id"],
-        user["school_id"],
-        base_path,
-        include_solution,
-        include_options,
-        whole_group,
-    )
+def question_fragment(c, snapshot_row, user, base_path="", include_solution=False, include_options=True, whole_group=False, *, difficulty_stats=None, content=None):
+    if content is not None:
+        from .question_content import _snapshot_asset_url
+        rendered = render_question(
+            content["document"],
+            asset_url=_snapshot_asset_url(snapshot_row["id"], base_path, include_solution, whole_group),
+            include_solution=include_solution,
+            child_key=None if whole_group else content["child_key"] or None,
+            include_options=include_options,
+            compact_layout=True,
+        )
+    else:
+        rendered = render_snapshot_content(
+            c,
+            snapshot_row["id"],
+            user["school_id"],
+            base_path,
+            include_solution,
+            include_options,
+            whole_group,
+        )
     units = [(snapshot_row['question_id'], '')]
     if whole_group:
-        binding = snapshot_content(c, snapshot_row['id'], user['school_id'])
+        binding = content if content is not None else snapshot_content(c, snapshot_row['id'], user['school_id'])
         if binding:
             related = c.execute("""select s.question_id,coalesce(correction.child_key,b.child_key,'') child_key
                 from question_version_snapshots s
@@ -303,7 +333,8 @@ def question_fragment(c, snapshot_row, user, base_path="", include_solution=Fals
                 (binding['revision_id'], snapshot_row['assessment_id'])).fetchall()
             labels = {child['key']: child.get('label', child['key']) for child in binding['document'].get('children', [])}
             units = [(r['question_id'], labels.get(r['child_key'], '')) for r in related] or units
-    difficulty = badges(c, units, stats=difficulty_stats)
+    scoped_stats = difficulty_stats if (difficulty_stats is not None and all(qid in difficulty_stats for qid, _ in units)) else None
+    difficulty = badges(c, units, stats=scoped_stats)
     if rendered is not None:
         return difficulty + rendered
     options=loads(snapshot_row['options_json'],{})
@@ -1002,7 +1033,7 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
             part_title=('小问 '+child_label) if child_label else ('整题作答' if len(question_group)==1 else '作答单元 '+str(q['position']))
             rows=[r for r in rs if r['snapshot_id']==q['id'] and r['student_id'] in included]
             body.append('<section class="assessment-subquestion" id="exam-question-%s" tabindex="-1"><h4>%s · 作答序号 %s</h4>%s%s%s'%(
-                q['position'],esc(part_title),q['position'],badge(difficulty_stats[q['question_id']])+fill_question_context(q),tags(q),
+                q['position'],esc(part_title),q['position'],badge(difficulty_stats[q['question_id']])+fill_question_context(q),tags(q, user),
                 '<details%s><summary>本小问标准答案与解析</summary>%s</details>' % (
                     '' if staff else ' open',
                     render_snapshot_solution(c,q['id'],user['school_id'],base_path)
@@ -1051,7 +1082,7 @@ def export_wrong_book(repo,user,aid,student_id=None,class_id=None,base_path=""):
     for w in rows:
         s=snapshot(c,w)
         content = question_fragment(c,s,user,base_path,include_solution=True,whole_group=True)
-        out.append('<article><h2>%s</h2>%s%s%s%s<p>首次作答：%s</p><p>参考答案：%s</p></article>'%(esc(w['display_name']),question_part_context(c,s,user['school_id']),content,fill_question_context(s),tags(s),first_answer_label(c,w['response_id'],w['wrong_answer']),esc(reference_answer(loads(s['grading_rule_json'],{})))))
+        out.append('<article><h2>%s</h2>%s%s%s%s<p>首次作答：%s</p><p>参考答案：%s</p></article>'%(esc(w['display_name']),question_part_context(c,s,user['school_id']),content,fill_question_context(s),tags(s, user),first_answer_label(c,w['response_id'],w['wrong_answer']),esc(reference_answer(loads(s['grading_rule_json'],{})))))
         if user['role']=='student':
             from .learning import now
             c.execute('insert into learning_views values(?,?,?) on conflict(student_id,question_id) do update set viewed_at=excluded.viewed_at',(user['id'],w['question_id'],now()))

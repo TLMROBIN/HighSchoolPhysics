@@ -272,6 +272,15 @@ def initialize_database(conn):
     # by question. Neither access pattern is covered by the snapshot unique key.
     conn.execute('create index if not exists idx_responses_student_question on student_responses(student_id,question_id)')
     conn.execute('create index if not exists idx_responses_question on student_responses(question_id)')
+    conn.execute('create index if not exists idx_wrong_questions_student_created on wrong_questions(student_id,created_at desc)')
+    if 'is_active' in {row['name'] for row in conn.execute('pragma table_info(wrong_questions)')}:
+        conn.execute('create index if not exists idx_wrong_questions_student_active on wrong_questions(student_id,is_active,created_at desc)')
+    conn.execute('create index if not exists idx_redo_attempts_student on redo_attempts(student_id,wrong_question_id)')
+    if conn.execute("select 1 from sqlite_master where type='table' and name='response_evidence'").fetchone():
+        conn.execute('create index if not exists idx_response_evidence_response on response_evidence(response_id)')
+    conn.execute('create index if not exists idx_snapshots_assessment on question_version_snapshots(assessment_id,position)')
+    if conn.execute("select 1 from sqlite_master where type='table' and name='snapshot_content_bindings'").fetchone():
+        conn.execute('create index if not exists idx_snapshot_bindings_revision on snapshot_content_bindings(revision_id)')
     conn.commit()
 
     from .diagnosis import migrate as migrate_diagnosis

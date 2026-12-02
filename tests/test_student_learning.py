@@ -374,3 +374,33 @@ class StudentLearningTests(unittest.TestCase):
                 self.assertEqual(400,code)
                 code,_,_=server.request('GET','/api/learning/bank?page_size=15',headers={'Cookie':cookie})
                 self.assertEqual(400,code)
+
+    def test_tag_links_across_wrong_bank_and_practice_and_active_banner(self):
+        teacher=dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone())
+        kn='kn-pep2019-r1-c02'
+        ab='ab-model-construction'
+        tags=[
+            {'tag_type':'knowledge','tag_id':kn,'name':'牛顿第二定律'},
+            {'tag_type':'ability','tag_id':ab,'name':'模型建构'},
+        ]
+        self.c.execute('update question_version_snapshots set tag_snapshot_json=?',(json.dumps(tags,ensure_ascii=False),))
+        self.c.commit()
+        for n in range(13):
+            qid=self.repo.create_question(teacher['id'],'标签联动分页题 %02d'%n,{'A':'1','B':'2'},{'answer':'A'},'解析','single_choice','测试','高三','','medium')['id']
+            self.repo.confirm_question_tags(teacher['id'],qid,knowledge_node_ids=[kn],ability_tag_ids=[ab],literacy_tag_ids=[])
+        wrong_page=learning_views.student(self.repo,self.user,{'module':['wrong']})
+        self.assertIn('app?module=bank&amp;knowledge=',wrong_page)
+        self.assertIn('app?module=bank&amp;ability=',wrong_page)
+        wid=student_learning.group_wrongs(self.repo,self.user)[0]['id']
+        practice_page=learning_views.student(self.repo,self.user,{'practice':[wid]})
+        self.assertIn('app?module=bank&amp;knowledge=',practice_page)
+        with patch.object(self.repo,'get_question',side_effect=AssertionError('bank must not call get_question per row')):
+            bank1=learning_views.student(self.repo,self.user,{'module':['bank'],'knowledge':[kn]})
+            bank2=learning_views.student(self.repo,self.user,{'module':['bank'],'knowledge':[kn],'page':['2']})
+        self.assertIn('student-active-filter',bank1)
+        self.assertIn('查看全部题目',bank1)
+        self.assertEqual(10,bank1.count('<article class="student-bank-question">'))
+        self.assertIn('app?module=bank&amp;knowledge='+kn,bank1)
+        self.assertIn('app?module=bank&amp;ability='+ab,bank1)
+        self.assertGreaterEqual(bank2.count('<article class="student-bank-question">'),3)
+        self.assertLessEqual(bank2.count('<article class="student-bank-question">'),10)

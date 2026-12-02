@@ -118,8 +118,8 @@ def render_layout(title, user, body, active="", question_math=False):
         asset_version=escape(ASSET_VERSION),
         user_text=user_text,
         body=body,
-        bank_styles='<link rel="stylesheet" href="/assets/question-bank.css?v=20261008-ai-progress-v1">' if 'data-question-bank' in body else '',
-        bank_scripts='<script defer src="/assets/question-bank.js?v=20261008-ai-progress-v1"></script>' if 'data-question-bank' in body else '',
+        bank_styles='<link rel="stylesheet" href="/assets/question-bank.css?v=20261202-tag-jump-v1">' if 'data-question-bank' in body else '',
+        bank_scripts='<script defer src="/assets/question-bank.js?v=20261202-tag-jump-v1"></script>' if 'data-question-bank' in body else '',
         review_styles='<link rel="stylesheet" href="/assets/exam-review.css?v=20261015-v2-r1">' if 'data-exam-review' in body else '',
         review_scripts='<script defer src="/assets/exam-review.js?v=20261015-v2"></script>' if 'data-exam-review' in body else '',
         math_assets=math_assets,
@@ -3323,6 +3323,23 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     self._base_path(),
                 )
                 self._send_json({"ok": True, "result": result})
+            elif path == "/api/student/wrongs":
+                if not user:
+                    self._send_json({"error": "unauthorized", "message": "请先登录"}, status=HTTPStatus.UNAUTHORIZED, no_store=True)
+                    return
+                if user.get("must_change_password"):
+                    raise PasswordChangeRequired("请先完成密码修改")
+                from . import student_learning
+                student_learning.require_student(user)
+                if not learning.enabled(conn):
+                    raise ResourceNotFound("学习模块未启用")
+                result = student_learning.wrong_book_page_data(
+                    PhysicsRepository(conn),
+                    user,
+                    parse_qs(parsed.query),
+                    self._base_path(),
+                )
+                self._send_json({"ok": True, "result": result}, no_store=True)
             elif path == "/api/admin/users":
                 if not user or user["role"] != "admin":
                     self._send_json(
@@ -4372,10 +4389,12 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
-    def _send_json(self, payload, status=HTTPStatus.OK, filename=None):
+    def _send_json(self, payload, status=HTTPStatus.OK, filename=None, no_store=False):
         encoded = dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if no_store:
+            self.send_header("Cache-Control", "private, no-store")
         if filename:
             self.send_header("Content-Disposition", "attachment; filename=%s" % filename)
         self.send_header("Content-Length", str(len(encoded)))

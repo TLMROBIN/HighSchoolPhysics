@@ -4,46 +4,22 @@
  const key=()=>globalThis.crypto?.randomUUID?.()||'request-'+Date.now()+'-'+Math.random().toString(36).slice(2);
  const payload=f=>{const p={};for(const[k,v]of new FormData(f)){if(k in p)p[k]=[].concat(p[k],v);else p[k]=v;}return p;};
  const wrongFilters=document.querySelector('[data-remember-wrong-filters]');
- if(wrongFilters){
-  const storageKey='hsp-wrong-filters:'+location.pathname+':'+wrongFilters.dataset.rememberWrongFilters;
-  const url=new URL(location.href);
-  const fields=['search','knowledge','ability','literacy','cause','weak_knowledge','type','level'];
-  const selected=new URLSearchParams();
-  for(const field of fields){
-   const value=url.searchParams.get(field);
-   if(value)selected.set(field,value);
-  }
-  try{
-   if(url.searchParams.has('filters')||fields.some(field=>url.searchParams.has(field))){
-    const encoded=selected.toString();
-    if(encoded)localStorage.setItem(storageKey,encoded);
-    else localStorage.removeItem(storageKey);
-   }else{
-    const saved=new URLSearchParams(localStorage.getItem(storageKey));
-    for(const field of fields){
-     const value=saved.get(field);
-     if(value)url.searchParams.set(field,value);
-    }
-    if(url.href!==location.href)location.replace(url.href);
-   }
-  }catch{}
- }
+ const wrongResults=document.querySelector('[data-wrong-results]');
  const labels={correct:'本次正确',wrong:'本次做错了',blank:'空白',pending:'答案尚待确认'};
- document.querySelectorAll('[data-wrong-causes]').forEach(panel=>{
-  const buttons=[...panel.querySelectorAll('[data-cause]')],status=panel.querySelector('[role=status]');let busy=false;
-  panel.addEventListener('click',async e=>{
-   const button=e.target.closest('[data-cause]');if(!button||busy)return;
-   const code=button.dataset.cause,selected=buttons.filter(b=>b.getAttribute('aria-pressed')==='true').map(b=>b.dataset.cause);
-   let causes=selected.includes(code)?selected.filter(x=>x!==code):[...selected,code];
-   if(!selected.includes(code))causes=code==='unsure'?['unsure']:causes.filter(x=>x!=='unsure');
-   busy=true;buttons.forEach(b=>b.disabled=true);status.textContent='正在保存…';
-   try{
-    const d=await request('wrong-causes',{wrong_id:panel.dataset.wrongCauses,scope_key:panel.dataset.scopeKey,revision:Number(panel.dataset.revision),causes,request_key:key()});
-    panel.dataset.revision=d.revision;buttons.forEach(b=>b.setAttribute('aria-pressed',String(d.causes.includes(b.dataset.cause))));
-    status.textContent=d.causes.length?'已保存：'+buttons.filter(b=>d.causes.includes(b.dataset.cause)).map(b=>b.textContent).join('、'):'已取消所有标记';
-   }catch(err){status.textContent='保存未确认：'+err.message+'。请刷新后核对。';}
-   finally{busy=false;buttons.forEach(b=>b.disabled=false);}
-  });
+ document.addEventListener('click',async e=>{
+  const button=e.target.closest('[data-wrong-causes] [data-cause]');if(!button)return;
+  const panel=button.closest('[data-wrong-causes]');if(!panel||panel.dataset.busy==='1')return;
+  const buttons=[...panel.querySelectorAll('[data-cause]')],status=panel.querySelector('[role=status]');
+  const code=button.dataset.cause,selected=buttons.filter(b=>b.getAttribute('aria-pressed')==='true').map(b=>b.dataset.cause);
+  let causes=selected.includes(code)?selected.filter(x=>x!==code):[...selected,code];
+  if(!selected.includes(code))causes=code==='unsure'?['unsure']:causes.filter(x=>x!=='unsure');
+  panel.dataset.busy='1';buttons.forEach(b=>b.disabled=true);status.textContent='正在保存…';
+  try{
+   const d=await request('wrong-causes',{wrong_id:panel.dataset.wrongCauses,scope_key:panel.dataset.scopeKey,revision:Number(panel.dataset.revision),causes,request_key:key()});
+   panel.dataset.revision=d.revision;buttons.forEach(b=>b.setAttribute('aria-pressed',String(d.causes.includes(b.dataset.cause))));
+   status.textContent=d.causes.length?'已保存：'+buttons.filter(b=>d.causes.includes(b.dataset.cause)).map(b=>b.textContent).join('、'):'已取消所有标记';
+  }catch(err){status.textContent='保存未确认：'+err.message+'。请刷新后核对。';}
+  finally{delete panel.dataset.busy;buttons.forEach(b=>b.disabled=false);}
  });
  const weakCatalog=(()=>{const el=document.querySelector('[data-weak-knowledge-catalog]');if(!el)return[];try{return JSON.parse(el.textContent||'[]');}catch{return[];}})();
  const escHtml=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -135,7 +111,9 @@
     e.preventDefault();e.stopImmediatePropagation();if(action==='wrong-mastered'&&!confirm('确认已掌握这道题？确认后整道题将移出错题本，不再提示复习。首次作答和重做记录会保留。'))return;const status=f.querySelector('[role=status]'),button=f.querySelector('button[type=submit],button:not([type])');button.disabled=true;status.textContent='正在保存…';
     try{
      const d=await request(action,{...payload(f),request_key:requestKey,...(action==='wrong-mastered'?{confirmed:true}:{})});
-     if(action==='wrong-mastered'&&wrongFilters){
+     if(action==='wrong-mastered'&&wrongResults&&typeof reloadWrongAfterMastered==='function'){
+      await reloadWrongAfterMastered();
+     }else if(action==='wrong-mastered'&&wrongFilters){
       const url=new URL(location.href);
       url.searchParams.set('mastered','1');
       if(url.href===location.href)location.reload();
@@ -146,6 +124,191 @@
    });
   });
  };
+ let reloadWrongAfterMastered=null;
+ if(wrongFilters){
+  const storageKey='hsp-wrong-filters:'+location.pathname+':'+wrongFilters.dataset.rememberWrongFilters;
+  const fields=['search','knowledge','ability','literacy','cause','weak_knowledge','type','level'];
+  const syncFormFromUrl=u=>{
+   for(const field of fields){
+    const val=u.searchParams.get(field)||'';
+    if(field==='knowledge'){
+     wrongFilters.querySelectorAll('input[name="knowledge"]').forEach(radio=>{
+      radio.checked=radio.value===val;
+      if(radio.checked&&val){
+       let parent=radio.closest('details.student-knowledge-branch');
+       while(parent){parent.open=true;parent=parent.parentElement?.closest('details.student-knowledge-branch');}
+      }
+     });
+    }else if(wrongFilters.elements[field]){
+     wrongFilters.elements[field].value=val;
+    }
+   }
+  };
+  const saveWrongFilters=()=>{
+   const selected=new URLSearchParams();
+   const formData=new FormData(wrongFilters);
+   for(const field of fields){
+    const val=String(formData.get(field)||'').trim();
+    if(val)selected.set(field,val);
+   }
+   try{
+    const encoded=selected.toString();
+    if(encoded)localStorage.setItem(storageKey,encoded);
+    else localStorage.removeItem(storageKey);
+   }catch{}
+  };
+  if(wrongResults){
+   let currentPage=Number(wrongResults.dataset.page)||1;
+   let currentPageSize=Number(wrongResults.dataset.pageSize)||10;
+   let wrongController=null;
+   let wrongRequestSeq=0;
+   let searchTimer=null;
+   const loadWrongPage=async(targetPage,{pushHistory=true,scrollTop=false,showMastered=false,pageSize=currentPageSize}={})=>{
+    if(wrongController)wrongController.abort();
+    const controller=new AbortController();
+    wrongController=controller;
+    const seq=++wrongRequestSeq;
+    const q=new URLSearchParams();
+    q.set('module','wrong');
+    q.set('filters','1');
+    const formData=new FormData(wrongFilters);
+    for(const field of fields){
+     const val=String(formData.get(field)||'').trim();
+     if(val)q.set(field,val);
+    }
+    if(targetPage>1)q.set('page',String(targetPage));
+    if(pageSize!==10)q.set('page_size',String(pageSize));
+    if(showMastered)q.set('mastered','1');
+    saveWrongFilters();
+    wrongResults.setAttribute('aria-busy','true');
+    wrongResults.classList.add('is-loading');
+    try{
+     const r=await fetch('api/student/wrongs?'+q.toString(),{signal:controller.signal,cache:'no-store'});
+     const d=await r.json();
+     if(!r.ok||d.ok===false)throw Error(d.error?.message||d.message||'加载失败，请重试');
+     if(seq!==wrongRequestSeq)return;
+     const res=d.result;
+     wrongResults.innerHTML=res.html;
+     currentPage=res.page;
+     currentPageSize=res.page_size;
+     wrongResults.dataset.page=String(res.page);
+     wrongResults.dataset.pageSize=String(res.page_size);
+     wrongResults.dataset.totalPages=String(res.total_pages);
+     const dueStrong=document.querySelector('.student-review-count strong');
+     if(dueStrong&&res.due_count!==undefined)dueStrong.textContent=String(res.due_count);
+     bindLearningForms(wrongResults);
+     window.HSPRenderQuestionMath?.(wrongResults);
+     const nextUrl=new URL(location.href);
+     nextUrl.searchParams.set('module','wrong');
+     nextUrl.searchParams.set('filters','1');
+     for(const field of fields){
+      const val=q.get(field);
+      if(val)nextUrl.searchParams.set(field,val);
+      else nextUrl.searchParams.delete(field);
+     }
+     if(res.page>1)nextUrl.searchParams.set('page',String(res.page));
+     else nextUrl.searchParams.delete('page');
+     if(res.page_size!==10)nextUrl.searchParams.set('page_size',String(res.page_size));
+     else nextUrl.searchParams.delete('page_size');
+     nextUrl.searchParams.delete('mastered');
+     if(pushHistory&&nextUrl.href!==location.href)history.pushState({wrongPage:res.page},'',nextUrl.toString());
+     else if(!pushHistory&&nextUrl.href!==location.href)history.replaceState({wrongPage:res.page},'',nextUrl.toString());
+     if(scrollTop)wrongResults.scrollIntoView({block:'start'});
+    }catch(err){
+     if(err.name==='AbortError'||seq!==wrongRequestSeq)return;
+     let errEl=wrongResults.querySelector('.student-wrong-error');
+     if(!errEl){errEl=document.createElement('p');errEl.className='student-wrong-error';errEl.setAttribute('role','alert');wrongResults.prepend(errEl);}
+     errEl.textContent='错题加载失败：'+(err.message||'请重试');
+    }finally{
+     if(seq===wrongRequestSeq){wrongResults.removeAttribute('aria-busy');wrongResults.classList.remove('is-loading');}
+     if(wrongController===controller)wrongController=null;
+    }
+   };
+   reloadWrongAfterMastered=()=>loadWrongPage(currentPage,{pushHistory:false,showMastered:true});
+   const url=new URL(location.href);
+   if(url.searchParams.has('filters')||fields.some(f=>url.searchParams.has(f))||url.searchParams.has('page')||url.searchParams.has('page_size')){
+    saveWrongFilters();
+   }else{
+    try{
+     const saved=new URLSearchParams(localStorage.getItem(storageKey)||'');
+     let hasSaved=false;
+     for(const field of fields){
+      const value=saved.get(field);
+      if(value){url.searchParams.set(field,value);hasSaved=true;}
+     }
+     if(hasSaved){
+      url.searchParams.set('filters','1');
+      syncFormFromUrl(url);
+      history.replaceState({wrongPage:1},'',url.toString());
+      loadWrongPage(1,{pushHistory:false});
+     }
+    }catch{}
+   }
+   wrongFilters.addEventListener('submit',e=>{
+    e.preventDefault();
+    clearTimeout(searchTimer);
+    if(compactFilters.matches){const d=wrongFilters.closest('.student-filter-drawer');if(d)d.open=false;}
+    loadWrongPage(1,{scrollTop:true});
+   });
+   wrongFilters.addEventListener('change',e=>{
+    if(!e.target.matches('select,input[type="radio"]'))return;
+    clearTimeout(searchTimer);
+    loadWrongPage(1,{scrollTop:false});
+   });
+   wrongFilters.addEventListener('input',e=>{
+    if(!e.target.matches('input[type="search"]'))return;
+    clearTimeout(searchTimer);
+    searchTimer=setTimeout(()=>loadWrongPage(1,{scrollTop:false}),300);
+   });
+   document.addEventListener('click',e=>{
+    const reset=e.target.closest('[data-wrong-reset]');
+    if(!reset||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+    e.preventDefault();
+    clearTimeout(searchTimer);
+    for(const field of fields){
+     if(field==='knowledge'){
+      wrongFilters.querySelectorAll('input[name="knowledge"]').forEach(r=>{r.checked=r.value==='';});
+     }else if(wrongFilters.elements[field]){
+      wrongFilters.elements[field].value='';
+     }
+    }
+    try{localStorage.removeItem(storageKey);}catch{}
+    if(compactFilters.matches){const d=wrongFilters.closest('.student-filter-drawer');if(d)d.open=false;}
+    loadWrongPage(1,{scrollTop:true});
+   });
+   wrongResults.addEventListener('click',e=>{
+    const link=e.target.closest('a[data-wrong-page]');
+    if(!link||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+    e.preventDefault();
+    const targetPage=Number(link.dataset.wrongPage);
+    if(targetPage>=1)loadWrongPage(targetPage,{scrollTop:true});
+   });
+   wrongResults.addEventListener('change',e=>{
+    const sel=e.target.closest('[data-wrong-page-size]');
+    if(!sel)return;
+    const nextSize=Number(sel.value)||10;
+    loadWrongPage(1,{pageSize:nextSize,scrollTop:true});
+   });
+   window.addEventListener('popstate',()=>{
+    const u=new URL(location.href);
+    if((u.searchParams.get('module')||'today')!=='wrong')return;
+    syncFormFromUrl(u);
+    const targetPage=Math.max(1,Number(u.searchParams.get('page')||'1'));
+    const targetSize=Number(u.searchParams.get('page_size')||'10')||10;
+    loadWrongPage(targetPage,{pushHistory:false,pageSize:targetSize});
+   });
+  }else{
+   const url=new URL(location.href);
+   if(url.searchParams.has('filters')||fields.some(field=>url.searchParams.has(field)))saveWrongFilters();
+   else{
+    try{
+     const saved=new URLSearchParams(localStorage.getItem(storageKey)||'');
+     for(const field of fields){const value=saved.get(field);if(value)url.searchParams.set(field,value);}
+     if(url.href!==location.href)location.replace(url.href);
+    }catch{}
+   }
+  }
+ }
  bindLearningForms(document.querySelector('.student-workspace')||document);
  const bankList=document.querySelector('[data-student-bank-list]');
  if(bankList){

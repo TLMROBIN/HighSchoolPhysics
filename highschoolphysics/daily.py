@@ -293,18 +293,40 @@ def render(repo, user, all_groups, due, params):
             rate = _group_rate(g, rates)
             reason = ('同班 %d%% 的同学做对了，最容易拿回来的分' % round(rate * 100) if rate is not None and rate >= 0.6
                       else '同班 %d%% 的同学做对了' % round(rate * 100) if rate is not None else '你在题库试做时做错的题')
-        names = []
-        for t in g['anchor'].get('tag_list', []):
-            if t.get('tag_type') == 'knowledge' and t.get('name') and t['name'] not in names:
-                names.append(t['name'])
+        tags_seen = set()
+        daily_tags = []
+        for kind, limit in (('knowledge', 3), ('ability', 2)):
+            count_kind = 0
+            for m in g['members']:
+                for t in m.get('tag_list', []):
+                    if t.get('tag_type') == kind and t.get('tag_id') and t.get('name'):
+                        key = (kind, t['tag_id'])
+                        if key in tags_seen:
+                            continue
+                        tags_seen.add(key)
+                        daily_tags.append((kind, t['tag_id'], t['name']))
+                        count_kind += 1
+                        if count_kind >= limit:
+                            break
+                if count_kind >= limit:
+                    break
         actions = ''
         if not ok:
             actions = '<a class="daily-go" href="app?practice=%s&amp;back=today">%s</a>' % (quote(g['id']), '重做原题')
             if _eligible_member(g):
                 actions += form('daily-similar', hidden('wrong_id', g['id']) + '<button type="submit" class="secondary">换一道相似题复测</button>')
+        tags_html = (
+            '<p class="daily-tags">'
+            + ''.join(
+                '<a class="pill tag-link tag-link-%s" href="app?module=bank&amp;%s=%s" title="前往题库查看相关题目">%s</a>'
+                % (esc(kind), esc(kind), quote(tid), esc(name))
+                for kind, tid, name in daily_tags
+            )
+            + '</p>'
+        ) if daily_tags else ''
         out.append('<li class="daily-item%s"><div class="daily-item-main"><span class="daily-badge">%s</span><h3>%s</h3><p>%s</p>%s</div><div class="daily-actions">%s</div></li>' % (
             ' is-done' if ok else '', esc(badge), esc(_title(c, g)), esc(reason),
-            ('<p class="daily-tags">' + ''.join('<span class="pill">%s</span>' % esc(n) for n in names[:3]) + '</p>') if names else '', actions))
+            tags_html, actions))
     out.append('</ol>')
     out.append('<details class="daily-rules"><summary>错题怎样才算"巩固"？</summary><ul>'
                '<li>每道错题需要<strong>隔天以上</strong>独立做对 <strong>3 次</strong>（间隔约 1 天、3 天、7 天）才算巩固；中途做错就从头开始。</li>'

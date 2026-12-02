@@ -159,6 +159,19 @@ class DailyTaskTests(unittest.TestCase):
         page = learning_views.student(self.repo, self.user, {'practice': ['wq-assess-week-1-stu-1001-q-newton-1'], 'back': ['today']})
         self.assertIn('data-next="app?module=today&amp;completed=1"', page.replace('&completed', '&amp;completed'))
 
+    def test_daily_cards_render_clickable_knowledge_and_ability_links(self):
+        tags = [
+            {'tag_type': 'knowledge', 'tag_id': 'kn-pep2019-r1-c02', 'name': '牛顿第二定律'},
+            {'tag_type': 'ability', 'tag_id': 'ab-model-construction', 'name': '模型建构'},
+        ]
+        self.c.execute('update question_version_snapshots set tag_snapshot_json=?', (json.dumps(tags, ensure_ascii=False),))
+        self.c.commit()
+        with patch.object(student_learning, 'statistics', side_effect=AssertionError('daily must not recompute difficulty')):
+            page = learning_views.student(self.repo, self.user, {'module': ['today']})
+        self.assertIn('class="daily-tags"', page)
+        self.assertIn('app?module=bank&amp;knowledge=kn-pep2019-r1-c02', page)
+        self.assertIn('app?module=bank&amp;ability=ab-model-construction', page)
+
 
 if __name__ == '__main__':
     unittest.main()
