@@ -404,3 +404,117 @@ class StudentLearningTests(unittest.TestCase):
         self.assertIn('app?module=bank&amp;ability='+ab,bank1)
         self.assertGreaterEqual(bank2.count('<article class="student-bank-question">'),3)
         self.assertLessEqual(bank2.count('<article class="student-bank-question">'),10)
+
+    def _seed_many_wrongs(self, count=15):
+        teacher=dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone())
+        qids=[]
+        for i in range(count):
+            kind='single_choice' if i%2==0 else 'experiment'
+            opts={'A':'甲','B':'乙'} if kind=='single_choice' else {}
+            q=self.repo.create_question(teacher['id'],'分页错题%02d'%i,opts,{'answer':'B'},'解析',kind,'分页测试','高三','','medium')
+            kn='kn-pep2019-r1-c02' if i%3==0 else 'kn-pep2019-r1-c04-s03'
+            self.repo.confirm_question_tags(teacher['id'],q['id'],knowledge_node_ids=[kn],ability_tag_ids=['ab-calculation'],literacy_tag_ids=[])
+            qids.append(q['id'])
+        aid=learning.api(self.repo,teacher,'assessment',dict(title='错题分页测试卷',class_id='class-physics-1',questions=qids))['url'].split('=')[1]
+        students=self.c.execute('select u.username from users u join assessment_participants p on p.student_id=u.id where p.assessment_id=?',(aid,)).fetchall()
+        records=[dict(student=u[0],number=str(n),answer='A') if n%2==1 else dict(student=u[0],number=str(n),score=0,max_score=2) for u in students for n in range(1,count+1)]
+        payload=dict(assessment_id=aid,records=records,request_key='wrong-page-import')
+        preview=learning.api(self.repo,teacher,'answers',payload)
+        learning.api(self.repo,teacher,'answers',dict(payload,confirm=True,preview_token=preview['preview_token']))
+        learning.api(self.repo,teacher,'publish',dict(assessment_id=aid))
+        self.c.execute("update student_responses set effective_from='2026-01-01T00:00:00+00:00' where assessment_id=?",(aid,))
+        self.c.commit()
+        return qids
+
+    def test_wrong_book_pagination_filtering_and_batched_stats(self):
+        self._seed_many_wrongs(15)
+        all_wrongs=student_learning.group_wrongs(self.repo,self.user,include_difficulty=False)
+        total=len(all_wrongs)
+        self.assertGreaterEqual(total,15)
+        seen_stats=[]
+        orig_stats=student_learning.statistics
+        def tracked_stats(conn,qids):
+            seen_stats.append(len(list(dict.fromkeys(qids))))
+            return orig_stats(conn,qids)
+        with patch.object(student_learning,'statistics',side_effect=tracked_stats):
+            p1=learning_views.student(self.repo,self.user,{'module':['wrong']})
+            p2=learning_views.student(self.repo,self.user,{'module':['wrong'],'page':['2']})
+            p_clamp=student_learning.wrong_book_page_data(self.repo,self.user,{'module':['wrong'],'page':['99']})
+            p5=student_learning.wrong_book_page_data(self.repo,self.user,{'module':['wrong'],'page':['1'],'page_size':['5']})
+            filtered=student_learning.wrong_book_page_data(self.repo,self.user,{'module':['wrong'],'type':['single_choice'],'page_size':['5'],'page':['1']})
+            k_filtered=student_learning.wrong_book_page_data(self.repo,self.user,{'module':['wrong'],'knowledge':['kn-pep2019-r1-c02'],'page':['1']})
+            s_filtered=student_learning.wrong_book_page_data(self.repo,self.user,{'module':['wrong'],'search':['分页错题00']})
+            l_filtered=student_learning.wrong_book_page_data(self.repo,self.user,{'module':['wrong'],'level':['挑战']})
+        self.assertEqual(10,p1.count('<article class="student-wrong">'))
+        self.assertEqual(total-10,p2.count('<article class="student-wrong">'))
+        self.assertIn('data-wrong-results',p1)
+        self.assertIn('data-wrong-pagination',p1)
+        self.assertEqual(2,p_clamp['page'])
+        self.assertEqual(total-10,p_clamp['html'].count('<article class="student-wrong">'))
+        self.assertEqual(5,p5['html'].count('<article class="student-wrong">'))
+        self.assertIn('type=single_choice',filtered['html'])
+        self.assertEqual(5,filtered['html'].count('<article class="student-wrong">'))
+        self.assertGreater(k_filtered['total'],0)
+        self.assertLess(k_filtered['total'],total)
+        self.assertEqual(1,s_filtered['total'])
+        self.assertGreater(l_filtered['total'],0)
+        self.assertEqual(10,seen_stats[0])
+        self.assertLessEqual(seen_stats[1],10)
+        with self.assertRaises(InvalidRequest):
+            student_learning.wrong_book_page_data(self.repo,self.user,{'module':['wrong'],'page':['bad']})
+        with self.assertRaises(InvalidRequest):
+            student_learning.wrong_book_page_data(self.repo,self.user,{'module':['wrong'],'page_size':['99']})
+
+    def test_progress_bulk_matches_single_progress_and_indexes_exist(self):
+        self._seed_many_wrongs(3)
+        ws=student_learning.wrongs(self.repo,self.user,include_difficulty=False)
+        for w in ws:
+            if not w['personal']:
+                single=learning.progress(self.c,w)
+                self.assertEqual(single,w['progress'])
+        indexes={r[0] for r in self.c.execute("select name from sqlite_master where type='index'")}
+        for name in ('idx_wrong_questions_student_active','idx_response_evidence_response','idx_snapshot_bindings_revision','idx_redo_attempts_student','idx_snapshots_assessment'):
+            self.assertIn(name,indexes)
+
+    def test_http_student_wrongs_api_pagination_auth_and_mastery_clamp(self):
+        import tempfile,sqlite3
+        from pathlib import Path
+        from tests.http_support import LivePhysicsServer
+        self._seed_many_wrongs(10)
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'wrongs_api.sqlite3'
+            with sqlite3.connect(path) as dest:self.c.backup(dest)
+            with LivePhysicsServer(path,seed=False) as server:
+                code,_,_=server.request('GET','/api/student/wrongs')
+                self.assertEqual(401,code)
+                _,teacher_cookie,_=server.login('teacher_li','teacher123')
+                code,_,_=server.request('GET','/api/student/wrongs',headers={'Cookie':teacher_cookie})
+                self.assertEqual(403,code)
+                _,cookie,_=server.login('stu_1001','student123')
+                code,headers,body=server.request('GET','/api/student/wrongs?page=1&page_size=10',headers={'Cookie':cookie,'X-Forwarded-Prefix':'/physics'})
+                self.assertEqual(200,code)
+                self.assertEqual('private, no-store',headers.get('Cache-Control'))
+                d1=json.loads(body)['result']
+                self.assertEqual(1,d1['page'])
+                self.assertEqual(10,d1['page_size'])
+                self.assertEqual(10,d1['html'].count('<article class="student-wrong">'))
+                self.assertGreater(d1['total'],10)
+                code,_,_=server.request('GET','/api/student/wrongs?page=abc',headers={'Cookie':cookie})
+                self.assertEqual(400,code)
+                code,_,_=server.request('GET','/api/student/wrongs?page_size=99',headers={'Cookie':cookie})
+                self.assertEqual(400,code)
+                code,_,b2=server.request('GET','/api/student/wrongs?page=2&page_size=10',headers={'Cookie':cookie})
+                self.assertEqual(200,code)
+                d2=json.loads(b2)['result']
+                import re
+                wids=re.findall(r'name="wrong_id" value="([^"]+)"',d2['html'])
+                self.assertTrue(wids)
+                for wid in wids:
+                    code,_,_=server.post_json('/api/learning/wrong-mastered',dict(wrong_id=wid,confirmed=True),cookie)
+                    self.assertEqual(200,code)
+                code,_,b_after=server.request('GET','/api/student/wrongs?page=2&page_size=10&mastered=1',headers={'Cookie':cookie})
+                self.assertEqual(200,code)
+                d_after=json.loads(b_after)['result']
+                self.assertEqual(1,d_after['page'])
+                self.assertIn('已移出错题本',d_after['html'])
+                self.assertEqual(d1['due_count']-len(wids),d_after['due_count'])

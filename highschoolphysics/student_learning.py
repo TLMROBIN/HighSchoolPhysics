@@ -60,6 +60,10 @@ def migrate(c):
     c.execute('create index if not exists idx_question_tags_lookup on question_tags(tag_type,tag_id,enabled,question_id)')
     if 'is_active' in {r['name'] for r in c.execute('pragma table_info(wrong_questions)')}:
         c.execute('create index if not exists idx_wrong_questions_student_active on wrong_questions(student_id,is_active,created_at desc)')
+    if c.execute("select 1 from sqlite_master where type='table' and name='response_evidence'").fetchone():
+        c.execute('create index if not exists idx_response_evidence_response on response_evidence(response_id)')
+    if c.execute("select 1 from sqlite_master where type='table' and name='snapshot_content_bindings'").fetchone():
+        c.execute('create index if not exists idx_snapshot_bindings_revision on snapshot_content_bindings(revision_id)')
     c.commit()
 
 
