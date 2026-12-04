@@ -1300,6 +1300,13 @@ class Pipeline:
             packet.pop('issues', None)
             packet['response_contract'] = {'audit_only': True, 'patches': [], 'resolved_issue_ids': [],
                 'instruction': '本阶段只读核对，已有告警状态由前序步骤处理；这两个数组必须为空。'}
+            if not tags and 'external_visual_evidence' in packet:
+                packet['response_contract']['instruction'] += (
+                    ' 当前题目已由审核者实际查看原卷和答案原页，且visual evidence的源文件SHA、页面图SHA、'
+                    '当前题文版本均已由流水线校验；此已验收的来源绑定视觉回执满足视觉门禁。'
+                    '你没有收到原页图片，必须如实保持visual_evidence_available=false，不得声称自己看过图片；'
+                    '但不得仅以未亲自收到图片为由要求重复视觉核验或阻断。应使用外部视觉观察核对题文、图示、公式和答案是否一致，'
+                    '仅在发现观察与当前内容的具体矛盾或观察未覆盖必要信息时阻断。')
             if not tags and 'validated_source_bound_paper_correction' in packet:
                 packet['response_contract']['instruction'] += (
                     ' 当前题目另有已由原卷页图SHA、题文版本和答案回执共同绑定并验收的'
