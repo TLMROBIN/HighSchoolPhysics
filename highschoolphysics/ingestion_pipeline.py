@@ -191,7 +191,8 @@ def inventory(roots):
 
 def apply_patches(document, result, stage, allow_option_structure_change=False,
                   allow_source_verified_kind_change=False,
-                  allow_source_verified_asset_change=False, omitted_child_keys=None):
+                  allow_source_verified_asset_change=False,
+                  allow_source_verified_span_cleanup=False, omitted_child_keys=None):
     """Validate model output before touching the DB. Structure and evidence are immutable."""
     if result.get('verdict') != 'pass' or not isinstance(result.get('reason'), str) or len(result['reason'].strip()) < 8:
         raise Halt('review_blocked: '+str(result.get('reason', 'invalid review verdict')))
@@ -218,6 +219,8 @@ def apply_patches(document, result, stage, allow_option_structure_change=False,
         allowed.add('kind')
     if allow_source_verified_asset_change:
         allowed.add('asset_refs')
+    if allow_source_verified_span_cleanup and stage == 'paper':
+        allowed.add('source_spans')
     for patch in patches:
         if not isinstance(patch, dict) or set(patch) != {'target', 'field', 'value'} or patch['field'] not in allowed:
             raise Halt('patch_outside_stage')
@@ -248,6 +251,24 @@ def apply_patches(document, result, stage, allow_option_structure_change=False,
                   [x['key'] for x in target.get('options', [])] or
                   len(value) != len(target.get('options', []))):
                 raise Halt('option_structure_changed')
+        elif patch['field'] == 'source_spans':
+            if not allow_source_verified_span_cleanup or not isinstance(value, list):
+                raise Halt('source_span_change_not_enabled')
+            old_spans = target.get('source_spans', [])
+            if (any(not isinstance(span, dict) for span in value)
+                    or len({span.get('block_id') for span in value}) != len(value)):
+                raise Halt('invalid_source_span_cleanup')
+            old_paper = [span for span in old_spans
+                         if span.get('source_locator', {}).get('role') != 'answers']
+            new_paper = [span for span in value
+                         if span.get('source_locator', {}).get('role') != 'answers']
+            old_answers = [span for span in old_spans
+                           if span.get('source_locator', {}).get('role') == 'answers']
+            new_answers = [span for span in value
+                           if span.get('source_locator', {}).get('role') == 'answers']
+            if (not new_paper or old_paper[:len(new_paper)] != new_paper
+                    or old_answers != new_answers or len(new_paper) >= len(old_paper)):
+                raise Halt('source_span_cleanup_must_remove_only_trailing_paper_spans')
         elif not isinstance(value, str) or len(value) > 100000:
             raise Halt('invalid_patch_text')
         target[patch['field']] = value
@@ -1082,7 +1103,8 @@ class Pipeline:
                              'formulas': True, 'children': True},
                   'patches': receipt.get('patches', [])}
         document = apply_patches(item['document'], result, 'paper',
-                                 allow_option_structure_change=True)
+                                 allow_option_structure_change=True,
+                                 allow_source_verified_span_cleanup=True)
         name = 'paper-correction-'+item['id']+'-'+canonical_sha256(receipt)[:12]
         payload = {'request_key': self.key(name), 'expected_revision': item['review_revision'],
                    'source_document_sha256': canonical_sha256(item['document']),
