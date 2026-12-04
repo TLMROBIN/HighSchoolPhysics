@@ -983,9 +983,7 @@ class Pipeline:
         if self.state['stage'] != 'review_answers':
             raise Halt('late_paper_correction_requires_answer_review_stage')
         item = next((entry for entry in self.items() if entry['id'] == receipt.get('item_id')), None)
-        if (not item or item['published_question_ids']
-                or item['id'] not in self.state.get('reviewed_paper', {})
-                or item['id'] in self.state.get('reviewed_answers', {})):
+        if not item or item['published_question_ids'] or item['id'] in self.state.get('reviewed_answers', {}):
             raise Halt('late_paper_correction_item_unavailable')
         if (not isinstance(receipt.get('reviewer'), str) or not receipt['reviewer'].strip()
                 or len(receipt.get('note', '').strip()) < 20):
@@ -1005,6 +1003,20 @@ class Pipeline:
                                 (task['conversion_id'],)).fetchone()
         preview = self.store.read(str(Path(row['layout_key']).parent/'preview.pdf'),
                                   max_bytes=100*1024*1024)
+        prior_receipt = self.state.get('agent_visual_paper_receipts', {}).get(item['id'])
+        prior_action = self.state.get('actions', {}).get('paper-'+item['id'], {})
+        prior_payload = prior_action.get('payload', {})
+        prior_source = prior_payload.get('source_document')
+        paper_review_bound = (
+            isinstance(prior_receipt, dict) and isinstance(prior_source, dict)
+            and prior_receipt.get('paper_sha256') == self.state['paper']['files']['paper']['sha256']
+            and prior_receipt.get('preview_sha256') == hashlib.sha256(preview).hexdigest()
+            and prior_receipt.get('document_sha256') == canonical_sha256(prior_source)
+            and prior_receipt.get('review_revision') == prior_payload.get('expected_revision')
+            and paper_content_sha256(prior_payload.get('document', {})) == paper_content_sha256(item['document'])
+        )
+        if not paper_review_bound:
+            raise Halt('late_paper_correction_requires_bound_prior_paper_review')
         expected = {'paper_sha256': self.state['paper']['files']['paper']['sha256'],
                     'preview_sha256': hashlib.sha256(preview).hexdigest(),
                     'document_sha256': canonical_sha256(item['document']),
