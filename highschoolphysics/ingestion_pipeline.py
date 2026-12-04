@@ -972,6 +972,71 @@ class Pipeline:
         self.state.setdefault('reviewed_answers',{})[item['id']]=canonical_sha256(saved['document']);self.save()
         return {'item_id':item['id'],'review_revision':saved['review_revision']}
 
+    def accept_agent_paper_correction(self, receipt):
+        """Allow a source-bound paper fix discovered during answer review.
+
+        This is deliberately narrower than the initial paper review: the item must
+        already have a paper review, must not have an answer review or publication,
+        and the correction is bound to the same source PDF, current preview, page
+        image hashes, document hash, and optimistic revision.
+        """
+        if self.state['stage'] != 'review_answers':
+            raise Halt('late_paper_correction_requires_answer_review_stage')
+        item = next((entry for entry in self.items() if entry['id'] == receipt.get('item_id')), None)
+        if (not item or item['published_question_ids']
+                or item['id'] not in self.state.get('reviewed_paper', {})
+                or item['id'] in self.state.get('reviewed_answers', {})):
+            raise Halt('late_paper_correction_item_unavailable')
+        if (not isinstance(receipt.get('reviewer'), str) or not receipt['reviewer'].strip()
+                or len(receipt.get('note', '').strip()) < 20):
+            raise Halt('visual_evidence_note_required')
+        if (type(receipt.get('page')) is not int or receipt['page'] < 1
+                or not isinstance(receipt.get('page_image_sha256'), str)
+                or not re.fullmatch(r'[0-9a-f]{64}', receipt['page_image_sha256'])):
+            raise Halt('visual_page_image_hash_required')
+        additional = receipt.get('additional_pages', [])
+        if not isinstance(additional, list) or any(
+                not isinstance(value, dict) or type(value.get('page')) is not int or value['page'] < 1
+                or not isinstance(value.get('page_image_sha256'), str)
+                or not re.fullmatch(r'[0-9a-f]{64}', value['page_image_sha256']) for value in additional):
+            raise Halt('invalid_additional_page_evidence')
+        task = ingestion.get_task(self.conn, self.actor, self.state['paper_task'])
+        row = self.conn.execute('select layout_key from document_conversions where id=?',
+                                (task['conversion_id'],)).fetchone()
+        preview = self.store.read(str(Path(row['layout_key']).parent/'preview.pdf'),
+                                  max_bytes=100*1024*1024)
+        expected = {'paper_sha256': self.state['paper']['files']['paper']['sha256'],
+                    'preview_sha256': hashlib.sha256(preview).hexdigest(),
+                    'document_sha256': canonical_sha256(item['document']),
+                    'review_revision': item['review_revision']}
+        if any(receipt.get(key) != value for key, value in expected.items()):
+            raise Halt('visual_receipt_hash_or_revision_mismatch')
+        issues = [issue for issue in item['document']['issues']
+                  if issue.get('severity') in ('blocking', 'review') and issue.get('state') != 'resolved'
+                  and 'answer' not in issue.get('code', '')]
+        issue_ids = [canonical_sha256(issue)[:20] for issue in issues]
+        if sorted(receipt.get('resolved_issue_ids', [])) != sorted(issue_ids):
+            raise Halt('visual_issue_evidence_incomplete')
+        result = {'verdict': 'pass', 'reason': receipt['note'],
+                  'checks': {'number': True, 'stem': True, 'options': True,
+                             'formulas': True, 'children': True},
+                  'patches': receipt.get('patches', [])}
+        document = apply_patches(item['document'], result, 'paper',
+                                 allow_option_structure_change=True)
+        name = 'paper-correction-'+item['id']
+        payload = {'request_key': self.key(name), 'expected_revision': item['review_revision'],
+                   'source_document_sha256': canonical_sha256(item['document']),
+                   'source_document': copy.deepcopy(item['document']), 'document': document,
+                   'resolved_issue_ids': issue_ids,
+                   'resolution_note': '答案复核阶段发现并按原卷更正：'+receipt['note'][:850]}
+        self.state.setdefault('agent_visual_paper_corrections', {})[item['id']] = receipt
+        self.save()
+        saved = self.operation(name, payload,
+                               lambda value: ingestion.save_candidate(self.conn, self.actor, item['id'], value))
+        self.state.setdefault('reviewed_paper', {})[item['id']] = canonical_sha256(saved['document'])
+        self.save()
+        return {'item_id': item['id'], 'review_revision': saved['review_revision']}
+
     def visual_receipt(self, item):
         if not self.state.get('vision_provider_id'):
             raise Halt('visual_review_required: '+item['id'])
@@ -1009,7 +1074,8 @@ class Pipeline:
     def accepted_agent_visual_receipt(self, item):
         """Return already-accepted source-bound human evidence for this exact candidate."""
         item_id = item['id']
-        paper = self.state.get('agent_visual_paper_receipts', {}).get(item_id)
+        paper_correction = self.state.get('agent_visual_paper_corrections', {}).get(item_id)
+        paper = paper_correction or self.state.get('agent_visual_paper_receipts', {}).get(item_id)
         answers = self.state.get('agent_visual_answer_receipts', {}).get(item_id)
         if not paper or not answers:
             return None
@@ -1022,7 +1088,8 @@ class Pipeline:
         # operation. Answer review may subsequently change answer fields, so verify the
         # paper-only fingerprint against the current item instead of requiring the old
         # full-document hash to remain unchanged.
-        paper_action = self.state.get('actions', {}).get('paper-'+item_id, {})
+        paper_action_name = 'paper-correction-'+item_id if paper_correction else 'paper-'+item_id
+        paper_action = self.state.get('actions', {}).get(paper_action_name, {})
         paper_payload = paper_action.get('payload', {})
         paper_document = paper_payload.get('document')
         source_document_sha256 = paper_payload.get('source_document_sha256')
@@ -1360,6 +1427,7 @@ def main():
     p = sub.add_parser('defer-item'); p.add_argument('--run', required=True); p.add_argument('--item-id', required=True); p.add_argument('--reason', required=True)
     p = sub.add_parser('visual-receipt'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-paper-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
+    p = sub.add_parser('agent-paper-correction'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-answer-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-tag-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     args = parser.parse_args()
@@ -1407,6 +1475,9 @@ def main():
                 if args.command == 'agent-paper-review':
                     receipt = json.loads(Path(args.receipt).read_text())
                     print(json.dumps(pipeline.accept_agent_paper_review(receipt), ensure_ascii=False)); return
+                if args.command == 'agent-paper-correction':
+                    receipt = json.loads(Path(args.receipt).read_text())
+                    print(json.dumps(pipeline.accept_agent_paper_correction(receipt), ensure_ascii=False)); return
                 if args.command == 'visual-receipt':
                     receipt = json.loads(Path(args.receipt).read_text())
                     item = next((i for i in pipeline.items() if i['id'] == receipt.get('item_id')), None)
