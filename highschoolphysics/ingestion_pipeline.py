@@ -1344,6 +1344,11 @@ class Pipeline:
                 # Preserve the prior blocked audit and make a new stateless request
                 # scoped to the now-explicit partial-import policy/evidence.
                 review_key += '-partial-'+canonical_sha256(self.state['child_omissions'][item['id']])[:12]
+            if not tags and ('validated_source_bound_paper_correction' in packet
+                             or 'validated_source_bound_answer_correction' in packet):
+                review_key += '-source-bound-'+canonical_sha256([
+                    packet.get('validated_source_bound_paper_correction'),
+                    packet.get('validated_source_bound_answer_correction')])[:12]
             verdict = self.call_model(cache_name, packet, review_key)
             required = ['tags'] if tags else ['number','stem','options','formulas','children','answer']
             if verdict.get('verdict') != 'pass':
