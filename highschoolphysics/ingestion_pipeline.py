@@ -963,8 +963,29 @@ class Pipeline:
         if sorted(receipt.get('resolved_issue_ids',[]))!=sorted(ids):
             raise Halt('visual_issue_evidence_incomplete')
         result={'verdict':'pass','reason':receipt['note'],'checks':{'answer':True},'patches':receipt.get('patches',[])}
+        asset_patches = [patch for patch in result['patches']
+                         if isinstance(patch, dict) and patch.get('field') == 'asset_refs']
+        allow_asset_cleanup = False
+        if asset_patches:
+            if len(asset_patches) != 1 or asset_patches[0].get('target') != 'parent':
+                raise Halt('invalid_answer_asset_cleanup')
+            proposed = asset_patches[0].get('value')
+            old_assets = set(item['document'].get('asset_refs', []))
+            new_assets = set(proposed) if isinstance(proposed, list) else set()
+            removed_assets = old_assets - new_assets
+            paper_fields = {'stem_md': item['document'].get('stem_md', ''),
+                            'options': item['document'].get('options', []),
+                            'children': [{'stem_md': child.get('stem_md', ''),
+                                          'options': child.get('options', [])}
+                                         for child in item['document'].get('children', [])]}
+            paper_assets = set(ASSET_URI_RE.findall(json.dumps(paper_fields, ensure_ascii=False)))
+            if (new_assets - old_assets or not removed_assets or len(removed_assets) > 4
+                    or removed_assets & paper_assets):
+                raise Halt('answer_asset_cleanup_must_only_remove_nonpaper_images')
+            allow_asset_cleanup = True
         document=apply_patches(item['document'],result,'answers',
-                               allow_source_verified_kind_change=True)
+                               allow_source_verified_kind_change=True,
+                               allow_source_verified_asset_change=allow_asset_cleanup)
         payload={'request_key':self.key(name),'expected_revision':item['review_revision'],'document':document,
                  'resolved_issue_ids':ids,'resolution_note':'外部视觉核验答案：'+receipt['note'][:850]}
         self.state.setdefault('agent_visual_answer_receipts',{})[item['id']]=receipt;self.save()
