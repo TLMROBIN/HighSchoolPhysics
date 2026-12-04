@@ -13,6 +13,14 @@ QUESTION_RE = re.compile(
     r"(?m)(?:(?<=\n)|^|(?<=\s)|(?<=\)))[ \t]*(?:第\s*(?P<dnum>\d{1,3})\s*题|(?P<num>\d{1,3})\s*(?:[．、]|[.](?![ \t]*\d)|[.](?=[ \t]*20\d{2}年)))"
 )
 ENUMERATION_SUFFIX_RE = re.compile(r"^\s*\d{1,3}\s*(?:[、，,．.~～\-—]|号|个|只|球|物|块|环|车|人)")
+ADMIN_INSTRUCTION_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:本试卷|本卷|试卷).{0,24}(?:满分|共\s*\d+\s*题|分设|考试时间)|"
+    r"(?:满分|考试时间|本考试|答题前|答卷前|回答(?:选择题|非选择题)时|"
+    r"考试结束后|考生(?:注意|须知)|请考生|考场号|座位号|报名号|准考证号|"
+    r"条形码|作答必须|答题必须)"
+    r")"
+)
 INLINE_ENUMERATION_PREFIX_RE = re.compile(r"(?:依次为|分别为|标号为|编号为|记为|分为|有|第)[ \t]*$")
 CHILD_RE = re.compile(r"(?m)(?:^|(?<=\n)|(?<=[)）:：；;。？?求]))[ \t]*[（(]\s*(?P<label>\d{1,2}|[一二三四五六七八九十])\s*[）)]\s*")
 INLINE_OPTION_RE = re.compile(r"(?<![A-Z])\(?([A-H])[).．、]\s*")
@@ -55,6 +63,11 @@ def _question_starts(text):
         if not number:
             continue
         suffix = text[match.end():]
+        # Numbered exam instructions at the front of a paper are not question items.
+        # Keep scanning the rest of the block so a real question later in the same
+        # MinerU paragraph can still establish its boundary.
+        if match.group("num") and ADMIN_INSTRUCTION_PREFIX_RE.match(suffix):
+            continue
         if OPTION_AFTER_LIST_MARKER_RE.match(suffix):
             continue
         start = match.start()
