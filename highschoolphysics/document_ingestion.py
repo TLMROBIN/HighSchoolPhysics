@@ -763,6 +763,73 @@ def _answer_groups(conn, actor, answer_task_id, db_path=None, document_root=None
     if not answer_blocks:
         answer_blocks = blocks
 
+    # MinerU may classify inline "N题解" solution sections as question or
+    # unassigned blocks when an answer PDF also contains the original paper.
+    # Recover those explicit, source-numbered sections across the whole parsed
+    # layout before falling back to the older answer-block-only splitter.
+    question_block_ids = {
+        span.get("block_id")
+        for question in split.get("questions", [])
+        for span in question.get("source_spans", [])
+        if isinstance(span, dict)
+    }
+    solution_heading = re.compile(r"(\d{1,2})\s*题\s*(?:详\s*)?解")
+    solution_groups = {}
+    active_number = None
+    active_parts = []
+
+    def flush_solution():
+        nonlocal active_number, active_parts
+        markdown = "\n\n".join(part["markdown"] for part in active_parts if part["markdown"]).strip()
+        if active_number is not None and markdown:
+            entry = solution_groups.setdefault(active_number, {"markdown": "", "source_spans": [], "asset_refs": []})
+            entry["markdown"] = "\n\n".join(value for value in (entry["markdown"], markdown) if value)
+            entry["source_spans"].extend(part["span"] for part in active_parts)
+            entry["asset_refs"] = sorted(set(entry["asset_refs"]) | {
+                asset_id for part in active_parts
+                for asset_id in re.findall(r"\(asset:([A-Za-z0-9_-]+)\)", part["markdown"])
+            })
+        active_number, active_parts = None, []
+
+    def solution_part(block, text, start=0, end=None):
+        value = text[start:end].strip()
+        if value:
+            active_parts.append({
+                "markdown": value,
+                "span": {
+                    "block_id": "answer_%s_%s" % (answer_task_id[-24:], block["id"]),
+                    "source_locator": dict(block.get("source_locator") or {}, task_id=answer_task_id, role="answers"),
+                    "start": start,
+                    "end": len(text) if end is None else end,
+                },
+            })
+
+    for block in blocks:
+        text = block.get("markdown", "")
+        headings = list(solution_heading.finditer(text))
+        if headings:
+            for index, heading in enumerate(headings):
+                flush_solution()
+                active_number = heading.group(1)
+                end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+                solution_part(block, text, heading.end(), end)
+            continue
+        if active_number is None:
+            continue
+        if block.get("type") == "footer":
+            continue
+        if block.get("type") == "heading":
+            flush_solution()
+            continue
+        if (block.get("id") in question_block_ids
+                and re.match(r"^\s*\d+\s*[.．、]", text)):
+            flush_solution()
+            continue
+        solution_part(block, text)
+    flush_solution()
+    if len(solution_groups) >= 4:
+        return {number: [entry] for number, entry in solution_groups.items()}
+
     groups = {}
     current_number = None
     current_parts = []
