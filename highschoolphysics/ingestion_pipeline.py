@@ -924,11 +924,16 @@ class Pipeline:
 
     def accept_agent_answer_review(self, receipt):
         """Record source-bound, visually verified answer-only corrections."""
-        if self.state['stage'] != 'review_answers':
+        stage = self.state['stage']
+        if stage not in ('review_answers', 'watchdog_content'):
             raise Halt('answer_review_stage_required')
         item=next((i for i in self.validate_inventory() if i['id']==receipt.get('item_id')),None)
         if not item or item['published_question_ids']:
             raise Halt('invalid_review_item')
+        if stage == 'watchdog_content' and (
+                item['id'] not in self.state.get('agent_visual_paper_corrections', {})
+                or item['id'] in self.state.get('watchdog_content_done', [])):
+            raise Halt('content_stage_answer_review_requires_fresh_paper_correction')
         if item['id'] in self.state.get('reviewed_answers',{}):
             raise Halt('item_already_reviewed')
         name='answers-'+item['id'];existing=self.state.get('actions',{}).get(name)
@@ -994,17 +999,26 @@ class Pipeline:
         return {'item_id':item['id'],'review_revision':saved['review_revision']}
 
     def accept_agent_paper_correction(self, receipt):
-        """Allow a source-bound paper fix discovered during answer review.
+        """Allow a source-bound paper fix before answer review or content audit completes.
 
-        This is deliberately narrower than the initial paper review: the item must
-        already have a paper review, must not have an answer review or publication,
-        and the correction is bound to the same source PDF, current preview, page
-        image hashes, document hash, and optimistic revision.
+        The item must already have a paper review and remain unpublished. During
+        content audit, a correction is allowed only before that item has passed the
+        audit; its answer receipt is archived and must be rebound before retrying.
+        Every correction is bound to the source PDF, current preview, page images,
+        document hash, and optimistic revision.
         """
-        if self.state['stage'] != 'review_answers':
-            raise Halt('late_paper_correction_requires_answer_review_stage')
+        stage = self.state['stage']
+        if stage not in ('review_answers', 'watchdog_content'):
+            raise Halt('late_paper_correction_requires_prepublication_review_stage')
         item = next((entry for entry in self.items() if entry['id'] == receipt.get('item_id')), None)
-        if not item or item['published_question_ids'] or item['id'] in self.state.get('reviewed_answers', {}):
+        if not item or item['published_question_ids']:
+            raise Halt('late_paper_correction_item_unavailable')
+        content_correction = stage == 'watchdog_content'
+        if content_correction and (
+                item['id'] not in self.state.get('sample', [])
+                or item['id'] in self.state.get('watchdog_content_done', [])):
+            raise Halt('content_stage_paper_correction_requires_unaudited_sample')
+        if not content_correction and item['id'] in self.state.get('reviewed_answers', {}):
             raise Halt('late_paper_correction_item_unavailable')
         if (not isinstance(receipt.get('reviewer'), str) or not receipt['reviewer'].strip()
                 or len(receipt.get('note', '').strip()) < 20):
@@ -1067,6 +1081,15 @@ class Pipeline:
         saved = self.operation(name, payload,
                                lambda value: ingestion.save_candidate(self.conn, self.actor, item['id'], value))
         self.state.get('reviewed_paper', {}).pop(item['id'], None)
+        if content_correction:
+            old_action = self.state.setdefault('actions', {}).pop('answers-'+item['id'], None)
+            old_receipt = self.state.setdefault('agent_visual_answer_receipts', {}).pop(item['id'], None)
+            self.state.get('reviewed_answers', {}).pop(item['id'], None)
+            self.state.get('visual_receipts', {}).pop(item['id'], None)
+            self.state.setdefault('superseded_answer_reviews', {}).setdefault(item['id'], []).append({
+                'at': time.time(), 'reason': 'source-bound paper correction during content audit',
+                'action': old_action, 'receipt': old_receipt,
+            })
         self.save()
         return {'item_id': item['id'], 'review_revision': saved['review_revision']}
 
