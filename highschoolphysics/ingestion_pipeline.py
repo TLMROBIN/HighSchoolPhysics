@@ -1246,8 +1246,20 @@ class Pipeline:
             required = ['tags'] if tags else ['number','stem','options','formulas','children','answer']
             if verdict.get('verdict') != 'pass':
                 raise Halt('watchdog_quality_failure: '+str(verdict.get('reason', 'missing verdict')))
-            if verdict.get('patches') != [] or verdict.get('resolved_issue_ids') != []:
-                raise Halt('watchdog_contract_failure: read_only_arrays_must_be_empty')
+            # The audit is read-only, so patches must always be empty. Some
+            # providers echo issue codes for warnings that earlier stages have
+            # already resolved, despite the empty-array instruction. Accept only
+            # those exact no-op echoes; never let the watchdog resolve new issues.
+            resolved_codes = {
+                issue.get('code') for issue in item['document'].get('issues', [])
+                if issue.get('state') == 'resolved' and isinstance(issue.get('code'), str)
+            }
+            echoed = verdict.get('resolved_issue_ids')
+            safe_resolved_echo = (isinstance(echoed, list)
+                                  and all(isinstance(code, str) and code in resolved_codes
+                                          for code in echoed))
+            if verdict.get('patches') != [] or not safe_resolved_echo:
+                raise Halt('watchdog_contract_failure: read_only_changes_or_unknown_issue_echo')
             if not isinstance(verdict.get('checks'), dict) or any(verdict['checks'].get(k) is not True for k in required):
                 raise Halt('watchdog_checks_incomplete')
             done.append(item['id'])
