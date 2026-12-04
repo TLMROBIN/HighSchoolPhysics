@@ -190,7 +190,8 @@ def inventory(roots):
 
 
 def apply_patches(document, result, stage, allow_option_structure_change=False,
-                  allow_source_verified_kind_change=False, omitted_child_keys=None):
+                  allow_source_verified_kind_change=False,
+                  allow_source_verified_asset_change=False, omitted_child_keys=None):
     """Validate model output before touching the DB. Structure and evidence are immutable."""
     if result.get('verdict') != 'pass' or not isinstance(result.get('reason'), str) or len(result['reason'].strip()) < 8:
         raise Halt('review_blocked: '+str(result.get('reason', 'invalid review verdict')))
@@ -215,6 +216,8 @@ def apply_patches(document, result, stage, allow_option_structure_change=False,
     allowed = {'stem_md', 'options'} if stage == 'paper' else {'answer_md', 'analysis_md'}
     if allow_source_verified_kind_change:
         allowed.add('kind')
+    if allow_source_verified_asset_change:
+        allowed.add('asset_refs')
     for patch in patches:
         if not isinstance(patch, dict) or set(patch) != {'target', 'field', 'value'} or patch['field'] not in allowed:
             raise Halt('patch_outside_stage')
@@ -226,6 +229,11 @@ def apply_patches(document, result, stage, allow_option_structure_change=False,
             if (not allow_source_verified_kind_change
                     or value not in {'single_choice', 'multiple_choice', 'fill', 'short_answer', 'structured', 'experiment'}):
                 raise Halt('kind_change_requires_source_verified_receipt')
+        elif patch['field'] == 'asset_refs':
+            if (not allow_source_verified_asset_change or not isinstance(value, list)
+                    or any(not isinstance(asset, str) or not re.fullmatch(r'asset_[a-f0-9]{32}', asset) for asset in value)
+                    or len(set(value)) != len(value)):
+                raise Halt('asset_change_requires_source_verified_receipt')
         elif patch['field'] == 'options':
             if not isinstance(value, list):
                 raise Halt('invalid_options')
@@ -246,8 +254,14 @@ def apply_patches(document, result, stage, allow_option_structure_change=False,
     # No new, moved or removed figure references via prose edits.
     def refs(value):
         return sorted(ASSET_URI_RE.findall(json.dumps(value, ensure_ascii=False)))
-    if refs(out) != refs(document):
+    changed_asset_refs = set(out.get('asset_refs', [])) ^ set(document.get('asset_refs', []))
+    if refs(out) != refs(document) and not (
+            allow_source_verified_asset_change and len(changed_asset_refs) == 1):
         raise Halt('figure_references_changed')
+    if allow_source_verified_asset_change and changed_asset_refs:
+        used = set(ASSET_URI_RE.findall(json.dumps(out, ensure_ascii=False)))
+        if used != set(out.get('asset_refs', [])):
+            raise Halt('source_verified_asset_refs_must_match_document')
     if stage == 'answers':
         units = out['children'] or [out]
         if any(not u.get('answer_md', '').strip() for u in units):
@@ -770,7 +784,7 @@ class Pipeline:
         if any(receipt.get(k) != v for k,v in expected.items()):
             raise Halt('visual_receipt_hash_or_revision_mismatch')
         source_blocks = {span['block_id'] for span in item['document']['source_spans']}
-        _, manifest = self.layout(self.state['paper_task'])
+        layout, manifest = self.layout(self.state['paper_task'])
         conversion_issues = [i for i in manifest.get('issues', [])
             if i.get('severity') == 'blocking' and i.get('state') != 'resolved'
             and i.get('field') in source_blocks]
@@ -780,6 +794,34 @@ class Pipeline:
             raise Halt('unsupported_blocking_conversion_issue')
         if sorted(receipt.get('resolved_conversion_issue_ids', [])) != sorted(conversion_ids):
             raise Halt('visual_conversion_issue_evidence_incomplete')
+        asset_evidence = receipt.get('asset_evidence')
+        changed_asset_refs = set(item['document'].get('asset_refs', []))
+        for patch in receipt.get('patches', []):
+            if isinstance(patch, dict) and patch.get('field') == 'asset_refs' and isinstance(patch.get('value'), list):
+                changed_asset_refs ^= set(patch['value'])
+        if changed_asset_refs:
+            if (len(changed_asset_refs) != 1 or not isinstance(asset_evidence, dict)
+                    or set(asset_evidence) != {'asset_id', 'block_id'}
+                    or asset_evidence.get('asset_id') not in changed_asset_refs):
+                raise Halt('source_asset_transfer_evidence_required')
+            layout_blocks = layout.get('blocks', []) if isinstance(layout, dict) else []
+            source_block = next((block for block in layout_blocks
+                                 if block.get('id') == asset_evidence.get('block_id')), None)
+            if not source_block or asset_evidence['asset_id'] not in source_block.get('asset_ids', []):
+                raise Halt('source_asset_block_mismatch')
+            span_ids = {span['block_id'] for span in item['document'].get('source_spans', [])}
+            if asset_evidence['block_id'] not in span_ids:
+                # A figure may belong to the immediately following question when
+                # the source layout places its figure block directly before it.
+                target_blocks = sorted(
+                    (block for block in layout_blocks if block.get('id') in span_ids),
+                    key=lambda block: int(block.get('order', 0)))
+                if (len(target_blocks) == 0
+                        or int(source_block.get('page', 0)) != int(target_blocks[0].get('page', -1))
+                        or int(source_block.get('order', -2)) + 1 != int(target_blocks[0].get('order', -1))):
+                    raise Halt('source_asset_not_adjacent_to_question')
+        elif asset_evidence is not None:
+            raise Halt('unexpected_source_asset_evidence')
         issues = [i for i in item['document']['issues'] if i.get('severity') in ('blocking','review') and i.get('state') != 'resolved' and 'answer' not in i.get('code','')]
         ids = [canonical_sha256(issue)[:20] for issue in issues]
         if sorted(receipt.get('resolved_issue_ids', [])) != sorted(ids):
@@ -812,6 +854,7 @@ class Pipeline:
         reviewed_document = apply_patches(item['document'], paper_result, 'paper',
                                           allow_option_structure_change=True,
                                           allow_source_verified_kind_change=True,
+                                          allow_source_verified_asset_change=bool(changed_asset_refs),
                                           omitted_child_keys=omission_keys)
         payload = {'request_key': self.key(name), 'expected_revision': item['review_revision'],
                    'source_document_sha256': canonical_sha256(item['document']),
