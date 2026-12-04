@@ -1270,6 +1270,14 @@ class Pipeline:
             if item['id'] not in sample or item['id'] in done:
                 continue
             packet = self.packet(item, True)
+            validated_visual_receipt = self.accepted_agent_visual_receipt(item)
+            paper_correction = self.state.get('agent_visual_paper_corrections', {}).get(item['id'])
+            if validated_visual_receipt and paper_correction:
+                packet['validated_source_bound_paper_correction'] = {
+                    'note': paper_correction.get('note', ''),
+                    'patches': paper_correction.get('patches', []),
+                    'document_sha256': validated_visual_receipt['document_sha256'],
+                }
             raw = packet.get('original_ooxml') or []
             needs_visual = bool(item['document']['asset_refs'] or '$' in json.dumps(item['document'], ensure_ascii=False) or any(b['embedded_objects'] or b['math_xml'] for b in raw))
             if needs_visual:
@@ -1292,6 +1300,13 @@ class Pipeline:
             packet.pop('issues', None)
             packet['response_contract'] = {'audit_only': True, 'patches': [], 'resolved_issue_ids': [],
                 'instruction': '本阶段只读核对，已有告警状态由前序步骤处理；这两个数组必须为空。'}
+            if not tags and 'validated_source_bound_paper_correction' in packet:
+                packet['response_contract']['instruction'] += (
+                    ' 当前题目另有已由原卷页图SHA、题文版本和答案回执共同绑定并验收的'
+                    'validated_source_bound_paper_correction。其patches是前序已保存的受控更正，不是本次请求修改；'
+                    '允许当前题文在这些明确字段上与原始转换文本不同。应按回执说明核对该差异，'
+                    '再判断更正后的题目是否完整、可答且答案正确；不得仅因原始块保留了已核实的源卷误植而重复阻断。'
+                    '本次返回仍不得提出patch或新的resolved_issue_ids。')
             if tags:
                 packet['response_contract']['instruction'] += (' 内容及视觉审核已经通过；本阶段只独立核对标签与设问是否匹配。'
                     '不得声称看过图片；发现明确内容矛盾仍须阻断，但不能仅因未向文字模型提供原图而重复阻断。')
