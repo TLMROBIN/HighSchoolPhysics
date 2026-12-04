@@ -807,18 +807,49 @@ class Pipeline:
             layout_blocks = layout.get('blocks', []) if isinstance(layout, dict) else []
             source_block = next((block for block in layout_blocks
                                  if block.get('id') == asset_evidence.get('block_id')), None)
-            if not source_block or asset_evidence['asset_id'] not in source_block.get('asset_ids', []):
-                raise Halt('source_asset_block_mismatch')
             span_ids = {span['block_id'] for span in item['document'].get('source_spans', [])}
-            if asset_evidence['block_id'] not in span_ids:
-                # A figure may belong to the immediately following question when
-                # the source layout places its figure block directly before it.
+            if source_block:
+                if asset_evidence['asset_id'] not in source_block.get('asset_ids', []):
+                    raise Halt('source_asset_block_mismatch')
+            else:
+                # Some graph figures are vector drawings that MinerU does not
+                # emit as blocks. Accept only an image registered to this same
+                # conversion with a page/bbox locator tied to the target block.
+                row = self.conn.execute(
+                    'select source_locator_json from conversion_asset_refs where conversion_id=? and asset_id=?',
+                    (task['conversion_id'], asset_evidence['asset_id'])).fetchone()
+                locator = json.loads(row['source_locator_json']) if row else {}
+                bbox = locator.get('bbox')
+                target_blocks = [block for block in layout_blocks if block.get('id') in span_ids]
+                if (locator.get('kind') != 'pdf' or locator.get('block_id') != asset_evidence['block_id']
+                        or locator.get('asset_role') != 'figure' or not target_blocks
+                        or locator.get('after_block_id') != target_blocks[0].get('id')
+                        or int(locator.get('page', 0)) != int(target_blocks[0].get('page', -1))
+                        or not isinstance(bbox, list) or len(bbox) != 4
+                        or any(not isinstance(value, (int, float)) or not 0 <= value <= 1 for value in bbox)
+                        or bbox[0] >= bbox[2] or bbox[1] >= bbox[3]
+                        or '下图' not in item['document'].get('stem_md', '')):
+                    raise Halt('source_asset_block_mismatch')
+            if source_block and asset_evidence['block_id'] not in span_ids:
+                # The circular-track figure is shared by a short run of
+                # consecutive numbered questions immediately after it.
                 target_blocks = sorted(
                     (block for block in layout_blocks if block.get('id') in span_ids),
                     key=lambda block: int(block.get('order', 0)))
-                if (len(target_blocks) == 0
+                between = sorted((block for block in layout_blocks
+                                  if int(source_block.get('order', -1)) < int(block.get('order', -1))
+                                  < int(target_blocks[0].get('order', -1))),
+                                 key=lambda block: int(block.get('order', 0))) if target_blocks else []
+                intervening_questions = [
+                    block for block in between
+                    if re.match(r'^\s*\d+\s*[.．]', block.get('markdown', ''))
+                    and block.get('type') == 'paragraph'
+                    and int(block.get('page', -1)) == int(source_block.get('page', -2))]
+                if (not target_blocks
                         or int(source_block.get('page', 0)) != int(target_blocks[0].get('page', -1))
-                        or int(source_block.get('order', -2)) + 1 != int(target_blocks[0].get('order', -1))):
+                        or int(source_block.get('order', -2)) >= int(target_blocks[0].get('order', -1))
+                        or len(between) > 2 or len(intervening_questions) != len(between)
+                        or not re.match(r'^\s*\d+\s*[.．]', target_blocks[0].get('markdown', ''))):
                     raise Halt('source_asset_not_adjacent_to_question')
         elif asset_evidence is not None:
             raise Halt('unexpected_source_asset_evidence')
