@@ -1278,6 +1278,13 @@ class Pipeline:
                     'patches': paper_correction.get('patches', []),
                     'document_sha256': validated_visual_receipt['document_sha256'],
                 }
+            answer_receipt = self.state.get('agent_visual_answer_receipts', {}).get(item['id'])
+            if validated_visual_receipt and answer_receipt:
+                packet['validated_source_bound_answer_correction'] = {
+                    'note': answer_receipt.get('note', ''),
+                    'patches': answer_receipt.get('patches', []),
+                    'document_sha256': validated_visual_receipt['document_sha256'],
+                }
             raw = packet.get('original_ooxml') or []
             needs_visual = bool(item['document']['asset_refs'] or '$' in json.dumps(item['document'], ensure_ascii=False) or any(b['embedded_objects'] or b['math_xml'] for b in raw))
             if needs_visual:
@@ -1313,6 +1320,13 @@ class Pipeline:
                     'validated_source_bound_paper_correction。其patches是前序已保存的受控更正，不是本次请求修改；'
                     '允许当前题文在这些明确字段上与原始转换文本不同。应按回执说明核对该差异，'
                     '再判断更正后的题目是否完整、可答且答案正确；不得仅因原始块保留了已核实的源卷误植而重复阻断。'
+                    '本次返回仍不得提出patch或新的resolved_issue_ids。')
+            if not tags and 'validated_source_bound_answer_correction' in packet:
+                packet['response_contract']['instruction'] += (
+                    ' 当前答案另有绑定答案原页、原卷哈希及当前题文版本并经人工验收的'
+                    'validated_source_bound_answer_correction。先独立核对其patches、公式推导和明确标出的来源错误；'
+                    '若证据显示印刷答案自身存在可由题设和物理关系确定的矛盾，允许保留已更正的正确结论，'
+                    '不要求照抄错误答案键。若更正理由不足、计算不成立或与题意冲突，仍须阻断。'
                     '本次返回仍不得提出patch或新的resolved_issue_ids。')
             if tags:
                 packet['response_contract']['instruction'] += (' 内容及视觉审核已经通过；本阶段只独立核对标签与设问是否匹配。'
