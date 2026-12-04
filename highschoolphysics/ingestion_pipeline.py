@@ -795,10 +795,11 @@ class Pipeline:
         if sorted(receipt.get('resolved_conversion_issue_ids', [])) != sorted(conversion_ids):
             raise Halt('visual_conversion_issue_evidence_incomplete')
         asset_evidence = receipt.get('asset_evidence')
-        changed_asset_refs = set(item['document'].get('asset_refs', []))
+        changed_asset_refs = set()
+        original_asset_refs = set(item['document'].get('asset_refs', []))
         for patch in receipt.get('patches', []):
             if isinstance(patch, dict) and patch.get('field') == 'asset_refs' and isinstance(patch.get('value'), list):
-                changed_asset_refs ^= set(patch['value'])
+                changed_asset_refs = original_asset_refs ^ set(patch['value'])
         if changed_asset_refs:
             evidence_entries = ([asset_evidence] if isinstance(asset_evidence, dict)
                                 else asset_evidence if isinstance(asset_evidence, list) else [])
