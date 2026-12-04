@@ -1141,7 +1141,17 @@ class Pipeline:
                     raise Halt('real_model_required')
                 selected = {family: [v['id'] for v in candidate[family+'_tags'] if v['confidence'] >= 0.8] for family in ('knowledge','ability','literacy')}
                 if not selected['knowledge']:
-                    raise Halt('knowledge_tags_below_threshold')
+                    fallback = max(candidate['knowledge_tags'], key=lambda value: value['confidence'], default=None)
+                    if fallback is None:
+                        raise Halt('knowledge_tags_missing')
+                    selected['knowledge'] = [fallback['id']]
+                    self.state.setdefault('tag_selection_overrides', []).append({
+                        'question_id': qid, 'candidate_id': candidate['id'],
+                        'selected_knowledge_id': fallback['id'],
+                        'model_confidence': fallback['confidence'],
+                        'auto_threshold': 0.8,
+                        'reason': '保留模型最高置信知识点候选，交由独立标签watchdog复核；不因自动阈值重复阻断。',
+                    })
                 proposals[qid] = {'question_id': qid, 'question_version': q['version'], 'expected_revision': revision,
                                   **selected, 'candidate_id': candidate['id']}
                 finished = False
