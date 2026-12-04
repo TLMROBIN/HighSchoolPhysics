@@ -943,6 +943,39 @@ class Pipeline:
         self.save()
         return {'item_id':item['id'], 'review_revision':saved['review_revision']}
 
+    def accept_agent_answer_correction(self, receipt):
+        """Apply a fresh source-bound answer correction found in the content audit."""
+        if self.state.get('stage') != 'watchdog_content':
+            raise Halt('answer_correction_content_stage_required')
+        item = next((i for i in self.validate_inventory() if i['id'] == receipt.get('item_id')), None)
+        if (not item or item['published_question_ids'] or item['id'] not in self.state.get('sample', [])
+                or item['id'] in self.state.get('watchdog_content_done', [])):
+            raise Halt('invalid_content_stage_answer_correction_item')
+        paper_receipt = (self.state.get('agent_visual_paper_corrections', {}).get(item['id'])
+                         or self.state.get('agent_visual_paper_receipts', {}).get(item['id']))
+        if not paper_receipt or paper_receipt.get('paper_sha256') != self.state['paper']['files']['paper']['sha256']:
+            raise Halt('answer_correction_requires_bound_paper_review')
+        action_name = (self.state.get('agent_visual_paper_correction_actions', {}).get(item['id'])
+                       or 'paper-'+item['id'])
+        paper_action = self.state.get('actions', {}).get(action_name, {})
+        paper_payload = paper_action.get('payload', {})
+        source_document = paper_payload.get('source_document')
+        if (not isinstance(source_document, dict)
+                or paper_receipt.get('document_sha256') != canonical_sha256(source_document)
+                or paper_receipt.get('review_revision') != paper_payload.get('expected_revision')
+                or paper_content_sha256(paper_payload.get('document', {})) != paper_content_sha256(item['document'])):
+            raise Halt('answer_correction_paper_review_binding_mismatch')
+        old_action = self.state.setdefault('actions', {}).pop('answers-'+item['id'], None)
+        old_receipt = self.state.setdefault('agent_visual_answer_receipts', {}).pop(item['id'], None)
+        self.state.get('reviewed_answers', {}).pop(item['id'], None)
+        self.state.get('visual_receipts', {}).pop(item['id'], None)
+        self.state.setdefault('superseded_answer_reviews', {}).setdefault(item['id'], []).append({
+            'at': time.time(), 'reason': 'source-bound answer correction during content audit',
+            'action': old_action, 'receipt': old_receipt,
+        })
+        self.save()
+        return self.accept_agent_answer_review(receipt)
+
     def accept_agent_answer_review(self, receipt):
         """Record source-bound, visually verified answer-only corrections."""
         stage = self.state['stage']
@@ -952,9 +985,10 @@ class Pipeline:
         if not item or item['published_question_ids']:
             raise Halt('invalid_review_item')
         if stage == 'watchdog_content' and (
-                item['id'] not in self.state.get('agent_visual_paper_corrections', {})
+                (item['id'] not in self.state.get('agent_visual_paper_corrections', {})
+                 and item['id'] not in self.state.get('agent_visual_paper_receipts', {}))
                 or item['id'] in self.state.get('watchdog_content_done', [])):
-            raise Halt('content_stage_answer_review_requires_fresh_paper_correction')
+            raise Halt('content_stage_answer_review_requires_fresh_paper_review')
         if item['id'] in self.state.get('reviewed_answers',{}):
             raise Halt('item_already_reviewed')
         name='answers-'+item['id'];existing=self.state.get('actions',{}).get(name)
@@ -1586,6 +1620,7 @@ def main():
     p = sub.add_parser('agent-paper-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-paper-correction'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-answer-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
+    p = sub.add_parser('agent-answer-correction'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-tag-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     args = parser.parse_args()
     try:
@@ -1628,6 +1663,9 @@ def main():
                 if args.command == 'agent-answer-review':
                     receipt = json.loads(Path(args.receipt).read_text())
                     print(json.dumps(pipeline.accept_agent_answer_review(receipt), ensure_ascii=False)); return
+                if args.command == 'agent-answer-correction':
+                    receipt = json.loads(Path(args.receipt).read_text())
+                    print(json.dumps(pipeline.accept_agent_answer_correction(receipt), ensure_ascii=False)); return
                 if args.command == 'agent-tag-review':
                     receipt = json.loads(Path(args.receipt).read_text())
                     print(json.dumps(pipeline.accept_agent_tag_review(receipt), ensure_ascii=False)); return
