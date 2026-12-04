@@ -1342,11 +1342,16 @@ class Pipeline:
                 issue.get('code') for issue in item['document'].get('issues', [])
                 if issue.get('state') == 'resolved' and isinstance(issue.get('code'), str)
             }
-            echoed = verdict.get('resolved_issue_ids')
+            echoed = verdict.get('resolved_issue_ids', [])
+            if echoed is None:
+                echoed = []
             safe_resolved_echo = (isinstance(echoed, list)
                                   and all(isinstance(code, str) and code in resolved_codes
                                           for code in echoed))
-            if verdict.get('patches') != [] or not safe_resolved_echo:
+            patches = verdict.get('patches', [])
+            if patches is None:
+                patches = []
+            if patches != [] or not safe_resolved_echo:
                 raise Halt('watchdog_contract_failure: read_only_changes_or_unknown_issue_echo')
             if not isinstance(verdict.get('checks'), dict) or any(verdict['checks'].get(k) is not True for k in required):
                 raise Halt('watchdog_checks_incomplete')
