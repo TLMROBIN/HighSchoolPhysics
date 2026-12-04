@@ -1048,8 +1048,11 @@ class Pipeline:
                                 (task['conversion_id'],)).fetchone()
         preview = self.store.read(str(Path(row['layout_key']).parent/'preview.pdf'),
                                   max_bytes=100*1024*1024)
-        prior_receipt = self.state.get('agent_visual_paper_receipts', {}).get(item['id'])
-        prior_action = self.state.get('actions', {}).get('paper-'+item['id'], {})
+        prior_correction = self.state.get('agent_visual_paper_corrections', {}).get(item['id'])
+        correction_actions = self.state.get('agent_visual_paper_correction_actions', {})
+        prior_action_name = (correction_actions.get(item['id']) or 'paper-correction-'+item['id']) if prior_correction else 'paper-'+item['id']
+        prior_receipt = prior_correction or self.state.get('agent_visual_paper_receipts', {}).get(item['id'])
+        prior_action = self.state.get('actions', {}).get(prior_action_name, {})
         prior_payload = prior_action.get('payload', {})
         prior_source = prior_payload.get('source_document')
         paper_review_bound = (
@@ -1080,13 +1083,18 @@ class Pipeline:
                   'patches': receipt.get('patches', [])}
         document = apply_patches(item['document'], result, 'paper',
                                  allow_option_structure_change=True)
-        name = 'paper-correction-'+item['id']
+        name = 'paper-correction-'+item['id']+'-'+canonical_sha256(receipt)[:12]
         payload = {'request_key': self.key(name), 'expected_revision': item['review_revision'],
                    'source_document_sha256': canonical_sha256(item['document']),
                    'source_document': copy.deepcopy(item['document']), 'document': document,
                    'resolved_issue_ids': issue_ids,
                    'resolution_note': '答案复核阶段发现并按原卷更正：'+receipt['note'][:850]}
+        if prior_correction:
+            self.state.setdefault('superseded_paper_corrections', {}).setdefault(item['id'], []).append({
+                'receipt': prior_correction, 'action_name': prior_action_name,
+            })
         self.state.setdefault('agent_visual_paper_corrections', {})[item['id']] = receipt
+        self.state.setdefault('agent_visual_paper_correction_actions', {})[item['id']] = name
         self.save()
         saved = self.operation(name, payload,
                                lambda value: ingestion.save_candidate(self.conn, self.actor, item['id'], value))
@@ -1154,7 +1162,10 @@ class Pipeline:
         # operation. Answer review may subsequently change answer fields, so verify the
         # paper-only fingerprint against the current item instead of requiring the old
         # full-document hash to remain unchanged.
-        paper_action_name = 'paper-correction-'+item_id if paper_correction else 'paper-'+item_id
+        paper_action_name = (
+            self.state.get('agent_visual_paper_correction_actions', {}).get(item_id)
+            or 'paper-correction-'+item_id
+        ) if paper_correction else 'paper-'+item_id
         paper_action = self.state.get('actions', {}).get(paper_action_name, {})
         paper_payload = paper_action.get('payload', {})
         paper_document = paper_payload.get('document')
