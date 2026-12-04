@@ -774,6 +774,34 @@ def _answer_groups(conn, actor, answer_task_id, db_path=None, document_root=None
         if isinstance(span, dict)
     }
     solution_heading = re.compile(r"(\d{1,2})\s*题\s*(?:详\s*)?解")
+    answer_key_heading = re.compile(r"【\s*答案\s*】|答\s*")
+    answer_key_number = re.compile(r"(?<![A-Za-z0-9])(\d{1,2})\s*[.．、]\s*(?=(?:[①-⑳]|[A-E]|（|\())")
+    answer_key_groups = {}
+    for block in blocks:
+        text = block.get("markdown", "")
+        heading = answer_key_heading.search(text)
+        if heading:
+            key_text, offset = text[heading.end():], heading.end()
+        elif re.match(r"^\s*\d{1,2}\s*[.．、]\s*(?:[①-⑳]|[A-E]|（|\()", text):
+            key_text, offset = text, 0
+        else:
+            continue
+        markers = list(answer_key_number.finditer(key_text))
+        for index, marker in enumerate(markers):
+            number = marker.group(1)
+            end = markers[index + 1].start() if index + 1 < len(markers) else len(key_text)
+            body = key_text[marker.end():end].strip()
+            if body:
+                answer_key_groups.setdefault(number, []).append({
+                    "markdown": body,
+                    "source_spans": [{
+                        "block_id": "answer_%s_%s" % (answer_task_id[-24:], block["id"]),
+                        "source_locator": dict(block.get("source_locator") or {}, task_id=answer_task_id, role="answers"),
+                        "start": offset + marker.start(),
+                        "end": offset + end,
+                    }],
+                    "asset_refs": [],
+                })
     solution_groups = {}
     active_number = None
     active_parts = []
@@ -821,12 +849,27 @@ def _answer_groups(conn, actor, answer_task_id, db_path=None, document_root=None
         if block.get("type") == "heading":
             flush_solution()
             continue
+        if (active_number is not None
+                and re.match(r"^\s*\[1\](?!\[2\])", text)
+                and str(int(active_number) + 1) in answer_key_groups):
+            next_number = str(int(active_number) + 1)
+            flush_solution()
+            active_number = next_number
+            solution_part(block, text)
+            continue
         if (block.get("id") in question_block_ids
                 and re.match(r"^\s*\d+\s*[.．、]", text)):
             flush_solution()
             continue
         solution_part(block, text)
     flush_solution()
+    for number, entries in answer_key_groups.items():
+        if number not in solution_groups:
+            solution_groups[number] = {
+                "markdown": "\n\n".join(entry["markdown"] for entry in entries),
+                "source_spans": [span for entry in entries for span in entry["source_spans"]],
+                "asset_refs": sorted({asset for entry in entries for asset in entry["asset_refs"]}),
+            }
     if len(solution_groups) >= 4:
         return {number: [entry] for number, entry in solution_groups.items()}
 
