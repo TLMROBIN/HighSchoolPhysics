@@ -937,6 +937,14 @@ class Pipeline:
         if item['id'] in self.state.get('reviewed_answers',{}):
             raise Halt('item_already_reviewed')
         name='answers-'+item['id'];existing=self.state.get('actions',{}).get(name)
+        if stage == 'watchdog_content' and existing is not None and 'result' not in existing:
+            archived = self.state.setdefault('actions', {}).pop(name)
+            self.state.setdefault('superseded_answer_reviews', {}).setdefault(item['id'], []).append({
+                'at': time.time(), 'reason': 'retry after content-stage idempotency conflict',
+                'action': archived, 'receipt': self.state.get('agent_visual_answer_receipts', {}).get(item['id']),
+            })
+            self.save()
+            existing = None
         if existing is not None:
             if self.state.get('agent_visual_answer_receipts',{}).get(item['id']) != receipt:
                 raise Halt('visual_receipt_changed')
@@ -991,7 +999,9 @@ class Pipeline:
         document=apply_patches(item['document'],result,'answers',
                                allow_source_verified_kind_change=True,
                                allow_source_verified_asset_change=allow_asset_cleanup)
-        payload={'request_key':self.key(name),'expected_revision':item['review_revision'],'document':document,
+        request_key = (self.key(name) if stage == 'review_answers' else
+                       self.key(name+'-content-correction-revision-'+str(item['review_revision'])))
+        payload={'request_key':request_key,'expected_revision':item['review_revision'],'document':document,
                  'resolved_issue_ids':ids,'resolution_note':'外部视觉核验答案：'+receipt['note'][:850]}
         self.state.setdefault('agent_visual_answer_receipts',{})[item['id']]=receipt;self.save()
         saved=self.operation(name,payload,lambda value:ingestion.save_candidate(self.conn,self.actor,item['id'],value))
