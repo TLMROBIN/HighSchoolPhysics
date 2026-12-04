@@ -1045,7 +1045,7 @@ class Pipeline:
         self.save()
         saved = self.operation(name, payload,
                                lambda value: ingestion.save_candidate(self.conn, self.actor, item['id'], value))
-        self.state.setdefault('reviewed_paper', {})[item['id']] = canonical_sha256(saved['document'])
+        self.state.get('reviewed_paper', {}).pop(item['id'], None)
         self.save()
         return {'item_id': item['id'], 'review_revision': saved['review_revision']}
 
@@ -1464,6 +1464,8 @@ def main():
                 if args.command == 'resume':
                     if len(args.reason.strip()) < 8:
                         raise Halt('resume_reason_required')
+                    for item_id in pipeline.state.get('agent_visual_paper_corrections', {}):
+                        pipeline.state.get('reviewed_paper', {}).pop(item_id, None)
                     pipeline.state.setdefault('resumes', []).append({'at': time.time(), 'reason': args.reason})
                     reviews = pipeline.state.get('reviews', {})
                     prefix = {'review_paper': 'paper-', 'review_answers': 'answers-',
