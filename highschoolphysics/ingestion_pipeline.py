@@ -223,9 +223,9 @@ def apply_patches(document, result, stage, allow_option_structure_change=False,
             raise Halt('unknown_patch_target')
         value = patch['value']
         if patch['field'] == 'kind':
-            if (not allow_source_verified_kind_change or patch['target'] == 'parent'
+            if (not allow_source_verified_kind_change
                     or value not in {'single_choice', 'multiple_choice', 'fill', 'short_answer', 'structured', 'experiment'}):
-                raise Halt('kind_change_requires_source_verified_child_receipt')
+                raise Halt('kind_change_requires_source_verified_receipt')
         elif patch['field'] == 'options':
             if not isinstance(value, list):
                 raise Halt('invalid_options')
@@ -811,6 +811,7 @@ class Pipeline:
             omission_records.append({'key': omission['key'], 'reason': omission['reason'], 'source_child': copy.deepcopy(child)})
         reviewed_document = apply_patches(item['document'], paper_result, 'paper',
                                           allow_option_structure_change=True,
+                                          allow_source_verified_kind_change=True,
                                           omitted_child_keys=omission_keys)
         payload = {'request_key': self.key(name), 'expected_revision': item['review_revision'],
                    'source_document_sha256': canonical_sha256(item['document']),
