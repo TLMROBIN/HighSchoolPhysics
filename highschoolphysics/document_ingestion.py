@@ -122,7 +122,7 @@ def create_upload(conn, actor, payload, db_path=None, document_root=None):
     parser_mode = payload.get("parser_mode", "mineru_local")
     if parser_mode not in ("mineru_api", "mineru_local"):
         raise IngestionError("invalid_parser_mode", "The PDF recognition mode is invalid")
-    if role != "paper" or Path(name).suffix.lower() == ".docx":
+    if Path(name).suffix.lower() == ".docx":
         parser_mode = "mineru_local"
     if parser_mode == "mineru_api":
         provider = conn.execute(

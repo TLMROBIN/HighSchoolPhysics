@@ -398,6 +398,8 @@ class Pipeline:
         payload = {'name': path.name, 'size': path.stat().st_size, 'sha256': info['sha256'],
                    'title': self.state['paper']['title'], 'role': role, 'request_key': self.key('upload-'+role),
                    'import_mode': 'paper', 'tagging_policy': 'question_bank'}
+        if path.suffix.lower() == '.pdf':
+            payload['parser_mode'] = 'mineru_api'
         if role == 'answers':
             payload['original_paper_id'] = ingestion.get_task(self.conn, self.actor, self.state['paper_task'])['original_paper_id']
         upload = ingestion.create_upload(self.conn, self.actor, payload, self.state['db'])
