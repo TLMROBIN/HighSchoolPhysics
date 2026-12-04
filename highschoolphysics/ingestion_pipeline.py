@@ -256,7 +256,7 @@ def apply_patches(document, result, stage, allow_option_structure_change=False,
         return sorted(ASSET_URI_RE.findall(json.dumps(value, ensure_ascii=False)))
     changed_asset_refs = set(out.get('asset_refs', [])) ^ set(document.get('asset_refs', []))
     if refs(out) != refs(document) and not (
-            allow_source_verified_asset_change and len(changed_asset_refs) == 1):
+            allow_source_verified_asset_change and 1 <= len(changed_asset_refs) <= 4):
         raise Halt('figure_references_changed')
     if allow_source_verified_asset_change and changed_asset_refs:
         used = set(ASSET_URI_RE.findall(json.dumps(out, ensure_ascii=False)))
