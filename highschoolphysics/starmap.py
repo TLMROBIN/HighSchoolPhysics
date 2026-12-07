@@ -13,6 +13,7 @@ from itertools import combinations
 import json
 from urllib.parse import quote
 
+from . import learning
 from .errors import InvalidRequest, PermissionDenied
 from .repository import loads
 
@@ -85,7 +86,7 @@ def build(repo, user, params=None):
     nodes = _nodes(c, school)
     ids = {n['id'] for n in nodes}
     from .learning_regions import _stamp, task_family
-    from .question_content import snapshot_content
+    from .question_content import snapshot_contents_bulk
 
     published = {r['id']: dict(r) for r in c.execute(
         "select id,title,published_at,created_at from assessment_sessions "
@@ -102,23 +103,28 @@ def build(repo, user, params=None):
                               position=r['position'], k=k, a=a)
 
     # Links: question co-occurrence across all published school questions, one vote per task family.
+    contents = snapshot_contents_bulk(c, list(snaps), school)
     families = {}
     def family(sid):
         if sid not in families:
             s = snaps[sid]
-            content = snapshot_content(c, sid, school) or {}
+            content = contents.get(sid) or {}
             number = str((content.get('document') or {}).get('number') or s['position'])
             label = (number + ' ' + (content.get('child_label') or '')).strip()
             families[sid] = (task_family(c, content, s['question_id']), label)
         return families[sid]
     linked = {}
+    task_keys = {}
     for sid, s in snaps.items():
-        if s['k'] or s['a']:
-            linked[family(sid)[0] + '@' + s['assessment_id']] = s
+        key = family(sid)[0] + '@' + s['assessment_id']
+        task_keys[sid] = key
+        tags = linked.setdefault(key, {'k': set(), 'a': set()})
+        tags['k'].update(s['k'])
+        tags['a'].update(s['a'])
     kk, ka, aa = defaultdict(int), defaultdict(int), defaultdict(int)
     for s in linked.values():
-        for p in combinations(s['k'], 2): kk[p] += 1
-        for p in combinations(s['a'], 2): aa[p] += 1
+        for p in combinations(sorted(s['k']), 2): kk[p] += 1
+        for p in combinations(sorted(s['a']), 2): aa[p] += 1
         for x in s['k']:
             for y in s['a']: ka[(x, y)] += 1
     edges = [dict(s=a, t=b, kind='cotest', w=n) for (a, b), n in kk.items()]
@@ -126,7 +132,7 @@ def build(repo, user, params=None):
     edges += [dict(s=a, t=b, kind='ability', w=n, aa=1) for (a, b), n in aa.items() if n >= 3]
 
     # First attempts of the comparison class, one per student and task.
-    first = {}
+    first_parts = defaultdict(list)
     if peers:
         marks = ','.join('?' for _ in peers)
         for r in c.execute(
@@ -136,11 +142,10 @@ def build(repo, user, params=None):
                 "and r.outcome in ('correct','wrong','blank') order by r.id", [school, *peers]):
             if r['assessment_id'] not in published or r['snapshot_id'] not in snaps:
                 continue
-            s = snaps[r['snapshot_id']]
-            if not (s['k'] or s['a']):
+            key = task_keys[r['snapshot_id']]
+            if not (linked[key]['k'] or linked[key]['a']):
                 continue
-            key = family(r['snapshot_id'])[0] + '@' + r['assessment_id']
-            first.setdefault((r['student_id'], key), (r['id'], r['snapshot_id'], r['outcome']))
+            first_parts[r['student_id'], key].append((r['id'], r['snapshot_id'], r['outcome']))
 
     wrong_by_response = {}
     wrong_row_by_response = {}
@@ -173,7 +178,6 @@ def build(repo, user, params=None):
             if wr.get('response_id') and wr['id'] not in deleted_by_stu.get(sid, set()):
                 wrong_row_by_response[wr['response_id']] = wr
             wrong_items_by_stu[sid].append((wr, {'question_version': wr['question_version']}))
-        from . import learning
         pol = learning.class_policy(c, class_id)
         for sid, stu_items in wrong_items_by_stu.items():
             wrong_progress.update(
@@ -215,33 +219,37 @@ def build(repo, user, params=None):
         ).items() if k in ids
     }
 
-    def _entry_review_credit(resp_id, outcome):
-        if outcome == 'correct':
+    def _entry_review_credit(wrong_parts):
+        if not wrong_parts:
             return 1.0, 'correct', 0, 0, False
-        wr = wrong_row_by_response.get(resp_id)
-        if not wr:
-            return 0.0, 'wrong', 0, 5, False
-        st = wrong_progress.get(wr['id'])
-        if not st:
-            return 0.0, 'wrong', 0, 5, False
-        cnt = int(st.get('count') or 0)
-        target = int(st.get('target') or 5)
-        if st.get('auto_mastered'):
+        states = []
+        for resp_id, _, _ in wrong_parts:
+            wrong = wrong_row_by_response.get(resp_id)
+            states.append(wrong_progress.get(wrong['id'], {}) if wrong else {})
+        cnt = min(s.get('count', 0) for s in states)
+        target = next((s['target'] for s in states if s), len(learning.DEFAULT_INTERVALS))
+        if all(s.get('auto_mastered') for s in states):
             return 1.0, 'auto', cnt, target, False
-        if cnt > 0:
+        manual = any(s.get('manually_mastered') for s in states)
+        if any(s.get('count', 0) for s in states):
             # Real spaced redo evidence counts 0.5; manual marking never adds bonus credit.
-            return 0.5, 'progress', cnt, target, bool(st.get('manually_mastered'))
-        if st.get('manually_mastered'):
+            return 0.5, 'progress', cnt, target, manual
+        if manual:
             return 0.0, 'manual', 0, target, True
         return 0.0, 'wrong', 0, target, False
 
     tally = defaultdict(lambda: [0, 0])
     class_rev = defaultdict(lambda: {'curr': 0.0, 'auto': 0, 'progress': 0, 'manual_only': 0, 'pending': 0})
     student_rev = {}
-    for (sid, key), (resp_id, snap_id, outcome) in first.items():
-        tally[key][0] += outcome == 'correct'
+    first = {}
+    for (sid, key), parts in first_parts.items():
+        wrong_parts = [part for part in parts if part[2] != 'correct']
+        primary = next((part for part in wrong_parts if part[0] in wrong_by_response), (wrong_parts or parts)[0])
+        outcome = 'wrong' if any(part[2] == 'wrong' for part in wrong_parts) else 'blank' if wrong_parts else 'correct'
+        first[sid, key] = (*primary[:2], outcome)
+        tally[key][0] += not wrong_parts
         tally[key][1] += 1
-        credit, rstatus, cnt, target, man_only = _entry_review_credit(resp_id, outcome)
+        credit, rstatus, cnt, target, man_only = _entry_review_credit(wrong_parts)
         cr = class_rev[key]
         cr['curr'] += credit
         if rstatus == 'auto':
@@ -274,7 +282,7 @@ def build(repo, user, params=None):
                 url = 'exams?id=' + quote(s['assessment_id'])
                 if viewed:
                     url += '#student-card-' + quote(viewed)
-            questions[key] = dict(title=a['title'], no=family(snap_id)[1], k=s['k'], a=s['a'],
+            questions[key] = dict(title=a['title'], no=family(snap_id)[1], k=sorted(linked[key]['k']), a=sorted(linked[key]['a']),
                                   cr=round(right / total, 3) if total else None, url=url,
                                   date=(a['published_at'] or a['created_at'] or '')[:10])
         return key

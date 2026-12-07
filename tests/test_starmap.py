@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime
 
 from highschoolphysics import learning, starmap, student_learning
 from highschoolphysics.errors import InvalidRequest, PermissionDenied
@@ -50,10 +51,23 @@ class StarMapTests(unittest.TestCase):
 
     def test_grouped_parts_count_once_per_task_family(self):
         from tests.test_student_learning import StudentLearningTests
-        StudentLearningTests.grouped_fixture(self)
+        group = StudentLearningTests.grouped_fixture(self)
+        learning.api(self.repo, self.teacher(), 'settings', dict(class_id=self.user['class_id'], review_intervals='1'))
         data = starmap.build(self.repo, self.user, {})
         grouped = [r for r in data['records'] if r[0].startswith('group:student-group-fixture@')]
         self.assertEqual(1, len(grouped))
+        key, outcome = grouped[0]
+        self.assertEqual('w', outcome)
+        for credit, wrong in zip((0.5, 1.0), group['members']):
+            self.c.execute(
+                'insert into redo_attempts(id,school_id,wrong_question_id,student_id,outcome,purpose,submitted_at) values(?,?,?,?,?,?,?)',
+                ('star-' + wrong['id'], self.user['school_id'], wrong['id'], self.user['id'],
+                 'correct', 'verify', datetime.now(learning.TZ).isoformat()),
+            )
+            result = starmap.build(self.repo, self.user, {})
+            self.assertEqual(credit, result['review_state'][key]['credit'])
+            self.assertEqual('auto' if credit == 1.0 else 'progress', result['review_state'][key]['status'])
+        self.c.commit()
         html = starmap.page(self.repo, self.user, {})
         self.assertIn('data-starmap', html)
         self.assertIn('对比同班同题', html)

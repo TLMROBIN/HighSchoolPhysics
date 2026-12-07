@@ -186,9 +186,10 @@ def progress_feedback_message(before, after, outcome, purpose, *, reset_on_wrong
     if outcome in ('wrong', 'blank'):
         if after.get('manually_mastered'):
             return '本次做错了；如需重新纳入复习计划，可点击「恢复为待掌握」。'
+        retry = '下次重练到期日为 %s，可在「今日任务」或错题本重练。' % after['due']
         if after['count'] > 0 and not reset_on_wrong:
-            return '本次做错了：已保留之前的 %s 次做对记录，明天会将本题再次加入「今日任务」重练。' % after['count']
-        return '本次做错了：明天会将本题再次加入「今日任务」重练。'
+            return '本次做错了：已保留之前的 %s 次做对记录。%s' % (after['count'], retry)
+        return '本次做错了。' + retry
     if after.get('manually_mastered'):
         return '本次做对，已计入今日练习记录。'
     if after.get('auto_mastered'):
@@ -208,9 +209,14 @@ def _evaluate_progress(
     is_deleted=False,
     intervals=DEFAULT_INTERVALS,
     reset_on_wrong=False,
+    as_of=False,
 ):
     intervals = list(intervals) or list(DEFAULT_INTERVALS)
     target = len(intervals)
+    if as_of:
+        originals = [ts for ts in originals if day(ts) <= today]
+        attempts = [a for a in attempts if day(a[0]) <= today]
+        similar = [a for a in similar if day(a[0]) <= today]
     events = [(ts, 'wrong', 'original') for ts in originals]
     events += [(submitted_at, outcome, purpose) for submitted_at, outcome, purpose, _ in attempts if purpose == 'verify']
     events += [(ts, outcome, 'similar') for ts, outcome in similar]
@@ -365,6 +371,7 @@ def progress_bulk(conn, student_id, items, mastered_ids=None, deleted_ids=None, 
         except sqlite3.OperationalError:
             deleted_ids = set()
     qids = list(dict.fromkeys(w['question_id'] for w, _ in items))
+    from .daily import similar_purpose
     originals_map = {}
     attempts_map = {}
     similar_map = {}
@@ -394,15 +401,16 @@ def progress_bulk(conn, student_id, items, mastered_ids=None, deleted_ids=None, 
         ):
             attempts_map.setdefault((qid, version), []).append((submitted_at, outcome, purpose, bool(is_active)))
         try:
-            for qid, submitted_at, outcome in conn.execute(
-                """select l.question_id,t.submitted_at,t.outcome
+            for qid, submitted_at, outcome, kind, viewed_at in conn.execute(
+                """select l.question_id,t.submitted_at,t.outcome,t.question_type,t.viewed_at
                    from daily_similar_links l
                    join student_bank_trials t on t.id=l.trial_id
                    where l.student_id=? and l.question_id in (%s)
                      and t.outcome is not null and t.submitted_at is not null""" % placeholders,
                 (student_id, *batch),
             ):
-                similar_map.setdefault(qid, []).append((submitted_at, outcome))
+                if similar_purpose(kind, viewed_at, submitted_at) == 'verify':
+                    similar_map.setdefault(qid, []).append((submitted_at, outcome))
         except sqlite3.OperationalError:
             pass
     return {
@@ -459,10 +467,16 @@ def submit(repo, actor, payload, _transaction=True):
         if c.execute("select 1 from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id where a.student_id=? and w.question_id=? and w.is_active=1 and a.outcome='pending'",(actor,wrong['question_id'])).fetchone(): raise StateConflict('这道题有一次作答待教师确认，请勿重复提交')
         p_before = progress(c, wrong, policy=policy)
         viewed=c.execute('select viewed_at from learning_views where student_id=? and question_id=?',(actor,wrong['question_id'])).fetchone()
-        purpose='verify' if payload.get('unified')=='1' or (payload.get('purpose')=='verify' and not (viewed and day(viewed[0])==datetime.now(TZ).date())) else 'learn'
-        from .diagnosis import assisted_today
-        if assisted_today(c,actor,wrong['question_id']): purpose='learn'
         question_snapshot = snapshot(c, wrong)
+        unified = payload.get('unified') == '1'
+        choice = question_snapshot['question_type'] in ('single_choice', 'multiple_choice')
+        verify = unified or payload.get('purpose') == 'verify'
+        # A subjective self-report requires an answer check. A choice answer is
+        # independently machine-graded only if the solution has stayed hidden.
+        viewed_today = viewed and day(viewed[0]) == datetime.now(TZ).date()
+        from .diagnosis import assisted_today
+        assisted = (viewed_today and (choice or not unified)) or assisted_today(c, actor, wrong['question_id'])
+        purpose = 'verify' if verify and not assisted else 'learn'
         if question_snapshot["question_type"] in ("single_choice", "multiple_choice") and not str(answer).strip():
             raise InvalidRequest("请先选择选项，再提交作答")
         if payload.get('unified')=='1':

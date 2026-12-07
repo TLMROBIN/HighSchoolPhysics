@@ -139,11 +139,24 @@ class DailyTaskTests(unittest.TestCase):
         self.assertIn('data-next="app?module=today"', trial_page)
         submitted = student_learning.api(self.repo, self.other, 'bank-submit', dict(trial_id=tid, answer='B'))
         self.assertEqual('correct', submitted['outcome'])
+        student_learning.api(self.repo, self.other, 'bank-solution', dict(trial_id=tid))
         self.assertEqual(2, self.progress()['count'])
         self.assertFalse(self.progress()['available'])
         g = student_learning.group_for(self.repo, self.other, self.wid)
         self.assertTrue(daily.done_today(self.c, self.other['id'], g))
         self.assertGreaterEqual(daily.streak(self.c, self.other['id']), 1)
+
+    def test_similar_choice_with_solution_viewed_only_counts_as_practice(self):
+        self.bank_question('kn-pep2019-r1-c02', '可查看解析的相似题')
+        self.redo_correct(3)
+        url = student_learning.api(self.repo, self.other, 'daily-similar', dict(wrong_id=self.wid, request_key='seen-similar'))['url']
+        tid = url.split('trial=')[1].split('&')[0]
+        student_learning.api(self.repo, self.other, 'bank-solution', dict(trial_id=tid))
+        submitted = student_learning.api(self.repo, self.other, 'bank-submit', dict(trial_id=tid, answer='B'))
+        self.assertEqual('correct', submitted['outcome'])
+        self.assertEqual(1, self.progress()['count'])
+        group = student_learning.group_for(self.repo, self.other, self.wid)
+        self.assertTrue(daily.done_today(self.c, self.other['id'], group))
 
     def test_wrong_similar_attempt_restarts_the_cycle(self):
         self.bank_question('kn-pep2019-r1-c02', '相似的练习题')
@@ -254,8 +267,13 @@ class DailyTaskTests(unittest.TestCase):
         choice_gs = [g for g in due_all if daily.group_category(g) == 'choice']
         # Wrong attempt yesterday on a single_choice item puts it first as retry_priority today.
         wrong_target = next(g for g in choice_gs if g['anchor']['question_id'] in q_choices)
-        learning.api(self.repo, self.other, 'solution', dict(wrong_id=wrong_target['id']))
-        learning.submit(self.repo, self.other['id'], dict(wrong_id=wrong_target['id'], unified='1', answer='A', request_key='yest-wrong'))
+        wrong_attempt = dict(wrong_id=wrong_target['id'], unified='1', answer='A', request_key='yest-wrong')
+        learning.api(self.repo, teacher, 'settings', dict(class_id=self.other['class_id'], review_intervals='3,7', reset_on_wrong='1'))
+        result = learning.submit(self.repo, self.other['id'], wrong_attempt)
+        next_due = str(daily.today() + timedelta(days=3))
+        self.assertEqual(next_due, result['progress']['due'])
+        self.assertIn(next_due, result['progress_message'])
+        learning.api(self.repo, teacher, 'settings', dict(class_id=self.other['class_id'], review_intervals='1,3,7,14,30'))
         self.c.execute("update redo_attempts set submitted_at=? where request_key='yest-wrong'", (ago(1),))
         self.c.commit()
         refreshed = student_learning.group_wrongs(self.repo, self.other, include_mastered=True, include_deleted=True)
@@ -263,13 +281,27 @@ class DailyTaskTests(unittest.TestCase):
         picked = daily.pick([g for g in refreshed_due if daily.group_category(g) == 'choice'], {}, 5)
         self.assertEqual(wrong_target['id'], picked[0]['id'])
 
+        other_retry = next(g for g in choice_gs if g is not wrong_target and g['anchor']['question_id'] in q_choices)
+        learning.submit(self.repo, self.other['id'], dict(wrong_attempt, wrong_id=other_retry['id'], request_key='second-retry'))
+        self.c.execute("update redo_attempts set submitted_at=? where request_key='second-retry'", (ago(1),))
+        self.c.commit()
+        learning.api(self.repo, teacher, 'settings', dict(class_id=self.other['class_id'], daily_choice_limit=1))
+        refreshed = student_learning.group_wrongs(self.repo, self.other, include_mastered=True)
+        refreshed_due = student_learning.due_groups(self.c, self.other['id'], refreshed, apply_preferences=False)
+        plan = daily.plan(self.repo, self.other, refreshed, refreshed_due)
+        self.assertEqual(1, len(plan['choice']))
+        self.assertEqual(plan, daily.plan(self.repo, self.other, refreshed, refreshed_due))
+        self.c.execute('delete from student_daily_plans where student_id=?', (self.other['id'],))
+        self.c.commit()
+        learning.api(self.repo, teacher, 'settings', dict(class_id=self.other['class_id'], daily_choice_limit=5))
+
         # Completing 5 distinct choices reaches daily target met.
         for idx, cg in enumerate(choice_gs[:5]):
-            learning.api(self.repo, self.other, 'solution', dict(wrong_id=cg['id']))
             payload = dict(wrong_id=cg['id'], unified='1', request_key=f'ch-cross-{idx}')
             if cg['anchor']['kind'] in student_learning.CHOICE:
                 payload['answer'] = 'B'
             else:
+                learning.api(self.repo, self.other, 'solution', dict(wrong_id=cg['id']))
                 payload['self_outcome'] = 'correct'
             learning.submit(self.repo, self.other['id'], payload)
         refreshed2 = student_learning.group_wrongs(self.repo, self.other, include_mastered=True, include_deleted=True)

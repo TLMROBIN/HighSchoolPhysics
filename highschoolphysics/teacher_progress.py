@@ -27,6 +27,11 @@ def _stamp_date(ts):
         return None
 
 
+def _redo_outcome_on(attempt, ref_date):
+    reviewed_on = _stamp_date(attempt.get('reviewed_at'))
+    return 'pending' if reviewed_on and reviewed_on > ref_date else attempt['outcome']
+
+
 def _week_bounds(ref_date):
     start = ref_date - timedelta(days=ref_date.weekday())
     end = start + timedelta(days=6)
@@ -115,6 +120,8 @@ def build(repo, user, params=None):
         win_start, win_end = week_start, week_end
     else:
         win_start, win_end = None, None
+
+    as_of = min(win_end or today_local, today_local)
 
     target_class_ids = [class_id] if class_id else [cls['id'] for cls in classes]
     class_policies = {cid: learning.class_policy(c, cid) for cid in [cls['id'] for cls in classes]}
@@ -211,7 +218,7 @@ def build(repo, user, params=None):
         for r in c.execute(
             f'''select w.id, w.student_id, w.assessment_id, w.question_id, w.response_id, w.created_at,
                        s.id as snapshot_id, s.question_version, s.stem, s.grading_rule_json, s.tag_snapshot_json,
-                       a.title as assessment_title
+                       coalesce(r.effective_from, r.created_at) as ts, a.title as assessment_title
                 from wrong_questions w
                 join assessment_sessions a on a.id=w.assessment_id
                 join student_responses r on r.id=w.response_id
@@ -266,7 +273,7 @@ def build(repo, user, params=None):
 
         for r in c.execute(
             f'''select a.id, a.student_id, a.wrong_question_id, a.outcome, a.purpose, a.self_reported,
-                       a.submitted_at, a.request_key,
+                       a.submitted_at, a.request_key, a.reviewed_at,
                        w.question_id, w.is_active, s.question_version, s.stem, s.grading_rule_json, s.tag_snapshot_json
                 from redo_attempts a
                 join wrong_questions w on w.id=a.wrong_question_id
@@ -302,7 +309,7 @@ def build(repo, user, params=None):
 
         try:
             for r in c.execute(
-                f'''select l.student_id, l.wrong_id, l.question_id, t.submitted_at, t.outcome,
+                f'''select l.student_id, l.wrong_id, l.question_id, t.submitted_at, t.outcome, t.viewed_at,
                            t.question_type, t.document_json, t.tags_json
                     from daily_similar_links l
                     join student_bank_trials t on t.id=l.trial_id
@@ -313,6 +320,7 @@ def build(repo, user, params=None):
             ):
                 d = dict(r)
                 d['kind'] = d['question_type']
+                d['purpose'] = daily.similar_purpose(d['kind'], d['viewed_at'], d['submitted_at'])
                 d['stem'] = loads(d['document_json'], {}).get('stem_md', '')
                 d['tag_list'] = loads(d['tags_json'], [])
                 similar_links_by_student[d['student_id']].append(d)
@@ -330,19 +338,19 @@ def build(repo, user, params=None):
                 bank_trial_dates_by_student[r['student_id']].add(ld)
 
         try:
+            seen_scopes = set()
             for r in c.execute(
-                f'''select e.student_id, e.tag_ids_json
+                f'''select e.student_id, e.scope_key, e.tag_ids_json, e.created_at
                     from student_weak_knowledge_events e
                     where e.school_id=? and e.student_id in ({ph})
-                      and not exists(
-                          select 1 from student_weak_knowledge_events newer
-                          where newer.student_id=e.student_id
-                            and newer.school_id=e.school_id
-                            and newer.scope_key=e.scope_key
-                            and newer.revision>e.revision
-                      )''',
+                    order by e.revision desc''',
                 (school_id, *batch),
             ):
+                scope = (r['student_id'], r['scope_key'])
+                marked_on = _stamp_date(r['created_at'])
+                if scope in seen_scopes or not marked_on or marked_on > as_of:
+                    continue
+                seen_scopes.add(scope)
                 for tid in loads(r['tag_ids_json'], []):
                     self_weak_by_student[r['student_id']][tid] += 1
         except sqlite3.OperationalError:
@@ -373,125 +381,101 @@ def build(repo, user, params=None):
         mastered_map = mastered_by_student[sid]
         deleted_map = deleted_by_student[sid]
 
-        # Build original wrong timestamps & per-(question_id, version) attempts.
         originals_map = defaultdict(list)
-        first_by_q = {}
         for r in responses_by_student[sid]:
             if r['outcome'] in ('wrong', 'blank'):
                 originals_map[(r['question_id'], r['question_version'])].append(r['ts'])
-            if r['outcome'] in ('correct', 'wrong', 'blank'):
-                content = contents.get(r['snapshot_id'])
-                rev = (content or {}).get('revision_id')
-                doc = (content or {}).get('document', {})
-                fkey = ('revision:' + rev) if rev and doc.get('children') else 'question:' + r['question_id']
-                first_by_q[r['question_id']] = (fkey, r)
 
         attempts_map = defaultdict(list)
         for a in exam_redos_by_student[sid]:
-            attempts_map[(a['question_id'], a['question_version'])].append(
-                (a['submitted_at'], a['outcome'], a['purpose'], bool(a['is_active']))
-            )
+            attempts_map[(a['question_id'], a['question_version'])].append(a)
 
         similar_map = defaultdict(list)
         for s_item in similar_links_by_student[sid]:
-            similar_map[s_item['question_id']].append((s_item['submitted_at'], s_item['outcome']))
+            if s_item['purpose'] == 'verify':
+                similar_map[s_item['question_id']].append((s_item['submitted_at'], s_item['outcome']))
 
         personal_redos_by_wid = defaultdict(list)
         for pr in personal_redos_by_student[sid]:
             personal_redos_by_wid[pr['wrong_id']].append(pr)
 
-        # Deduplicate unique wrong items matching student_learning.wrongs() order.
-        unique_wrongs = {}
-        for w in exam_wrongs_by_student[sid]:
+        # Keep older sources as fallbacks for dates before a duplicate wrong was recorded.
+        candidates = []
+        for source in (*exam_wrongs_by_student[sid], *personal_wrongs_by_student[sid]):
+            w = dict(source)
             qid = w['question_id']
-            if qid in unique_wrongs:
-                continue
-            is_del = w['id'] in deleted_map
-            is_mast = w['id'] in mastered_map
-            prog = learning._evaluate_progress(
-                originals_map.get((qid, w['question_version']), ()),
-                attempts_map.get((qid, w['question_version']), ()),
-                similar_map.get(qid, ()),
-                is_mast,
-                target_date,
-                is_deleted=is_del,
-                intervals=pol['intervals'],
-                reset_on_wrong=pol['reset_on_wrong'],
-            )
-            content = contents.get(w['snapshot_id'])
-            rev = (content or {}).get('revision_id')
-            doc = (content or {}).get('document', {})
-            w['progress'] = prog
-            w['revision_id'] = rev
-            w['document'] = doc
-            w['group_key'] = ('revision:' + rev) if rev and doc.get('children') else 'question:' + qid
-            w['category'] = _category_for(qid, w['kind'])
-            w['mastered_at'] = mastered_map.get(w['id'], '')
-            w['deleted_at'] = deleted_map.get(w['id'], '')
-            unique_wrongs[qid] = w
-
-        for w in personal_wrongs_by_student[sid]:
-            qid = w['question_id']
-            if qid in unique_wrongs:
-                continue
-            is_del = w['id'] in deleted_map
-            is_mast = w['id'] in mastered_map
-            prog = learning._evaluate_progress(
-                [w['submitted_at'] or w['created_at']],
-                [(a['submitted_at'], a['outcome'], a['purpose'], True) for a in personal_redos_by_wid.get(w['id'], ())],
-                (),
-                is_mast,
-                target_date,
-                is_deleted=is_del,
-                intervals=pol['intervals'],
-                reset_on_wrong=pol['reset_on_wrong'],
-            )
-            doc = loads(w['document_json'], {})
-            w['progress'] = prog
-            w['document'] = doc
-            w['group_key'] = ('revision:' + w['revision_id']) if w.get('revision_id') and doc.get('children') else 'question:' + qid
-            w['category'] = _category_for(qid, w['kind'])
-            w['mastered_at'] = mastered_map.get(w['id'], '')
-            w['deleted_at'] = deleted_map.get(w['id'], '')
-            unique_wrongs[qid] = w
-
-        # Group unique wrongs by group_key so counts match student wrong book.
-        groups_map = {}
-        qid_to_group = {}
-        for qid, w in unique_wrongs.items():
-            gkey = w['group_key']
-            g = groups_map.setdefault(gkey, {
-                'key': gkey,
-                'members': [],
-                'stem': w['stem'],
-                'title': w.get('assessment_title') or '',
-                'category': 'choice',
-            })
-            g['members'].append(w)
-            if w['category'] == 'major':
-                g['category'] = 'major'
-            qid_to_group[qid] = gkey
-
-        active_groups = []
-        deleted_groups = []
-        for g in groups_map.values():
-            g['is_deleted'] = any(m['progress'].get('is_deleted') for m in g['members'])
-            g['manually_mastered'] = (not g['is_deleted']) and any(m['progress'].get('manually_mastered') for m in g['members'])
-            g['auto_mastered'] = (not g['is_deleted']) and all(m['progress'].get('auto_mastered') for m in g['members'])
-            g['is_mastered'] = (not g['is_deleted']) and (
-                g['manually_mastered'] or all(m['progress'].get('is_mastered') for m in g['members'])
-            )
-            g['available'] = (not g['is_deleted']) and (not g['is_mastered']) and any(m['progress']['available'] for m in g['members'])
-            g['pending'] = (not g['is_deleted']) and any(m['progress']['pending'] for m in g['members'])
-            g['min_count'] = min((m['progress']['count'] for m in g['members']), default=0)
-            if g['is_deleted']:
-                deleted_groups.append(g)
+            if w['personal']:
+                doc = loads(w['document_json'], {})
+                w['source_date'] = _stamp_date(w['created_at'])
+                w['originals'] = [w['submitted_at'] or w['created_at']]
+                w['attempts'] = personal_redos_by_wid.get(w['id'], ())
+                w['similar'] = ()
             else:
-                active_groups.append(g)
+                content = contents.get(w['snapshot_id']) or {}
+                w['revision_id'] = content.get('revision_id')
+                doc = content.get('document', {})
+                w['source_date'] = _stamp_date(w['ts'])
+                key = (qid, w['question_version'])
+                w['originals'] = originals_map.get(key, ())
+                w['attempts'] = attempts_map.get(key, ())
+                w['similar'] = similar_map.get(qid, ())
+            w['group_key'] = ('revision:' + w['revision_id']) if w['revision_id'] and doc.get('children') else 'question:' + qid
+            w['category'] = _category_for(qid, w['kind'])
+            w['mastered_at'] = mastered_map.get(w['id'], '')
+            w['deleted_at'] = deleted_map.get(w['id'], '')
+            w['mastered_on'] = _stamp_date(w['mastered_at'])
+            w['deleted_on'] = _stamp_date(w['deleted_at'])
+            candidates.append(w)
+
+        def groups_on(ref_date):
+            unique = {}
+            groups = {}
+            for w in candidates:
+                qid = w['question_id']
+                if qid in unique or not w['source_date'] or w['source_date'] > ref_date:
+                    continue
+                prog = learning._evaluate_progress(
+                    w['originals'],
+                    [(a['submitted_at'], _redo_outcome_on(a, ref_date), a['purpose'], bool(a.get('is_active', True)))
+                     for a in w['attempts']],
+                    w['similar'],
+                    bool(w['mastered_on'] and w['mastered_on'] <= ref_date),
+                    ref_date,
+                    is_deleted=bool(w['deleted_on'] and w['deleted_on'] <= ref_date),
+                    intervals=pol['intervals'],
+                    reset_on_wrong=pol['reset_on_wrong'],
+                    as_of=True,
+                )
+                item = dict(w, progress=prog)
+                unique[qid] = item
+                g = groups.setdefault(w['group_key'], {
+                    'key': w['group_key'], 'members': [], 'stem': w['stem'],
+                    'title': w.get('assessment_title') or '', 'category': 'choice',
+                })
+                g['members'].append(item)
+                if w['category'] == 'major':
+                    g['category'] = 'major'
+
+            for g in groups.values():
+                states = [m['progress'] for m in g['members']]
+                g['is_deleted'] = any(p['is_deleted'] for p in states)
+                g['manually_mastered'] = not g['is_deleted'] and any(p['manually_mastered'] for p in states)
+                g['auto_mastered'] = not g['is_deleted'] and all(p['auto_mastered'] for p in states)
+                g['is_mastered'] = not g['is_deleted'] and (
+                    g['manually_mastered'] or all(p['is_mastered'] for p in states)
+                )
+                g['available'] = not g['is_deleted'] and not g['is_mastered'] and any(p['available'] for p in states)
+                g['pending'] = not g['is_deleted'] and any(p['pending'] for p in states)
+                g['min_count'] = min(p['count'] for p in states)
+            return unique, groups
+
+        unique_wrongs, groups = groups_on(as_of)
+        active_groups = [g for g in groups.values() if not g['is_deleted']]
+        deleted_groups = [g for g in groups.values() if g['is_deleted']]
+        qid_to_group = {qid: w['group_key'] for qid, w in unique_wrongs.items()}
 
         # Redo events by date (exam redos + personal redos + similar links).
         redo_events = []
-        seen_group_batch = set()
         activity_dates = set(bank_trial_dates_by_student[sid])
 
         for a in exam_redos_by_student[sid]:
@@ -511,6 +495,7 @@ def build(repo, user, params=None):
                 'category': _category_for(a['question_id'], a['kind']),
                 'kind': a['kind'],
                 'outcome': a['outcome'],
+                'reviewed_at': a['reviewed_at'],
                 'purpose': a['purpose'],
                 'self_reported': bool(a['self_reported']),
                 'stem': a['stem'],
@@ -557,15 +542,14 @@ def build(repo, user, params=None):
                 'category': _category_for(sm['question_id'], sm['kind']),
                 'kind': sm['kind'],
                 'outcome': sm['outcome'],
-                'purpose': 'verify',
+                'purpose': sm['purpose'],
                 'self_reported': sm['kind'] not in ('single_choice', 'multiple_choice'),
                 'stem': sm['stem'],
                 'tag_list': sm['tag_list'],
                 'source': '相似题复测',
             })
 
-        # Streak relative to today_local.
-        streak_day = today_local if today_local in activity_dates else today_local - timedelta(days=1)
+        streak_day = as_of if as_of in activity_dates else as_of - timedelta(days=1)
         streak_count = 0
         while streak_day in activity_dates:
             streak_count += 1
@@ -583,20 +567,27 @@ def build(repo, user, params=None):
         days_met = 0
         for wd in week_days:
             d_obj = datetime.strptime(wd['date'], '%Y-%m-%d').date()
-            day_evs = events_by_day.get(wd['date'] and d_obj, [])
-            done_c_keys = {ev['group_key'] for ev in day_evs if ev['category'] == 'choice'}
-            done_m_keys = {ev['group_key'] for ev in day_evs if ev['category'] == 'major'}
-            dc, dm = len(done_c_keys), len(done_m_keys)
-            confirmed_evs = [ev for ev in day_evs if ev['outcome'] in ('correct', 'wrong', 'blank')]
+            day_evs = events_by_day.get(d_obj, [])
+            confirmed_evs = [ev for ev in day_evs if _redo_outcome_on(ev, d_obj) in ('correct', 'wrong', 'blank')]
+            dc = dm = 0
             if d_obj > today_local:
                 d_status = 'future'
-            elif d_obj == target_date:
-                d_status = daily.daily_status(dc, dm, avail_choice_now + dc, avail_major_now + dm, pol)
             else:
-                if dc == 0 and dm == 0:
-                    d_status = 'none' if active_groups else 'no_due'
-                else:
-                    d_status = daily.daily_status(dc, dm, max(dc, avail_choice_now), max(dm, avail_major_now), pol)
+                daily_wrongs, daily_groups = (unique_wrongs, groups) if d_obj == as_of else groups_on(d_obj)
+                practiced_qids = {ev['question_id'] for ev in day_evs}
+                done = {'choice': set(), 'major': set()}
+                available = {'choice': set(), 'major': set()}
+                for qid in practiced_qids & daily_wrongs.keys():
+                    g = daily_groups[daily_wrongs[qid]['group_key']]
+                    if not g['is_deleted']:
+                        done[g['category']].add(g['key'])
+                for g in daily_groups.values():
+                    if g['available']:
+                        available[g['category']].add(g['key'])
+                dc, dm = len(done['choice']), len(done['major'])
+                d_status = daily.daily_status(
+                    dc, dm, len(available['choice'] | done['choice']), len(available['major'] | done['major']), pol
+                )
             if d_status == 'met':
                 days_met += 1
             week_grid.append({
@@ -605,14 +596,14 @@ def build(repo, user, params=None):
                 'done_choice': dc,
                 'done_major': dm,
                 'attempts': len(confirmed_evs),
-                'correct': sum(1 for ev in confirmed_evs if ev['outcome'] == 'correct'),
+                'correct': sum(1 for ev in confirmed_evs if _redo_outcome_on(ev, d_obj) == 'correct'),
                 'status': d_status,
             })
 
         # Period metrics.
         period_events = [
-            ev for ev in redo_events
-            if (not win_start or ev['date'] >= win_start) and (not win_end or ev['date'] <= win_end)
+            dict(ev, outcome=_redo_outcome_on(ev, as_of)) for ev in redo_events
+            if ev['date'] <= as_of and (not win_start or ev['date'] >= win_start)
         ]
         # Distinct (date, group_key) completions in period so multi-day practice accumulates across days in a week.
         period_choice_done = len({(ev['date'], ev['group_key']) for ev in period_events if ev['category'] == 'choice'})
@@ -696,7 +687,8 @@ def build(repo, user, params=None):
             return topic_stats[tid]
 
         for r in responses_by_student[sid]:
-            if r['outcome'] not in ('correct', 'wrong', 'blank'):
+            response_date = _stamp_date(r['ts'])
+            if not response_date or response_date > as_of or r['outcome'] not in ('correct', 'wrong', 'blank'):
                 continue
             qid = r['question_id']
             w = unique_wrongs.get(qid)
@@ -749,7 +741,10 @@ def build(repo, user, params=None):
         for a in exam_redos_by_student[sid]:
             seen_tags = set()
             ld = _stamp_date(a['submitted_at'])
-            in_period = bool(ld and (not win_start or ld >= win_start) and (not win_end or ld <= win_end))
+            if not ld or ld > as_of:
+                continue
+            outcome = _redo_outcome_on(a, as_of)
+            in_period = not win_start or ld >= win_start
             for t in a['tag_list']:
                 if t.get('tag_type') != 'knowledge' or not t.get('tag_id'):
                     continue
@@ -759,12 +754,12 @@ def build(repo, user, params=None):
                 seen_tags.add(tid)
                 ts = _tstat(tid)
                 if a['purpose'] == 'verify':
-                    if a['outcome'] == 'pending':
+                    if outcome == 'pending':
                         ts['pending'] += 1
                     else:
                         ts['verify'] += 1
-                        ts['verified'] += int(a['outcome'] == 'correct')
-                if in_period and a['outcome'] in ('wrong', 'blank'):
+                        ts['verified'] += int(outcome == 'correct')
+                if in_period and outcome in ('wrong', 'blank'):
                     ts['redo_wrong'] += 1
 
         for tid, sw_cnt in self_weak_by_student[sid].items():

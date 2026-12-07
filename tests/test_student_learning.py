@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import datetime, timedelta
 from unittest.mock import patch
 from highschoolphysics import learning, learning_views, student_learning, question_bank
 from highschoolphysics.db import connect, initialize_database, seed_demo_data
@@ -288,6 +289,52 @@ class StudentLearningTests(unittest.TestCase):
         self.assertEqual('correct',result['outcome'])
         self.assertEqual([],student_learning.review_members(student_learning.group_for(self.repo,self.user,g['id'])))
         self.assertEqual(result,student_learning.api(self.repo,self.user,'group-submit',done))
+
+    def test_automatically_mastered_group_can_be_reopened_and_redone(self):
+        group = self.grouped_fixture()
+        teacher = dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone())
+        learning.api(self.repo, teacher, 'settings', dict(class_id=self.user['class_id'], review_intervals='1'))
+        yesterday = datetime.now(learning.TZ) - timedelta(days=1)
+        for w in group['members']:
+            self.c.execute(
+                'insert into redo_attempts(id,school_id,wrong_question_id,student_id,outcome,purpose,submitted_at) values(?,?,?,?,?,?,?)',
+                ('mastered-' + w['id'], self.user['school_id'], w['id'], self.user['id'], 'correct', 'verify', yesterday.isoformat()),
+            )
+        self.c.commit()
+        wrong_id = group['id']
+        self.assertTrue(student_learning.group_for(self.repo, self.user, wrong_id)['auto_mastered'])
+        html = learning_views.student(self.repo, self.user, {'practice': [wrong_id]})
+        self.assertIn('data-action="group-submit"', html)
+        solution = student_learning.api(self.repo, self.user, 'group-solution', dict(wrong_id=wrong_id))
+        self.assertTrue(solution['can_self_report'])
+        payload = dict(wrong_id=wrong_id, member_ids=json.dumps([w['id'] for w in group['members']]),
+                       result_0='correct', result_1='wrong', request_key='redo-mastered-group')
+        result = student_learning.api(self.repo, self.user, 'group-submit', payload)
+        self.assertEqual('wrong', result['outcome'])
+        self.assertFalse(student_learning.group_for(self.repo, self.user, wrong_id)['auto_mastered'])
+        self.assertEqual(result, student_learning.api(self.repo, self.user, 'group-submit', payload))
+
+    def test_looking_at_choice_solution_before_redo_only_records_practice(self):
+        exam = next(w for w in student_learning.wrongs(self.repo, self.user) if w['kind'] in student_learning.CHOICE)
+        answer = learning.api(self.repo, self.user, 'solution', dict(wrong_id=exam['id']))['answer']
+        result = learning.submit(self.repo, self.user['id'], dict(
+            wrong_id=exam['id'], unified='1', answer=answer, request_key='seen-exam-choice'
+        ))
+        self.assertEqual(('correct', 'learn', 0), (result['outcome'], result['purpose'], result['progress']['count']))
+
+        trial = self.trial()
+        student_learning.api(self.repo, self.user, 'bank-submit', dict(trial_id=trial['id'], answer='A'))
+        student_learning.api(self.repo, self.user, 'bank-add-wrong', dict(trial_id=trial['id']))
+        personal = next(w for w in student_learning.wrongs(self.repo, self.user) if w['personal'])
+        old_date = datetime.now(learning.TZ).date() - timedelta(days=3)
+        self.c.execute('update student_bank_trials set submitted_at=? where id=?', (str(old_date), trial['id']))
+        self.c.commit()
+        student_learning.api(self.repo, self.user, 'personal-solution', dict(wrong_id=personal['id']))
+        result = student_learning.api(self.repo, self.user, 'personal-submit', dict(
+            wrong_id=personal['id'], answer='B', request_key='seen-personal-choice'
+        ))
+        self.assertEqual(('correct', 0), (result['outcome'], result['progress']['count']))
+        self.assertIn('已记为今日练习', result['progress_message'])
 
     def test_bank_pagination_avoids_full_bank_loading_and_keeps_groups_intact(self):
         from highschoolphysics.document_models import canonical_sha256

@@ -272,11 +272,11 @@ def _api(repo, user, action, p, base_path=''):
         g=group_for(repo,user,p.get('wrong_id',''), include_mastered=True, include_deleted=True)
         if g.get('is_deleted'):
             raise StateConflict('该错题已删除，如需重做请先在已删除列表中恢复')
-        members=review_members(g)
+        members=practice_members(g)
         if action=='group-solution':
-            if not members:raise StateConflict('当前没有可提交的小问')
+            solution_members = members or g['members']
             fragments=[];available=True
-            for w in members:
+            for w in solution_members:
                 result=_api(repo,user,'personal-solution',dict(wrong_id=w['id']),base_path) if w['personal'] else learning.api(repo,user,'solution',dict(wrong_id=w['id']),base_path)
                 content=result.get('solution_html') or render_markdown('参考答案：'+str(result.get('answer') or '尚未导入'))+render_markdown(result.get('analysis') or '')
                 fragments.append('<section><h4>%s</h4>%s</section>'%(esc(w['part_label']),content))
@@ -364,7 +364,8 @@ def _api(repo, user, action, p, base_path=''):
     if action in ('bank-solution', 'bank-submit', 'bank-add-wrong'):
         t = owned_trial(c, user, p.get('trial_id', ''))
         if action == 'bank-solution':
-            c.execute('update student_bank_trials set viewed_at=? where id=?', (learning.now(), t['id']))
+            c.execute('update student_bank_trials set viewed_at=coalesce(viewed_at,?) where id=? and outcome is null',
+                      (learning.now(), t['id']))
             c.commit()
             rendered = trial_render(t, base_path, solution=True)
             marker = '<section class="question-solution">'
@@ -429,7 +430,8 @@ def _api(repo, user, action, p, base_path=''):
         result = result or trial_outcome(t, answer)
         rid='personal-redo-'+uuid.uuid4().hex
         from .diagnosis import assisted_today
-        purpose='learn' if assisted_today(c,uid,t['question_id']) else 'verify'
+        viewed_choice_today = t['question_type'] in CHOICE and viewed and learning.day(viewed[0]) == datetime.now(learning.TZ).date()
+        purpose = 'learn' if viewed_choice_today or assisted_today(c,uid,t['question_id']) else 'verify'
         p_before = personal_progress(c, pw_row, is_mastered=is_mast, policy=policy)
         c.execute('insert into student_personal_redos(id,student_id,wrong_id,answer,outcome,self_reported,submitted_at,request_key,purpose) values(?,?,?,?,?,?,?,?,?)',
                   (rid,uid,w['id'],answer,result,int(t['question_type'] not in CHOICE),learning.now(),key,purpose))
@@ -614,6 +616,12 @@ def review_members(g):
     ]
 
 
+def practice_members(g):
+    if g['auto_mastered'] and not g['manually_mastered']:
+        return [w for w in g['members'] if not w['progress']['pending']]
+    return review_members(g)
+
+
 def group_for(repo,user,wid,*,include_mastered=True,include_deleted=False):
     g=next((g for g in group_wrongs(repo,user,include_mastered=include_mastered,include_deleted=include_deleted) if any(w['id']==wid for w in g['members'])),None)
     if not g:raise PermissionDenied('错题不存在或尚未发布')
@@ -656,7 +664,7 @@ def group_attempt_count(c,user,g):
 
 def group_practice(repo,user,g,base_path,next_url,catalog_items=None):
     from .learning_views import hidden,form
-    c=repo.conn;members=review_members(g)
+    c=repo.conn;members=practice_members(g)
     # Preserve the ordinary choice workflow for a stand-alone question.
     if not g['document'].get('children'):
         return practice(repo,user,g['anchor'],base_path,next_url,group=g,catalog_items=catalog_items)
@@ -685,9 +693,10 @@ def group_practice(repo,user,g,base_path,next_url,catalog_items=None):
             )
     form_html=''
     has_subjective = any(w['kind'] not in CHOICE for w in members)
+    controls_hidden = ' hidden' if all(w['kind'] not in CHOICE for w in members) else ''
     if members:
         paper_btn = '<button type="button" class="secondary" data-paper-checked>我已对照纸质答案/讲评，直接记录结果</button>' if has_subjective else ''
-        form_html='<form class="student-practice-form" data-action="group-submit" data-next="%s">%s<input type="hidden" name="paper_checked" value=""><fieldset data-group-controls hidden><legend>标注需要复习的小问</legend>%s<button type="submit">提交本题复习结果</button></fieldset><div role="status"></div></form>'%(esc(next_url),hidden('wrong_id',g['id'])+hidden('member_ids',dumps([w['id'] for w in members])),''.join(fields))
+        form_html='<form class="student-practice-form" data-action="group-submit" data-next="%s">%s<input type="hidden" name="paper_checked" value=""><fieldset data-group-controls%s><legend>提交此次练习的小问</legend>%s<button type="submit">提交本题复习结果</button></fieldset><div role="status"></div></form>'%(esc(next_url),hidden('wrong_id',g['id'])+hidden('member_ids',dumps([w['id'] for w in members])),controls_hidden,''.join(fields))
         action_bar = '<div class="student-practice-solution-actions"><button type="button" class="secondary" data-student-solution="group-solution" data-id="%s">查看答案与解析</button>%s</div>' % (esc(g['id']), paper_btn)
     else:
         action_bar = '<button type="button" class="secondary" data-student-solution="group-solution" data-id="%s">查看答案与解析</button>' % esc(g['id'])

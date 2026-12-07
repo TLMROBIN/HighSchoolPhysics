@@ -68,12 +68,20 @@ def group_category(g):
 def similar_events(conn, student_id, question_id):
     """Submitted similar-question verifications linked to one wrong question."""
     try:
-        return conn.execute('''select t.submitted_at,t.outcome from daily_similar_links l
+        rows = conn.execute('''select t.submitted_at,t.outcome,t.question_type,t.viewed_at from daily_similar_links l
             join student_bank_trials t on t.id=l.trial_id
             where l.student_id=? and l.question_id=? and t.outcome is not null and t.submitted_at is not null''',
             (student_id, question_id)).fetchall()
+        return [(submitted, outcome) for submitted, outcome, kind, viewed in rows
+                if similar_purpose(kind, viewed, submitted) == 'verify']
     except sqlite3.OperationalError:
         return []
+
+
+def similar_purpose(kind, viewed_at, submitted_at):
+    if kind in ('single_choice', 'multiple_choice') and viewed_at and learning.instant(viewed_at) < learning.instant(submitted_at):
+        return 'learn'
+    return 'verify'
 
 
 def policy(c, user):
@@ -347,18 +355,22 @@ def plan(repo, user, all_groups, due):
                 seen.add(g['id'])
                 cleaned.append(gid)
             data[cat] = cleaned
-        # Ensure any retry-priority items from missed attempts are surfaced at the top today.
+        # A refresh can fill vacant slots with newly due retries while keeping
+        # the saved group size and any explicitly added practice groups.
         planned_group_ids = {
             active_by_id[gid]['id']
             for cat in ('choice', 'major')
             for gid in data[cat]
             if gid in active_by_id
         }
-        for g in due:
-            if _is_retry_priority(g) and g['id'] not in planned_group_ids:
-                cat = group_category(g)
-                data[cat].insert(0, g['id'])
-                planned_group_ids.add(g['id'])
+        for cat in ('choice', 'major'):
+            vacant = pol['daily_' + cat + '_limit'] - len(data[cat])
+            if vacant <= 0:
+                continue
+            retries = [g for g in due if group_category(g) == cat and _is_retry_priority(g)]
+            extra = [g['id'] for g in pick(retries, {}, vacant, exclude=planned_group_ids)]
+            if extra:
+                data[cat] = extra + data[cat]
                 changed = True
         if changed:
             c.execute(

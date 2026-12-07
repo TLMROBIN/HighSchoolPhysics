@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from highschoolphysics import learning, student_learning
+from highschoolphysics import learning, student_learning, teacher_progress
 from highschoolphysics.db import connect, initialize_database, seed_demo_data
 from highschoolphysics.repository import PhysicsRepository
 from tests.http_support import LivePhysicsServer, seed_other_class
@@ -26,6 +26,38 @@ class TeacherProgressTests(unittest.TestCase):
 
     def tearDown(self):
         self.c.close()
+
+    def test_historical_progress_uses_only_evidence_available_on_each_day(self):
+        teacher = dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone())
+        student = dict(self.c.execute("select * from users where id='stu-1001'").fetchone())
+        wrong = student_learning.wrongs(self.repo, student)[0]
+        today = datetime.now(learning.TZ).date()
+        monday = today - timedelta(days=today.weekday() + 7)
+        tuesday = monday + timedelta(days=1)
+        thursday = monday + timedelta(days=3)
+        friday = monday + timedelta(days=4)
+        learning.api(self.repo, teacher, 'settings', dict(class_id=student['class_id'], review_intervals='1'))
+        self.c.execute('update student_responses set effective_from=? where id=?', (str(tuesday), wrong['response_id']))
+        self.c.execute(
+            """insert into redo_attempts(id,school_id,wrong_question_id,student_id,outcome,purpose,submitted_at,reviewed_at)
+               values(?,?,?,?,?,?,?,?)""",
+            ('historical', student['school_id'], wrong['id'], student['id'], 'correct', 'verify', str(thursday), str(friday)),
+        )
+        self.c.commit()
+
+        def record(ref_date):
+            data = teacher_progress.build(self.repo, teacher, {'period': ['day'], 'date': [str(ref_date)]})
+            return next(row for row in data['students'] if row['id'] == student['id'])
+
+        self.assertEqual(0, record(monday)['total_active'])
+        self.assertEqual(0, record(tuesday)['auto_mastered'])
+        self.assertEqual(0, record(thursday)['period_attempts'])
+        self.assertEqual(1, record(thursday)['pending'])
+        self.assertEqual(1, record(friday)['auto_mastered'])
+        grid = {row['date']: row for row in record(tuesday)['week_grid']}
+        self.assertEqual('no_due', grid[str(monday)]['status'])
+        self.assertEqual('none', grid[str(monday + timedelta(days=2))]['status'])
+        self.assertEqual('met', grid[str(thursday)]['status'])
 
     def test_http_review_progress_api_auth_supervision_metrics_and_policy_save(self):
         today = datetime.now(learning.TZ).date()
