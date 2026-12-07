@@ -36,7 +36,8 @@ class StudentLearningTests(unittest.TestCase):
         originals=[tuple(r) for r in self.c.execute('select * from student_responses')]
         student_learning.api(self.repo,self.user,'student-preferences',dict(types=['experiment'],levels=['挑战']))
         page=learning_views.student(self.repo,self.user,{})
-        self.assertIn('今天安排 1 题',page)
+        self.assertIn('今日目标：完成 5 道选择题，或 1 道大题',page)
+        self.assertIn('开始今日任务',page)
         self.assertEqual(originals,[tuple(r) for r in self.c.execute('select * from student_responses')])
         self.assertIn('student-wrong',learning_views.student(self.repo,self.user,{'module':['wrong']}))
         with self.assertRaises(InvalidRequest):student_learning.api(self.repo,self.user,'student-preferences',dict(types=['fake']))
@@ -279,7 +280,7 @@ class StudentLearningTests(unittest.TestCase):
         # An acknowledged group batch can be retried after all members leave review.
         for w in members:
             self.c.execute('delete from redo_attempts where wrong_question_id=?',(w['id'],))
-            for n,date in enumerate(('2026-01-02','2026-01-05')):
+            for n,date in enumerate(('2026-01-02','2026-01-05','2026-01-12','2026-01-26')):
                 self.c.execute('insert into redo_attempts(id,school_id,wrong_question_id,student_id,outcome,purpose,submitted_at) values(?,?,?,?,?,?,?)',('pre-%s-%s'%(w['id'],n),self.user['school_id'],w['id'],self.user['id'],'correct','verify',date+'T00:00:00+00:00'))
         self.c.commit()
         done=dict(payload,request_key='group-mastered',result_1='correct')
@@ -499,6 +500,8 @@ class StudentLearningTests(unittest.TestCase):
                 self.assertEqual(10,d1['page_size'])
                 self.assertEqual(10,d1['html'].count('<article class="student-wrong">'))
                 self.assertGreater(d1['total'],10)
+                self.assertIn('本题对我没有帮助，我要删除',d1['html'])
+                self.assertIn('本题我已掌握，不需要再复习',d1['html'])
                 code,_,_=server.request('GET','/api/student/wrongs?page=abc',headers={'Cookie':cookie})
                 self.assertEqual(400,code)
                 code,_,_=server.request('GET','/api/student/wrongs?page_size=99',headers={'Cookie':cookie})
@@ -507,7 +510,7 @@ class StudentLearningTests(unittest.TestCase):
                 self.assertEqual(200,code)
                 d2=json.loads(b2)['result']
                 import re
-                wids=re.findall(r'name="wrong_id" value="([^"]+)"',d2['html'])
+                wids=list(dict.fromkeys(re.findall(r'name="wrong_id" value="([^"]+)"',d2['html'])))
                 self.assertTrue(wids)
                 for wid in wids:
                     code,_,_=server.post_json('/api/learning/wrong-mastered',dict(wrong_id=wid,confirmed=True),cookie)
@@ -518,3 +521,90 @@ class StudentLearningTests(unittest.TestCase):
                 self.assertEqual(1,d_after['page'])
                 self.assertIn('已移出错题本',d_after['html'])
                 self.assertEqual(d1['due_count']-len(wids),d_after['due_count'])
+
+    def test_delete_vs_mastered_lifecycle_filters_persistence_and_linked_counts(self):
+        before = student_learning.wrong_book_page_data(self.repo, self.user, {}, '')
+        self.assertIn('本题对我没有帮助，我要删除', before['html'])
+        self.assertIn('本题我已掌握，不需要再复习', before['html'])
+        initial_total = before['filtered_total']
+        w = next(item for item in student_learning.wrongs(self.repo, self.user))
+        wid = w['id']
+        # Delete requires explicit confirmation, hides from queue & denominators, and blocks submit.
+        with self.assertRaises(InvalidRequest):
+            learning.api(self.repo, self.user, 'wrong-delete', dict(wrong_id=wid))
+        learning.api(self.repo, self.user, 'wrong-delete', dict(wrong_id=wid, confirmed=True))
+        after_del = student_learning.wrong_book_page_data(self.repo, self.user, {}, '')
+        self.assertEqual(initial_total - 1, after_del['filtered_total'])
+        self.assertEqual(1, after_del['deleted_total'])
+        with self.assertRaises(StateConflict):
+            learning.submit(self.repo, self.user['id'], dict(wrong_id=wid, unified='1', answer='A', request_key='del-block'))
+        with self.assertRaises(PermissionDenied):
+            student_learning.page(self.repo, self.user, {'practice': [wid]})
+        trash = student_learning.wrong_book_page_data(self.repo, self.user, {'view': ['deleted']}, '')
+        self.assertEqual(1, trash['total'])
+        self.assertIn('恢复到错题本', trash['html'])
+        # Restore deleted item and then mark mastered -> unmaster roundtrip.
+        learning.api(self.repo, self.user, 'wrong-restore', dict(wrong_id=wid))
+        after_restored = student_learning.wrong_book_page_data(self.repo, self.user, {}, '')
+        self.assertEqual(initial_total, after_restored['filtered_total'])
+        self.assertEqual(0, after_restored['deleted_total'])
+        learning.api(self.repo, self.user, 'wrong-mastered', dict(wrong_id=wid, confirmed=True))
+        after_master = student_learning.wrong_book_page_data(self.repo, self.user, {}, '')
+        self.assertEqual(initial_total, after_master['filtered_total'])
+        self.assertEqual(after_restored['filtered_unmastered'] - 1, after_master['filtered_unmastered'])
+        self.assertEqual(after_restored['filtered_mastered'] + 1, after_master['filtered_mastered'])
+        master_tab = student_learning.wrong_book_page_data(self.repo, self.user, {'view': ['mastered']}, '')
+        self.assertEqual(master_tab['filtered_mastered'], master_tab['total'])
+        self.assertIn('恢复为待掌握', master_tab['html'])
+        learning.api(self.repo, self.user, 'wrong-unmaster', dict(wrong_id=wid))
+        self.assertEqual(
+            after_restored['filtered_unmastered'],
+            student_learning.wrong_book_page_data(self.repo, self.user, {}, '')['filtered_unmastered'],
+        )
+        # Filter persistence: saving type='fill' persists to DB and restores cleanly on next bare ?module=wrong load.
+        filtered = student_learning.wrong_book_page_data(self.repo, self.user, {'type': ['fill'], 'save': ['1']}, '')
+        saved_row = self.c.execute('select wrong_filters_json from student_learning_preferences where student_id=?', (self.user['id'],)).fetchone()
+        self.assertEqual('fill', json.loads(saved_row[0])['type'])
+        self.assertEqual(filtered['filtered_total'], filtered['filtered_unmastered'] + filtered['filtered_mastered'])
+        restored_page = student_learning.page(self.repo, self.user, {'module': ['wrong']})
+        self.assertIn('<option value="fill" selected>', restored_page)
+        student_learning.wrong_book_page_data(self.repo, self.user, {'filters': ['1'], 'reset': ['1']}, '')
+        cleared_row = self.c.execute('select wrong_filters_json from student_learning_preferences where student_id=?', (self.user['id'],)).fetchone()
+        self.assertEqual({}, json.loads(cleared_row[0]))
+
+    def test_subjective_paper_checked_self_report_without_online_solution(self):
+        g = self.grouped_fixture()
+        members = student_learning.review_members(g)
+        self.c.execute('delete from learning_views where student_id=?', (self.user['id'],))
+        self.c.commit()
+        before = [tuple(r) for r in self.c.execute('select id,initial_answer,outcome from student_responses')]
+        # Student marks "我已对照纸质答案/讲评" (paper_checked=1) without calling group-solution.
+        res = student_learning.api(
+            self.repo,
+            self.user,
+            'group-submit',
+            dict(
+                wrong_id=g['id'],
+                member_ids=json.dumps([w['id'] for w in members]),
+                result_0='correct',
+                result_1='wrong',
+                paper_checked='1',
+                request_key='paper-check-group',
+            ),
+        )
+        self.assertEqual(['correct', 'wrong'], [p['outcome'] for p in res['parts']])
+        self.assertTrue(res['progress_message'])
+        self.assertEqual(before, [tuple(r) for r in self.c.execute('select id,initial_answer,outcome from student_responses')])
+        # Single non-grouped subjective wrong also supports paper_checked self-report.
+        single = student_learning.wrongs(self.repo, self.user)[0]
+        self.c.execute('update question_version_snapshots set grading_rule_json=? where id=?', (json.dumps({'type': 'solution'}), single['snapshot']['id']))
+        self.c.execute('delete from learning_views where student_id=? and question_id=?', (self.user['id'], single['question_id']))
+        self.c.commit()
+        attempt = learning.submit(
+            self.repo,
+            self.user['id'],
+            dict(wrong_id=single['id'], unified='1', self_outcome='correct', paper_checked='1', request_key='paper-check-single'),
+        )
+        self.assertEqual('correct', attempt['outcome'])
+        self.assertEqual(1, attempt['self_reported'])
+        self.assertIn('巩固进度 1 / 5', attempt['progress_message'])

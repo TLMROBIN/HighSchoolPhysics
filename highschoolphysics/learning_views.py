@@ -561,10 +561,17 @@ def _teacher_learning_evidence(repo, assessments):
             state=progress(c,dict(wrong)) if wrong else None
             if state:
                 student['wrong']+=1
-                student['stages'][min(3,state['count'])]+=1
+                if state.get('is_mastered'):
+                    student['stages'][3]+=1
+                elif state['count']>=2:
+                    student['stages'][2]+=1
+                elif state['count']==1:
+                    student['stages'][1]+=1
+                else:
+                    student['stages'][0]+=1
                 student['due']+=int(state['available'])
                 student['pending']+=int(state['pending'])
-                student['consolidated']+=int(state['count']>=3)
+                student['consolidated']+=int(bool(state.get('is_mastered')))
             attempts=attempts_by_wrong[wrong['id']] if wrong else []
             seen=set()
             for tag in loads(row['tag_snapshot_json'],[]):
@@ -582,7 +589,7 @@ def _teacher_learning_evidence(repo, assessments):
                 evidence['verify']+=sum(a['outcome']!='pending' for a in attempts)
                 evidence['verified']+=sum(a['outcome']=='correct' for a in attempts)
                 evidence['pending']+=sum(a['outcome']=='pending' for a in attempts)
-                if state and state['count']>=3:
+                if state and state.get('is_mastered'):
                     evidence['consolidated'].add(row['question_id'])
     from .teacher_progress import workspace
     return workspace(students, knowledge)
@@ -673,7 +680,8 @@ def teacher(repo,user,params,document_import_enabled=False):
 
     if module != "progress":
         return ''.join(body)+'</section>'+footer()
-    body.append(_teacher_learning_evidence(repo, assessments))
+    from .teacher_progress import page as progress_page
+    body.append(progress_page(repo, user, params))
     allowed={a['id'] for a in assessments}
     pending=c.execute("select a.*,w.assessment_id,w.question_id,u.display_name,r.initial_answer,s.stem,s.grading_rule_json from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id join users u on u.id=a.student_id join student_responses r on r.id=w.response_id join question_version_snapshots s on s.id=r.snapshot_id where w.is_active=1 and a.outcome='pending' order by a.submitted_at").fetchall()
     scoped_pending=[a for a in pending if a['assessment_id'] in allowed]
@@ -685,10 +693,8 @@ def teacher(repo,user,params,document_import_enabled=False):
     body.append('</details><details class="review-secondary"><summary>按考试查看复习进度</summary><div class="teacher-evidence-table"><table><tr><th>班级 / 周测</th><th>到期题</th><th>待确认</th><th>三次已巩固</th></tr>')
     for a in assessments:
         ps=[progress(c,dict(w)) for w in c.execute('select * from wrong_questions where is_active=1 and assessment_id=?',(a['id'],))]
-        body.append('<tr><td>%s / %s</td><td>%s</td><td>%s</td><td>%s</td></tr>'%(esc(scope_label(a)),esc(a['title']),sum(p['available'] for p in ps),sum(p['pending'] for p in ps),sum(p['count']>=3 for p in ps)))
+        body.append('<tr><td>%s / %s</td><td>%s</td><td>%s</td><td>%s</td></tr>'%(esc(scope_label(a)),esc(a['title']),sum(p['available'] for p in ps),sum(p['pending'] for p in ps),sum(bool(p.get('is_mastered')) for p in ps)))
     body.append('</table></div></details>')
-    body.append('<details class="teacher-settings-details"><summary>每日练习设置</summary>')
-    body.append('<h3>学生每日任务题数</h3><p>学生首页"今日任务"每天安排的错题数，未设置时为 3 道；学生完成后可自行"再来一组"。</p>'+form('settings','<label>班级'+select('class_id',classes)+'</label><label>题数<input name="daily_limit" type="number" min="1" max="20" value="3"></label><button>保存设置</button>')+'</details>')
     return ''.join(body)+'</section>'+footer()
 
 def _exam_non_submission_records(c, assessment_id, participants, editable=True):

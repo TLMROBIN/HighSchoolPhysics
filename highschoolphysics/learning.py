@@ -11,6 +11,77 @@ from .question_content import render_snapshot_content, render_snapshot_solution,
 
 LABELS = {'correct':'本次正确','wrong':'需再练','blank':'空白','pending':'待教师确认'}
 TZ = ZoneInfo('Asia/Shanghai')
+DEFAULT_INTERVALS = (1, 3, 7, 14, 30)
+DEFAULT_CHOICE_LIMIT = 5
+DEFAULT_MAJOR_LIMIT = 1
+DEFAULT_RESET_ON_WRONG = False
+
+
+def parse_review_intervals(raw):
+    if isinstance(raw, (list, tuple)):
+        tokens = [str(x).strip() for x in raw if str(x).strip()]
+    elif isinstance(raw, str):
+        tokens = [t for t in re.split(r'[\s,，、;；\->→]+', raw.strip()) if t]
+    else:
+        raise InvalidRequest('复习间隔格式无效，请使用逗号分隔的天数（如 1,3,7,14,30）')
+    if not tokens or len(tokens) > 10:
+        raise InvalidRequest('复习次数应在 1—10 次之间（例如 1,3,7,14,30）')
+    values = []
+    for tok in tokens:
+        if not re.fullmatch(r'\d+', tok):
+            raise InvalidRequest('复习间隔必须是正整数天数（例如 1,3,7,14,30）')
+        v = int(tok)
+        if not 1 <= v <= 180:
+            raise InvalidRequest('每次复习间隔天数应在 1—180 天之间')
+        values.append(v)
+    return values
+
+
+def class_policy(conn, class_id=None):
+    default = {
+        'daily_choice_limit': DEFAULT_CHOICE_LIMIT,
+        'daily_major_limit': DEFAULT_MAJOR_LIMIT,
+        'intervals': list(DEFAULT_INTERVALS),
+        'target_count': len(DEFAULT_INTERVALS),
+        'reset_on_wrong': DEFAULT_RESET_ON_WRONG,
+    }
+    if not class_id:
+        return default
+    try:
+        row = conn.execute('select * from learning_settings where class_id=?', (class_id,)).fetchone()
+    except sqlite3.OperationalError:
+        return default
+    if not row:
+        return default
+    keys = row.keys()
+    choice_limit = (
+        row['daily_choice_limit']
+        if 'daily_choice_limit' in keys and row['daily_choice_limit'] is not None
+        else row['daily_limit']
+    )
+    major_limit = (
+        row['daily_major_limit']
+        if 'daily_major_limit' in keys and row['daily_major_limit'] is not None
+        else DEFAULT_MAJOR_LIMIT
+    )
+    raw_intervals = loads(row['review_intervals_json'], None) if 'review_intervals_json' in keys else None
+    try:
+        intervals = parse_review_intervals(raw_intervals) if raw_intervals else list(DEFAULT_INTERVALS)
+    except InvalidRequest:
+        intervals = list(DEFAULT_INTERVALS)
+    reset_on_wrong = bool(row['reset_on_wrong']) if 'reset_on_wrong' in keys else DEFAULT_RESET_ON_WRONG
+    return {
+        'daily_choice_limit': max(1, min(30, int(choice_limit or DEFAULT_CHOICE_LIMIT))),
+        'daily_major_limit': max(1, min(10, int(major_limit or DEFAULT_MAJOR_LIMIT))),
+        'intervals': intervals,
+        'target_count': len(intervals),
+        'reset_on_wrong': reset_on_wrong,
+    }
+
+
+def student_policy(conn, student_id):
+    row = conn.execute('select class_id from users where id=?', (student_id,)).fetchone()
+    return class_policy(conn, row['class_id'] if row else None)
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -61,7 +132,7 @@ def migrate(conn):
         conn.execute("alter table redo_attempts add column request_key text")
         conn.execute('create unique index redo_request_key on redo_attempts(student_id,request_key) where request_key is not null')
         conn.execute('create table learning_views(student_id text, question_id text, viewed_at text, primary key(student_id,question_id))')
-        conn.execute('create table learning_settings(class_id text primary key, daily_limit integer not null default 5)')
+        conn.execute("create table learning_settings(class_id text primary key, daily_limit integer not null default 5, daily_choice_limit integer not null default 5, daily_major_limit integer not null default 1, review_intervals_json text not null default '[1,3,7,14,30]', reset_on_wrong integer not null default 0)")
         for table in ('student_responses','redo_attempts','wrong_questions'):
             conn.execute('update %s set score=null,max_score=null' % table)
         conn.execute("update student_responses set confirmed_score=null,score_reason=''")
@@ -107,35 +178,155 @@ def outcome_for_snapshot(conn, snapshot_row, school_id, answer):
     from .response_workflow import snapshot_decision
     return snapshot_decision(conn,snapshot_row,school_id,answer)['outcome']
 
-def _evaluate_progress(originals, attempts, similar, is_mastered, today):
+def progress_feedback_message(before, after, outcome, purpose, *, reset_on_wrong=False, replay=False):
+    if outcome == 'pending':
+        return '已提交，等待教师确认结果。'
+    if purpose == 'learn':
+        return '本次查看过答案或解析，已记为今日练习，待独立复测时再计入巩固次数。'
+    if outcome in ('wrong', 'blank'):
+        if after.get('manually_mastered'):
+            return '本次做错了；如需重新纳入复习计划，可点击「恢复为待掌握」。'
+        if after['count'] > 0 and not reset_on_wrong:
+            return '本次做错了：已保留之前的 %s 次做对记录，明天会将本题再次加入「今日任务」重练。' % after['count']
+        return '本次做错了：明天会将本题再次加入「今日任务」重练。'
+    if after.get('manually_mastered'):
+        return '本次做对，已计入今日练习记录。'
+    if after.get('auto_mastered'):
+        return '恭喜！累计独立做对 %s / %s 次，本题已自动标记为「已掌握」。' % (after['count'], after['target'])
+    if replay or after['count'] > before['count']:
+        return '本次做对！巩固进度 %s / %s 次，下次复测安排在 %s。' % (after['count'], after['target'], after['due'])
+    return '本次做对，已计入今日复习进度！距离下次正式间隔复测（%s）还可再做巩固。' % after['due']
+
+
+def _evaluate_progress(
+    originals,
+    attempts,
+    similar,
+    is_mastered,
+    today,
+    *,
+    is_deleted=False,
+    intervals=DEFAULT_INTERVALS,
+    reset_on_wrong=False,
+):
+    intervals = list(intervals) or list(DEFAULT_INTERVALS)
+    target = len(intervals)
     events = [(ts, 'wrong', 'original') for ts in originals]
     events += [(submitted_at, outcome, purpose) for submitted_at, outcome, purpose, _ in attempts if purpose == 'verify']
     events += [(ts, outcome, 'similar') for ts, outcome in similar]
     count = 0
     due = today
     last = '需再练'
+    retry_due = None
     for date, result, purpose in sorted(events, key=lambda event: instant(event[0])):
         d = day(date)
         if result == 'pending':
             continue
         last = LABELS[result]
         if result in ('wrong', 'blank'):
-            count = 0
-            due = d + timedelta(days=1)
-        elif count < 3 and d >= due and (purpose != 'similar' or count >= 1):
+            if reset_on_wrong:
+                count = 0
+                due = d + timedelta(days=intervals[0])
+                retry_due = None
+            else:
+                if count >= target:
+                    count = max(0, target - 1)
+                if purpose == 'original' and count == 0:
+                    due = d + timedelta(days=intervals[0])
+                    retry_due = None
+                else:
+                    due = d + timedelta(days=1)
+                    retry_due = due
+        elif count < target and d >= due and (purpose != 'similar' or count >= 1):
             count += 1
-            due = d + timedelta(days=(3 if count == 1 else 7))
+            retry_due = None
+            if count < target:
+                due = d + timedelta(days=intervals[count])
     pending = any(outcome == 'pending' and active for _, outcome, _, active in attempts)
     if not originals:
-        return dict(count=0, due=str(today), status='本次错误记录已撤销', last='已更正', pending=False, available=False)
+        return dict(
+            count=0,
+            target=target,
+            intervals=intervals,
+            due=str(today),
+            status='本次错误记录已撤销',
+            last='已更正',
+            pending=False,
+            available=False,
+            manually_mastered=False,
+            auto_mastered=False,
+            is_mastered=False,
+            is_deleted=False,
+            retry_due='',
+            retry_priority=False,
+        )
+    if is_deleted:
+        return dict(
+            count=count,
+            target=target,
+            intervals=intervals,
+            due=str(due),
+            status='已删除',
+            last=last,
+            pending=pending,
+            available=False,
+            manually_mastered=False,
+            auto_mastered=False,
+            is_mastered=False,
+            is_deleted=True,
+            retry_due='',
+            retry_priority=False,
+        )
     if is_mastered:
-        return dict(count=count, due=str(due), status='学生标记已掌握', last=last, pending=pending, available=False, manually_mastered=True)
-    status = '待教师确认' if pending else '本题已巩固' if count >= 3 else '等待下次验证' if due > today else '需再练'
-    return dict(count=count, due=str(due), status=status, last=last, pending=pending, available=not pending and count < 3 and due <= today)
+        return dict(
+            count=count,
+            target=target,
+            intervals=intervals,
+            due=str(due),
+            status='学生标记已掌握',
+            last=last,
+            pending=pending,
+            available=False,
+            manually_mastered=True,
+            auto_mastered=count >= target,
+            is_mastered=True,
+            is_deleted=False,
+            retry_due='',
+            retry_priority=False,
+        )
+    auto_mastered = count >= target
+    retry_priority = bool(retry_due is not None and retry_due <= today and not auto_mastered)
+    if pending:
+        status = '待教师确认'
+    elif auto_mastered:
+        status = '本题已掌握'
+    elif due > today:
+        status = '等待下次验证'
+    elif retry_priority:
+        status = '昨日错题重练'
+    else:
+        status = '需再练'
+    return dict(
+        count=count,
+        target=target,
+        intervals=intervals,
+        due=str(due),
+        status=status,
+        last=last,
+        pending=pending,
+        available=not pending and not auto_mastered and due <= today,
+        manually_mastered=False,
+        auto_mastered=auto_mastered,
+        is_mastered=auto_mastered,
+        is_deleted=False,
+        retry_due=str(retry_due) if retry_due else '',
+        retry_priority=retry_priority,
+    )
 
 
-def progress(conn, wrong, today=None):
+def progress(conn, wrong, today=None, *, policy=None):
     today = today or datetime.now(TZ).date()
+    policy = policy or student_policy(conn, wrong['student_id'])
     version = snapshot(conn, wrong)['question_version']
     originals = [r[0] for r in conn.execute("select coalesce(r.effective_from,r.created_at) from student_responses r join assessment_sessions a on a.id=r.assessment_id join question_version_snapshots s on s.id=r.snapshot_id join assessment_participants participant on participant.assessment_id=r.assessment_id and participant.student_id=r.student_id where participant.status='present' and r.student_id=? and r.question_id=? and s.question_version=? and r.outcome in ('wrong','blank') and a.grading_status='published'", (wrong['student_id'], wrong['question_id'], version)).fetchall()]
     attempt_rows = conn.execute('select a.submitted_at,a.outcome,a.purpose,w.is_active from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id join student_responses r on r.id=w.response_id join question_version_snapshots s on s.id=r.snapshot_id where a.student_id=? and w.question_id=? and s.question_version=? order by a.submitted_at,a.id', (wrong['student_id'], wrong['question_id'], version)).fetchall()
@@ -144,16 +335,35 @@ def progress(conn, wrong, today=None):
     from .daily import similar_events
     similar = [(s[0], s[1]) for s in similar_events(conn, wrong['student_id'], wrong['question_id'])]
     is_mastered = bool(conn.execute('select 1 from student_mastered_wrongs where student_id=? and wrong_id=?', (wrong['student_id'], wrong['id'])).fetchone())
-    return _evaluate_progress(originals, attempts, similar, is_mastered, today)
+    try:
+        is_deleted = bool(conn.execute('select 1 from student_deleted_wrongs where student_id=? and wrong_id=?', (wrong['student_id'], wrong['id'])).fetchone())
+    except sqlite3.OperationalError:
+        is_deleted = False
+    return _evaluate_progress(
+        originals,
+        attempts,
+        similar,
+        is_mastered,
+        today,
+        is_deleted=is_deleted,
+        intervals=policy['intervals'],
+        reset_on_wrong=policy['reset_on_wrong'],
+    )
 
 
-def progress_bulk(conn, student_id, items, mastered_ids=None, today=None):
+def progress_bulk(conn, student_id, items, mastered_ids=None, deleted_ids=None, today=None, policy=None):
     """Compute learning.progress for many (wrong, snapshot) pairs in batched queries."""
     if not items:
         return {}
     today = today or datetime.now(TZ).date()
+    policy = policy or student_policy(conn, student_id)
     if mastered_ids is None:
         mastered_ids = {r[0] for r in conn.execute('select wrong_id from student_mastered_wrongs where student_id=?', (student_id,))}
+    if deleted_ids is None:
+        try:
+            deleted_ids = {r[0] for r in conn.execute('select wrong_id from student_deleted_wrongs where student_id=?', (student_id,))}
+        except sqlite3.OperationalError:
+            deleted_ids = set()
     qids = list(dict.fromkeys(w['question_id'] for w, _ in items))
     originals_map = {}
     attempts_map = {}
@@ -202,6 +412,9 @@ def progress_bulk(conn, student_id, items, mastered_ids=None, today=None):
             similar_map.get(w['question_id'], ()),
             w['id'] in mastered_ids,
             today,
+            is_deleted=w['id'] in deleted_ids,
+            intervals=policy['intervals'],
+            reset_on_wrong=policy['reset_on_wrong'],
         )
         for w, snap in items
     }
@@ -219,6 +432,11 @@ def submit(repo, actor, payload, _transaction=True):
     wrong=repo._require_wrong_question_student(actor,payload['wrong_id'])
     if repo.conn.execute('select grading_status from assessment_sessions where id=?',(wrong['assessment_id'],)).fetchone()[0]!='published': raise PermissionDenied('尚未发布')
     if not c_active(repo.conn,wrong['id']): raise StateConflict('该错误来源已撤销，请刷新错题本')
+    try:
+        if repo.conn.execute('select 1 from student_deleted_wrongs where student_id=? and wrong_id=?',(actor,wrong['id'])).fetchone():
+            raise StateConflict('该错题已删除，如需重做请先在已删除列表中恢复')
+    except sqlite3.OperationalError:
+        pass
     if payload.get('self_outcome') and payload.get('unified')!='1':
         raise InvalidRequest('请通过学生自评入口提交')
     answer=payload.get('answer','')
@@ -228,13 +446,18 @@ def submit(repo, actor, payload, _transaction=True):
     c=repo.conn
     if _transaction:c.execute('begin immediate')
     try:
+        policy = student_policy(c, actor)
         old=c.execute('select * from redo_attempts where student_id=? and request_key=?',(actor,key)).fetchone()
         if old:
             if old['answer']!=answer or old['wrong_question_id']!=wrong['id'] or (payload.get('self_outcome') and old['outcome']!=payload['self_outcome']): raise StateConflict('重复请求内容不一致')
+            res = dict(old)
+            p_after = progress(c, wrong, policy=policy)
+            res['progress'] = p_after
+            res['progress_message'] = progress_feedback_message(p_after, p_after, res['outcome'], res['purpose'], reset_on_wrong=policy['reset_on_wrong'], replay=True)
             if _transaction:c.rollback()
-            return dict(old)
+            return res
         if c.execute("select 1 from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id where a.student_id=? and w.question_id=? and w.is_active=1 and a.outcome='pending'",(actor,wrong['question_id'])).fetchone(): raise StateConflict('这道题有一次作答待教师确认，请勿重复提交')
-        p=progress(c,wrong)
+        p_before = progress(c, wrong, policy=policy)
         viewed=c.execute('select viewed_at from learning_views where student_id=? and question_id=?',(actor,wrong['question_id'])).fetchone()
         purpose='verify' if payload.get('unified')=='1' or (payload.get('purpose')=='verify' and not (viewed and day(viewed[0])==datetime.now(TZ).date())) else 'learn'
         from .diagnosis import assisted_today
@@ -252,8 +475,12 @@ def submit(repo, actor, payload, _transaction=True):
         c.execute('insert into redo_attempts(id,school_id,wrong_question_id,student_id,answer,status,outcome,purpose,request_key,submitted_at) values(?,?,?,?,?,?,?,?,?,?)',(aid,wrong['school_id'],wrong['id'],actor,answer,'submitted' if outcome=='pending' else 'reviewed',outcome,purpose,key,now()))
         if payload.get('self_outcome'):
             c.execute('update redo_attempts set self_reported=1 where id=?',(aid,))
+        res = dict(c.execute('select * from redo_attempts where id=?',(aid,)).fetchone())
+        p_after = progress(c, wrong, policy=policy)
+        res['progress'] = p_after
+        res['progress_message'] = progress_feedback_message(p_before, p_after, outcome, purpose, reset_on_wrong=policy['reset_on_wrong'])
         if _transaction:c.commit()
-        return dict(c.execute('select * from redo_attempts where id=?',(aid,)).fetchone())
+        return res
     except Exception:
         if _transaction:c.rollback()
         raise
@@ -337,7 +564,7 @@ def api(repo,user,action,p,base_path=""):
     if action.startswith('diagnosis-'):
         from .diagnosis import api as diagnosis_api
         return diagnosis_api(repo,user,action,p)
-    if action in ('student-preferences','bank-start','bank-solution','bank-submit','bank-add-wrong','personal-solution','personal-submit','group-solution','group-submit','wrong-mastered','wrong-causes','weak-knowledge','daily-similar','daily-more'):
+    if action in ('student-preferences','bank-start','bank-solution','bank-submit','bank-add-wrong','personal-solution','personal-submit','group-solution','group-submit','wrong-mastered','wrong-unmaster','wrong-delete','wrong-restore','wrong-causes','weak-knowledge','daily-similar','daily-more'):
         from .student_learning import api as student_api
         return student_api(repo,user,action,p,base_path)
     if action=='answers':
@@ -417,10 +644,44 @@ def api(repo,user,action,p,base_path=""):
         group=c.execute('select * from class_groups where id=? and school_id=?',(p['class_id'],user['school_id'])).fetchone()
         if not group: raise InvalidRequest('班级不存在')
         repo._require_assessment_class_actor(actor,group['id'])
-        limit=int(p['daily_limit'])
-        if not 1<=limit<=20: raise InvalidRequest('每天每组题数应在 1—20 之间')
-        c.execute('insert into learning_settings values(?,?) on conflict(class_id) do update set daily_limit=excluded.daily_limit',(group['id'],limit));c.commit()
-        return {'message':'每日练习组大小已更新'}
+        raw_choice = p.get('daily_choice_limit', p.get('daily_limit', DEFAULT_CHOICE_LIMIT))
+        try:
+            choice_limit = int(raw_choice)
+        except (TypeError, ValueError):
+            raise InvalidRequest('每日选择题题数应为 1—30 之间的整数')
+        if not 1 <= choice_limit <= 30:
+            raise InvalidRequest('每日选择题题数应在 1—30 之间')
+        raw_major = p.get('daily_major_limit', DEFAULT_MAJOR_LIMIT)
+        try:
+            major_limit = int(raw_major)
+        except (TypeError, ValueError):
+            raise InvalidRequest('每日大题题数应为 1—10 之间的整数')
+        if not 1 <= major_limit <= 10:
+            raise InvalidRequest('每日大题题数应在 1—10 之间')
+        if 'review_intervals' in p and p.get('review_intervals') not in (None, ''):
+            intervals = parse_review_intervals(p.get('review_intervals'))
+        else:
+            intervals = class_policy(c, group['id'])['intervals']
+        raw_reset = p.get('reset_on_wrong', 0)
+        reset_on_wrong = int(str(raw_reset).strip().lower() in ('1', 'true', 'yes', 'on'))
+        c.execute(
+            '''insert into learning_settings(
+                   class_id, daily_limit, daily_choice_limit, daily_major_limit, review_intervals_json, reset_on_wrong
+               ) values(?,?,?,?,?,?)
+               on conflict(class_id) do update set
+                   daily_limit=excluded.daily_limit,
+                   daily_choice_limit=excluded.daily_choice_limit,
+                   daily_major_limit=excluded.daily_major_limit,
+                   review_intervals_json=excluded.review_intervals_json,
+                   reset_on_wrong=excluded.reset_on_wrong''',
+            (group['id'], choice_limit, choice_limit, major_limit, dumps(intervals), reset_on_wrong),
+        )
+        c.commit()
+        return {
+            'message': '班级复习设置已更新：每日 %s 道选择题或 %s 道大题；间隔 %s 天（累计 %s 次掌握）'
+            % (choice_limit, major_limit, '→'.join(str(x) for x in intervals), len(intervals)),
+            'policy': class_policy(c, group['id']),
+        }
     if action=='tags':
         ids=p.get('questions',[]);ids=[ids] if isinstance(ids,str) else ids
         if not ids: raise InvalidRequest('请先选择题目')

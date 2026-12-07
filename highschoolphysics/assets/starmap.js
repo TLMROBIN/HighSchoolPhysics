@@ -1,6 +1,6 @@
 (() => {
   const COLORS = {weak:'#ff5d6c', shaky:'#ffb547', solid:'#3ddc97', none:'#56627f'};
-  const LABEL = {weak:'薄弱', shaky:'待巩固', solid:'掌握较好', none:'题目不足'};
+  const LABEL = {weak:'薄弱', shaky:'待巩固', solid:'掌握较好', none:'样本不足'};
   const EDGE = {tree:'#8fb0ff', cotest:'#7fd3ff', ability:'#c59bff'};
   const FONT = 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -78,27 +78,63 @@
     }
 
     // ---------- evidence → mastery ----------
-    let mode = classMode ? 'absolute' : 'relative';
+    const modes = q('[data-starmap-modes]');
+    let mode = modes?.querySelector('[data-mode="comprehensive"]')
+      ? 'comprehensive'
+      : (classMode ? 'absolute' : 'relative');
+    let viewMode = 'canvas';
     const layers = {tree:true, cotest:true, ability:true};
     let stats = new Map();
+    const shownRate = s => s ? (mode === 'comprehensive' ? s.currRate : s.rate) : null;
     function compute() {
       stats = new Map();
-      const stat = id => { if (!stats.has(id)) stats.set(id, {n:0, c:0, exp:0, qs:0, items:[]}); return stats.get(id); };
+      const rsMap = DATA.review_state || {};
+      const stat = id => {
+        if (!stats.has(id)) stats.set(id, {n:0, c:0, currC:0, exp:0, qs:0, manualOnly:0, pending:0, items:[]});
+        return stats.get(id);
+      };
       DATA.records.forEach(r => {
         const item = DATA.questions[r[0]]; if (!item) return;
         const correct = classMode ? r[1] : r[1] === 'c' ? 1 : 0, attempts = classMode ? r[2] : 1;
         if (!attempts) return;
+        const rs = rsMap[r[0]];
+        let currC = correct, manOnly = 0, pend = classMode ? (attempts - correct) : (r[1] !== 'c' ? 1 : 0);
+        if (rs) {
+          if (classMode) {
+            currC = rs.current_sum != null ? rs.current_sum : correct;
+            manOnly = rs.manual_only || 0;
+            pend = rs.pending != null ? rs.pending : pend;
+          } else {
+            currC = rs.credit != null ? rs.credit : correct;
+            manOnly = rs.manual_only ? 1 : 0;
+            pend = (rs.status === 'wrong' || rs.status === 'manual') ? 1 : 0;
+          }
+        }
         const targets = new Set();
         item.k.forEach(k => ancestors(k).forEach(x => targets.add(x)));
         item.a.forEach(a => targets.add(a));
-        targets.forEach(id => { const s = stat(id); s.n += attempts; s.c += correct; s.exp += (item.cr ?? 0.5) * attempts; s.qs += 1; s.items.push({key:r[0], outcome:classMode ? correct / attempts : r[1]}); });
+        targets.forEach(id => {
+          const s = stat(id);
+          s.n += attempts;
+          s.c += correct;
+          s.currC += currC;
+          s.manualOnly += manOnly;
+          s.pending += pend;
+          s.exp += (item.cr ?? 0.5) * attempts;
+          s.qs += 1;
+          s.items.push({key:r[0], outcome:classMode ? correct / attempts : r[1], rs});
+        });
       });
       stats.forEach(s => {
-        s.rate = s.c / s.n; s.classRate = s.exp / s.n; s.delta = s.rate - s.classRate;
+        s.rate = s.c / s.n;
+        s.currRate = Math.min(1, s.currC / s.n);
+        s.classRate = s.exp / s.n;
+        s.delta = s.rate - s.classRate;
         const relative = mode === 'relative' && !classMode;
+        const activeRate = mode === 'comprehensive' ? s.currRate : s.rate;
         s.level = s.qs < 2 ? 'none' : relative ? (s.delta < -0.15 ? 'weak' : s.delta < -0.05 ? 'shaky' : 'solid')
-                                               : (s.rate < 0.45 ? 'weak' : s.rate < 0.7 ? 'shaky' : 'solid');
-        s.score = relative ? s.delta : s.rate - 0.6;
+                                               : (activeRate < 0.5 ? 'weak' : activeRate < 0.8 ? 'shaky' : 'solid');
+        s.score = relative ? s.delta : activeRate - 0.6;
       });
     }
     const levelOf = id => stats.get(id)?.level || 'none';
@@ -250,7 +286,11 @@
         const s = stats.get(n.id);
         const wk = selfWeak[n.id];
         const wkTip = wk ? `<br><span style="color:#f59e0b">◎ ${classMode ? `${wk.students} 名学生主动标记薄弱` : `主动标记薄弱 · ${wk.count} 道错题`}</span>` : '';
-        tip.innerHTML = `<b>${esc(n.name)}</b> · ${typeName(n)}<br>` + (s ? `答对 ${Math.round(s.c)} / ${Math.round(s.n)}（${pct(s.rate)}）` + (classMode ? '' : ` · 同班同题 ${pct(s.classRate)}`) + `<br><span style="color:${COLORS[s.level]}">● ${LABEL[s.level]}</span> · 涉及 ${s.qs} 题` : '还没有相关题目') + wkTip;
+        const sr = shownRate(s);
+        const tipMetric = mode === 'comprehensive'
+          ? `当前综合掌握 ${pct(sr)}（首考 ${pct(s.rate)}）`
+          : `答对 ${Math.round(s.c)} / ${Math.round(s.n)}（${pct(s.rate)}）` + (classMode ? '' : ` · 同班同题 ${pct(s.classRate)}`);
+        tip.innerHTML = `<b>${esc(n.name)}</b> · ${typeName(n)}<br>` + (s ? tipMetric + `<br><span style="color:${COLORS[s.level]}">● ${LABEL[s.level]}</span> · 涉及 ${s.qs} 题` : '还没有相关题目') + wkTip;
         tip.style.left = Math.min(W - 270, px + 14) + 'px'; tip.style.top = Math.min(H - 80, py + 14) + 'px'; tip.hidden = false;
       } else tip.hidden = true;
     });
@@ -272,23 +312,32 @@
 
     function select(id, fly = true) {
       selected = id && byId.has(id) ? id : null; dirty = true;
-      if (selected && fly) { const n = byId.get(selected); flyTo(n.x, n.y, n.depth === 1 ? 1.0 : n.depth === 2 ? 1.5 : 1.8); }
+      if (selected && fly && viewMode === 'canvas') { const n = byId.get(selected); flyTo(n.x, n.y, n.depth === 1 ? 1.0 : n.depth === 2 ? 1.5 : 1.8); }
       renderPanel();
+      if (viewMode === 'matrix') renderMatrix();
     }
 
     // ---------- side panel ----------
     const panel = q('[data-starmap-panel]');
+    const matrixEl = q('[data-starmap-matrix]');
+    const viewSwitch = q('[data-starmap-views]');
     const bankUrl = n => DATA.audience === 'student'
       ? `app?module=bank&${n.kind === 'ability' ? 'ability' : 'knowledge'}=${encodeURIComponent(n.id)}`
       : `question-bank?tag_family=${encodeURIComponent(n.kind)}&tag_id=${encodeURIComponent(n.id)}`;
     const row = (id, extra = '') => {
-      const n = byId.get(id), s = stats.get(id), lv = levelOf(id);
-      return `<div class="starmap-row-item"><button type="button" class="starmap-row" data-go="${esc(id)}"><i class="dot ${lv}"></i><span class="name">${esc(n.name)}</span><span class="meta">${esc(extra || (s ? pct(s.rate) + ' · ' + s.qs + '题' : '未考'))}</span></button><a class="starmap-row-bank" href="${esc(bankUrl(n))}" title="前往题库筛选“${esc(n.name)}”相关题目" aria-label="前往题库查看${esc(n.name)}相关题目">题库</a></div>`;
+      const n = byId.get(id), s = stats.get(id), lv = levelOf(id), r = shownRate(s);
+      return `<div class="starmap-row-item"><button type="button" class="starmap-row" data-go="${esc(id)}"><i class="dot ${lv}"></i><span class="name">${esc(n.name)}</span><span class="meta">${esc(extra || (s ? pct(r) + ' · ' + s.qs + '题' : '未考'))}</span></button><a class="starmap-row-bank" href="${esc(bankUrl(n))}" title="前往题库筛选“${esc(n.name)}”相关题目" aria-label="前往题库查看${esc(n.name)}相关题目">题库</a></div>`;
     };
     const describe = s => {
       if (!s) return '还没有考过这个内容，星星保持暗色。';
-      if (classMode) return `全班在相关 ${s.qs} 道题上的正确率为 ${pct(s.rate)}。`;
-      const d = Math.round(s.delta * 100), who = DATA.audience === 'student' ? '你' : '该生';
+      const who = DATA.audience === 'student' ? '你' : '该生';
+      if (mode === 'comprehensive') {
+        return classMode
+          ? `全班在相关 ${s.qs} 题上的考试首考为 ${pct(s.rate)}，计入错题间隔复习巩固后的当前综合掌握度为 ${pct(s.currRate)}。`
+          : `${who}在相关 ${s.qs} 题上的考试首考为 ${pct(s.rate)}，计入错题复习巩固后的当前综合掌握度为 ${pct(s.currRate)}。`;
+      }
+      if (classMode) return `全班在相关 ${s.qs} 道题上的首考正确率为 ${pct(s.rate)}。`;
+      const d = Math.round(s.delta * 100);
       return `在相关的 ${s.qs} 道题里${who}答对 ${s.c} 道（${pct(s.rate)}）；同班同学做同样这些题的平均正确率是 ${pct(s.classRate)}，${who}${d >= 0 ? '高出' : '低了'} ${Math.abs(d)} 个百分点。`;
     };
     const relative = () => mode === 'relative' && !classMode;
@@ -302,21 +351,23 @@
       const selfWeakNodes = Object.entries(selfWeak).map(([id, w]) => ({n:byId.get(id), w})).filter(x => x.n)
         .sort((a, b) => classMode ? (b.w.students - a.w.students || b.w.marks - a.w.marks) : (b.w.count - a.w.count)).slice(0, 8);
       const selfWeakTitle = classMode ? '学生主动标记较多的知识点' : (DATA.audience === 'student' ? '我主动标记的薄弱知识点' : '该生主动标记的薄弱知识点');
-      const chapterMeta = n => { const s = stats.get(n.id); return relative() ? '比同班低 ' + Math.round(-s.delta * 100) + '%' : pct(s.rate) + ' · ' + s.qs + '题'; };
-      const scope = classMode ? `${esc(DATA.class_name || '班级')} · ${DATA.class_size} 人 · ${DATA.assessments} 次已发布测评` : `已发布测评首次作答 · ${DATA.records.length} 题 · ${DATA.assessments} 次测评`;
+      const chapterMeta = n => { const s = stats.get(n.id); return relative() ? '比同班低 ' + Math.round(-s.delta * 100) + '%' : pct(shownRate(s)) + ' · ' + s.qs + '题'; };
+      const scope = classMode ? `${esc(DATA.class_name || '班级')} · ${DATA.class_size} 人 · ${DATA.assessments} 次已发布测评` : `已发布测评 · ${DATA.records.length} 题 · ${DATA.assessments} 次测评`;
+      const modeDesc = mode === 'comprehensive'
+        ? '综合首考与错题间隔复习巩固表现：＜50% 为薄弱，50%–79% 为待巩固，≥80% 为掌握较好（仅手动标记已掌握不计入加分）。'
+        : (relative() ? '颜色按“和同班同学做同样题目”对比，排除试题难易的影响。' : '仅按考试首考正确率：＜50% 为薄弱，50%–79% 为待巩固，≥80% 为掌握较好。');
       panel.innerHTML = `<p class="starmap-caption">${scope}</p><h3>${esc(DATA.label)}</h3>
         <div class="starmap-counts">${['weak', 'shaky', 'solid', 'none'].map(l => `<div><strong style="color:${l === 'none' ? 'inherit' : COLORS[l]}">${count[l]}</strong><span>${LABEL[l]}</span></div>`).join('')}</div>
-        <p class="starmap-note">共 ${sections.length} 个知识点${relative() ? '，颜色按“和同班同学做同样题目”对比，排除试题难易的影响。' : '，颜色按正确率：低于 45% 为薄弱，45%–70% 为待巩固。'}</p>
+        <p class="starmap-note">共 ${sections.length} 个知识点。${modeDesc}</p>
         <h4>最需要关注的区域</h4>${chapters.map(n => row(n.id, chapterMeta(n))).join('') || '<p class="starmap-note">暂无明显薄弱的章节。</p>'}
         <h4>优先复习的知识点</h4>${points.map(n => row(n.id)).join('') || '<p class="starmap-note">暂无。</p>'}
         ${selfWeakNodes.length ? `<h4>${selfWeakTitle}</h4>${selfWeakNodes.map(x => row(x.n.id, classMode ? `${x.w.students} 人标记` : `标记 ${x.w.count} 题`)).join('')}` : ''}
         <h4>能力短板</h4>${abil.map(n => row(n.id)).join('') || '<p class="starmap-note">暂无明显短板。</p>'}
         <details class="starmap-help"><summary>怎么看这张图？</summary><ul>
-          <li>外圈的星系是教材，每团星座是一个章节，小星星是具体知识点；中心一圈 ✦ 是学科能力。</li>
-          <li>星星越大越亮，相关题目越多；暗灰色表示还没考到或题目不足 2 道，不下结论。</li>
-          <li>星云颜色代表整个章节区域的表现，红色闪烁的区域需要先补。</li>
-          <li>蓝色细线是教材脉络；青色弧线表示两个知识点经常在同一道题里一起考；紫色线表示这个知识点的题需要用到哪项能力。</li>
-          <li>一道综合题会同时计入它标注的所有知识点和能力，单个知识点要结合相关题目一起看；章节星云汇总的题目更多，更稳定。</li>
+          <li>外圈星系是教材，每团星座是章节，小星星是知识点；中心一圈 ✦ 是学科能力。右上可切换“章节热力矩阵”直观总览。</li>
+          <li>＜50% 红色薄弱，50%–79% 橙色待巩固，≥80% 绿色掌握较好；＜2 题样本不足呈暗灰色。</li>
+          <li>在“综合掌握”模式下，完成错题间隔复习可提升知识点掌握度；仅手动标记已掌握不会虚高点亮星图。</li>
+          <li>蓝色细线是教材脉络；青色弧线是常考知识关联；紫色线是对应学科能力。</li>
         </ul></details>`;
     }
     function renderPanel() {
@@ -332,18 +383,34 @@
         .sort((a, b) => classMode ? a.outcome - b.outcome : (a.outcome === 'c') - (b.outcome === 'c') || (b.q.cr ?? 0) - (a.q.cr ?? 0));
       const qRow = it => {
         const name = `${esc(it.q.title)} · 第 ${esc(it.q.no)} 题`;
-        if (classMode) { const l = it.outcome < 0.45 ? 'weak' : it.outcome < 0.7 ? 'shaky' : 'solid'; return `<li><a href="${esc(it.q.url)}">${name}</a><span style="color:${COLORS[l]}">${pct(it.outcome)}</span></li>`; }
+        if (classMode) { const l = it.outcome < 0.5 ? 'weak' : it.outcome < 0.8 ? 'shaky' : 'solid'; return `<li><a href="${esc(it.q.url)}">${name}</a><span style="color:${COLORS[l]}">${pct(it.outcome)}</span></li>`; }
         const ok = it.outcome === 'c', mark = ok ? '✓' : it.outcome === 'b' ? '空' : '✗';
+        const rs = it.rs;
+        const rvTag = rs && !ok
+          ? ({auto:'<em class="starmap-rv is-auto">已自动巩固</em>', progress:`<em class="starmap-rv is-prog">复习 ${rs.count}/${rs.target}</em>`, manual:'<em class="starmap-rv is-man">手动标掌握</em>', wrong:'<em class="starmap-rv is-pend">待重做</em>'}[rs.status] || '')
+          : '';
         const flag = !ok && (it.q.cr ?? 0) >= 0.7 ? '<em class="starmap-flag">多数人答对</em>' : '';
-        return `<li><a href="${esc(it.q.url)}"><b class="${ok ? 'ok' : 'bad'}">${mark}</b> ${name}</a><span>${flag}班级 ${pct(it.q.cr)}</span></li>`;
+        return `<li><a href="${esc(it.q.url)}"><b class="${ok ? 'ok' : 'bad'}">${mark}</b> ${name}</a><span>${rvTag}${flag}班级 ${pct(it.q.cr)}</span></li>`;
       };
+      const liftPct = s ? Math.round((s.currRate - s.rate) * 100) : 0;
+      const scoreLabel = mode === 'comprehensive' ? '综合掌握度' : (classMode ? '全班首考正确率' : '首考正确率');
+      const mainRate = shownRate(s);
+      const wrongPracticeLink = DATA.audience === 'student' && n.kind === 'knowledge'
+        ? `<a class="starmap-wrong-link" href="app?module=wrong&amp;filters=1&amp;knowledge=${encodeURIComponent(n.id)}&amp;view=unmastered">去错题本重做本知识点错题 →</a>`
+        : '';
       panel.innerHTML = `<button type="button" class="starmap-back" data-go="">← 返回概况</button>
         <p class="starmap-caption">${path || typeName(n)}</p>
         <h3>${esc(n.name)} <span class="starmap-chip">${typeName(n)}</span></h3>
-        <a class="starmap-bank-link" href="${esc(bankUrl(n))}">${DATA.audience === 'student' ? '前往题库练习' : '前往题库查看'}该${n.kind === 'ability' ? '能力' : '知识点'}相关题目 →</a>
+        <div class="starmap-cta-links">
+          <a class="starmap-bank-link" href="${esc(bankUrl(n))}">${DATA.audience === 'student' ? '前往题库练习' : '前往题库查看'}该${n.kind === 'ability' ? '能力' : '知识点'}相关题目 →</a>
+          ${wrongPracticeLink}
+        </div>
         <div class="starmap-score" style="border-left-color:${COLORS[lv]}">
-          <div><strong style="color:${lv === 'none' ? 'inherit' : COLORS[lv]}">${s ? pct(s.rate) : '—'}</strong><span>${classMode ? '全班正确率' : '正确率'}</span><em class="starmap-chip" style="color:${COLORS[lv]};border-color:${COLORS[lv]}">${LABEL[lv]}</em></div>
-          <p>${describe(s)}</p>${s && s.qs >= 2 && s.qs < 4 ? '<p class="starmap-warn">题目还比较少，结论仅供参考。</p>' : ''}
+          <div><strong style="color:${lv === 'none' ? 'inherit' : COLORS[lv]}">${s ? pct(mainRate) : '—'}</strong><span>${scoreLabel}</span><em class="starmap-chip" style="color:${COLORS[lv]};border-color:${COLORS[lv]}">${LABEL[lv]}</em></div>
+          ${s && DATA.review_state ? `<div class="starmap-compare-bar">首考 <b>${pct(s.rate)}</b> → 复习后综合 <b>${pct(s.currRate)}</b>${liftPct > 0 ? `<em class="starmap-lift">+${liftPct}%</em>` : ''}</div>` : ''}
+          <p>${describe(s)}</p>
+          ${s && s.manualOnly > 0 ? `<p class="starmap-warn">含 ${s.manualOnly} 题由学生“手动标记已掌握”但未完成间隔巩固，按规则不计入掌握度加分。</p>` : ''}
+          ${s && s.qs >= 2 && s.qs < 4 ? '<p class="starmap-warn">题目还比较少，结论仅供参考。</p>' : ''}
         </div>
         ${weakNeighbours && lv === 'weak' ? `<p class="starmap-alert">与它经常一起考的知识点中有 ${weakNeighbours} 个也偏弱，可能是一片连锁薄弱区域，建议一起复习。</p>` : ''}
         ${selfWeak[n.id] ? (() => {
@@ -358,8 +425,46 @@
         ${ab.length ? `<h4>${n.kind === 'ability' ? '用到这项能力的知识点' : '需要的能力'}</h4>${ab.slice(0, 10).map(e => row(other(e), e.w + ' 题')).join('')}` : ''}
         ${aa.length ? `<h4>常一起用到的能力</h4>${aa.slice(0, 6).map(e => row(other(e), '同用 ' + e.w + ' 题')).join('')}` : ''}
         ${items.length ? `<h4>相关题目 <small>${classMode ? '按班级正确率排序' : '错题在前'}</small></h4><ul class="starmap-questions">${items.slice(0, 16).map(qRow).join('')}</ul>${items.length > 16 ? `<p class="starmap-note">另有 ${items.length - 16} 题</p>` : ''}` : ''}
-        <p class="starmap-note">依据：题目的知识点和能力标签，以及${classMode ? '全班' : ''}已发布测评中的首次作答；同一道题的多个版本或小问只计一次。</p>`;
+        <p class="starmap-note">依据：题目的知识点和能力标签，以及${classMode ? '全班' : ''}已发布测评中的作答与间隔巩固记录；同一道题的多个版本或小问只计一次。</p>`;
     }
+
+    const collectPoints = ch => {
+      const out = [];
+      const walk = node => {
+        if (node.depth >= 3) out.push(node);
+        (node.children || []).forEach(walk);
+      };
+      (ch.children || []).forEach(walk);
+      return out.length ? out : [ch];
+    };
+    function renderMatrix() {
+      if (!matrixEl) return;
+      const tileHtml = n => {
+        const lv = levelOf(n.id), s = stats.get(n.id), rateTxt = s ? pct(shownRate(s)) : '未考', qsTxt = s ? `${s.qs}题` : '0题';
+        return `<button type="button" class="starmap-matrix-cell lv-${lv}${selected === n.id ? ' is-selected' : ''}" data-go="${esc(n.id)}"><span class="cell-name">${esc(n.name)}</span><span class="cell-stat">${esc(rateTxt)} · ${qsTxt}</span></button>`;
+      };
+      const bookHtml = books.map(book => {
+        const chs = book.children || [];
+        if (!chs.length) return '';
+        const chHtml = chs.map(ch => {
+          const chS = stats.get(ch.id), chLv = levelOf(ch.id);
+          const pts = collectPoints(ch);
+          return `<section class="starmap-matrix-chapter">
+            <header><button type="button" class="starmap-matrix-ch-btn lv-${chLv}${selected === ch.id ? ' is-selected' : ''}" data-go="${esc(ch.id)}">${esc(ch.name)} <b>${chS ? pct(shownRate(chS)) : '未考'}</b></button></header>
+            <div class="starmap-matrix-cells">${pts.map(tileHtml).join('')}</div>
+          </section>`;
+        }).join('');
+        return `<div class="starmap-matrix-book"><h4>${esc(book.name)}</h4>${chHtml}</div>`;
+      }).join('');
+      const abilHtml = abilities.length
+        ? `<div class="starmap-matrix-book"><h4>学科能力维度</h4><div class="starmap-matrix-cells">${abilities.map(tileHtml).join('')}</div></div>`
+        : '';
+      matrixEl.innerHTML = bookHtml + abilHtml || '<p class="starmap-note">暂无知识图谱节点。</p>';
+    }
+    matrixEl?.addEventListener('click', e => {
+      const b = e.target.closest('[data-go]'); if (!b) return;
+      select(b.dataset.go || null, false);
+    });
     panel.addEventListener('click', e => {
       const b = e.target.closest('[data-go]'); if (!b) return;
       select(b.dataset.go || null);
@@ -368,12 +473,25 @@
     });
 
     // ---------- toolbar ----------
-    const modes = q('[data-starmap-modes]');
-    if (classMode) { modes.querySelector('[data-mode="relative"]').disabled = true; modes.querySelectorAll('[data-mode]').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === mode)); }
-    modes.addEventListener('click', e => {
+    const relBtn = modes?.querySelector('[data-mode="relative"]');
+    if (classMode && relBtn) relBtn.disabled = true;
+    modes?.querySelectorAll('[data-mode]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
+    modes?.addEventListener('click', e => {
       const b = e.target.closest('[data-mode]'); if (!b || b.disabled) return;
-      mode = b.dataset.mode; modes.querySelectorAll('[data-mode]').forEach(x => x.setAttribute('aria-pressed', x === b));
-      compute(); renderPanel(); dirty = true;
+      mode = b.dataset.mode; modes.querySelectorAll('[data-mode]').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+      compute(); renderPanel(); if (viewMode === 'matrix') renderMatrix(); dirty = true;
+    });
+    viewSwitch?.addEventListener('click', e => {
+      const b = e.target.closest('[data-view]'); if (!b) return;
+      viewMode = b.dataset.view || 'canvas';
+      viewSwitch.querySelectorAll('[data-view]').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+      const showMatrix = viewMode === 'matrix' && !!matrixEl;
+      stage.hidden = showMatrix;
+      if (matrixEl) {
+        matrixEl.hidden = !showMatrix;
+        if (showMatrix) renderMatrix();
+      }
+      if (!showMatrix) { resize(); dirty = true; }
     });
     root.querySelectorAll('[data-layer]').forEach(cb => cb.addEventListener('change', () => { layers[cb.dataset.layer] = cb.checked; dirty = true; }));
     q('[data-starmap-reset]').addEventListener('click', () => { select(null); const f = fitAll(); flyTo(f.x, f.y, f.k); });

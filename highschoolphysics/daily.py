@@ -1,9 +1,11 @@
-"""Daily review tasks: turn a large wrong-question backlog into a few concrete items per day.
+"""Daily review tasks: turn a large wrong-question backlog into achievable daily targets.
 
-The spaced-review rule itself stays in ``learning.progress`` (1 → 3 → 7 days, three
-independent verifications consolidate a question).  This module only decides *which*
-due questions a student sees today, keeps that choice stable for the day, and offers a
-similar bank question as an alternative verification once the original has been redone.
+The spaced-review rule stays in ``learning.progress`` (customizable intervals,
+default 1 -> 3 -> 7 -> 14 -> 30 days = 5 cumulative passes without resetting prior
+progress on a single wrong retry).  This module handles:
+- Separating choice/fill tasks from major (experiment/calculation/structured) tasks
+- Prioritizing yesterday's missed retries, then mixing spaced reviews (60%) with fresh errors (40%)
+- Tracking daily target completion across all redo entry points (Today, Wrong Book, Similar)
 """
 import hashlib
 import re
@@ -16,7 +18,8 @@ from .exam_views import esc
 from .repository import loads, dumps
 from . import learning
 
-DEFAULT_SIZE = 3
+DEFAULT_SIZE = learning.DEFAULT_CHOICE_LIMIT
+MAJOR_KINDS = frozenset({'experiment', 'structured', 'solution', 'short_answer'})
 
 
 def migrate(c):
@@ -29,10 +32,37 @@ def migrate(c):
         wrong_id text not null,question_id text not null,
         trial_id text not null unique references student_bank_trials(id),created_at text not null)''')
     c.execute('create index if not exists idx_daily_similar_student_question on daily_similar_links(student_id,question_id)')
+    c.execute('''create table if not exists learning_settings(
+        class_id text primary key,
+        daily_limit integer not null default 5,
+        daily_choice_limit integer not null default 5,
+        daily_major_limit integer not null default 1,
+        review_intervals_json text not null default '[1,3,7,14,30]',
+        reset_on_wrong integer not null default 0)''')
+    cols = {r['name'] for r in c.execute('pragma table_info(learning_settings)')}
+    if 'daily_choice_limit' not in cols:
+        c.execute('alter table learning_settings add column daily_choice_limit integer not null default 5')
+        c.execute('update learning_settings set daily_choice_limit=daily_limit where daily_limit between 1 and 30')
+    if 'daily_major_limit' not in cols:
+        c.execute('alter table learning_settings add column daily_major_limit integer not null default 1')
+    if 'review_intervals_json' not in cols:
+        c.execute("alter table learning_settings add column review_intervals_json text not null default '[1,3,7,14,30]'")
+    if 'reset_on_wrong' not in cols:
+        c.execute('alter table learning_settings add column reset_on_wrong integer not null default 0')
+    c.commit()
 
 
 def today():
     return datetime.now(learning.TZ).date()
+
+
+def group_category(g):
+    """Classify a wrong group as 'major' (experiment/calculation/structured) or 'choice'."""
+    for m in g.get('members', ()):
+        kind = m.get('filter_kind') or m.get('kind') or ''
+        if kind in MAJOR_KINDS or m.get('kind') in MAJOR_KINDS:
+            return 'major'
+    return 'choice'
 
 
 def similar_events(conn, student_id, question_id):
@@ -46,18 +76,18 @@ def similar_events(conn, student_id, question_id):
         return []
 
 
+def policy(c, user):
+    return learning.class_policy(c, user.get('class_id') or '')
+
+
 def size(c, user):
-    try:
-        row = c.execute('select daily_limit from learning_settings where class_id=?', (user.get('class_id') or '',)).fetchone()
-    except sqlite3.OperationalError:
-        row = None
-    return int(row[0]) if row else DEFAULT_SIZE
+    return policy(c, user)['daily_choice_limit']
 
 
 def _class_rates(c, user, groups):
     """Class first-attempt accuracy per (assessment, question) for the student's own class."""
     class_id = user.get('class_id') or ''
-    wanted = {(w['assessment_id'], w['question_id']) for g in groups for w in g['members'] if not w['personal']}
+    wanted = {(w['assessment_id'], w['question_id']) for g in groups for w in g['members'] if not w.get('personal')}
     rates = {}
     for aid in sorted({a for a, _ in wanted}):
         rows = c.execute('''select r.question_id,
@@ -76,7 +106,7 @@ def _class_rates(c, user, groups):
 
 def _group_rate(g, rates):
     values = [rates[(w['assessment_id'], w['question_id'])] for w in g['members']
-              if not w['personal'] and (w['assessment_id'], w['question_id']) in rates]
+              if not w.get('personal') and (w['assessment_id'], w['question_id']) in rates]
     return sum(values) / len(values) if values else None
 
 
@@ -84,60 +114,276 @@ def _started(g):
     return max((w['progress']['count'] for w in g['members']), default=0) >= 1
 
 
-def pick(groups, rates, n, exclude=()):
-    """Spaced reviews that are due come first; then the easiest points to win back."""
+def _is_retry_priority(g):
+    return any(w['progress'].get('retry_priority') for w in g['members'])
+
+
+def _overdue_days(g, ref_date):
+    dues = []
+    for w in g['members']:
+        raw = w['progress'].get('due')
+        if raw:
+            try:
+                dues.append(datetime.strptime(raw[:10], '%Y-%m-%d').date())
+            except ValueError:
+                pass
+    if not dues:
+        return 0
+    return max(0, (ref_date - min(dues)).days)
+
+
+def pick(groups, rates, n, exclude=(), today_date=None):
+    """Pick up to n groups:
+    1) Yesterday's missed retries come first (highest priority).
+    2) Remaining slots mix spaced reviews (up to 60%) and fresh errors (at least 40%).
+    3) Within spaced reviews, active <=14-day overdue items precede >14-day stale backlog.
+    4) Within fresh errors, highest class accuracy (easiest points to reclaim) comes first.
+    """
+    if n <= 0:
+        return []
+    ref_date = today_date or today()
     pool = [g for g in groups if g['id'] not in exclude]
     pool.sort(key=lambda g: g['anchor'].get('created_at') or '', reverse=True)
-    def key(g):
-        if _started(g):
-            return (0, min(w['progress']['due'] for w in g['members']), 0.0)
-        rate = _group_rate(g, rates)
-        return (1, '', -(rate if rate is not None else 0.5))
-    pool.sort(key=key)
-    return pool[:n]
+
+    retries = [g for g in pool if _is_retry_priority(g)]
+    retries.sort(key=lambda g: (
+        min((w['progress'].get('retry_due') or w['progress'].get('due') or '' for w in g['members']), default=''),
+        g['anchor'].get('created_at') or '',
+    ))
+    chosen = retries[:n]
+    chosen_ids = {g['id'] for g in chosen}
+    rem = n - len(chosen)
+    if rem <= 0:
+        return chosen
+
+    rest = [g for g in pool if g['id'] not in chosen_ids]
+    reviews = [g for g in rest if _started(g)]
+    fresh = [g for g in rest if not _started(g)]
+
+    reviews.sort(key=lambda g: (
+        1 if _overdue_days(g, ref_date) > 14 else 0,
+        min((w['progress'].get('due') or '' for w in g['members']), default=''),
+    ))
+    fresh.sort(key=lambda g: -(
+        _group_rate(g, rates) if _group_rate(g, rates) is not None else 0.5
+    ))
+
+    if rem == 1:
+        review_quota = 1 if reviews else 0
+    else:
+        review_quota = max(1, round(rem * 0.6))
+        fresh_floor = rem - review_quota
+        if len(fresh) < fresh_floor:
+            review_quota = min(len(reviews), rem - len(fresh))
+    picked_reviews = reviews[:review_quota]
+    picked_fresh = fresh[:rem - len(picked_reviews)]
+    if len(picked_reviews) + len(picked_fresh) < rem:
+        used = {g['id'] for g in picked_reviews + picked_fresh}
+        leftovers = [g for g in reviews + fresh if g['id'] not in used]
+        picked_fresh.extend(leftovers[:rem - len(picked_reviews) - len(picked_fresh)])
+
+    return chosen + picked_reviews + picked_fresh
 
 
 def _find(groups, wid):
     return next((g for g in groups if any(w['id'] == wid for w in g['members'])), None)
 
 
-def plan(repo, user, all_groups, due):
-    c, uid, d = repo.conn, user['id'], str(today())
-    row = c.execute('select items_json from student_daily_plans where student_id=? and plan_date=?', (uid, d)).fetchone()
-    if row is not None:
-        return loads(row[0], [])
-    ids = [g['id'] for g in pick(due, _class_rates(c, user, due), size(c, user))]
-    now = learning.now()
-    c.execute('insert or ignore into student_daily_plans values(?,?,?,?,?)', (uid, d, dumps(ids), now, now))
-    c.commit()
-    return loads(c.execute('select items_json from student_daily_plans where student_id=? and plan_date=?', (uid, d)).fetchone()[0], [])
+def _normalize_plan_data(raw, all_groups):
+    """Convert stored items_json (list or dict) into {'choice': [...], 'major': [...]}."""
+    if isinstance(raw, dict):
+        return {
+            'choice': [str(x) for x in raw.get('choice', []) if isinstance(x, str)],
+            'major': [str(x) for x in raw.get('major', []) if isinstance(x, str)],
+        }
+    if isinstance(raw, list):
+        data = {'choice': [], 'major': []}
+        for gid in raw:
+            g = _find(all_groups, gid)
+            cat = group_category(g) if g else 'choice'
+            data[cat].append(str(gid))
+        return data
+    return {'choice': [], 'major': []}
 
 
-def _activity_dates(c, uid, question_ids=None):
-    """Local dates of every independent practice submission (optionally limited to questions)."""
+def _student_wrong_activity_dates(c, uid, question_ids=None):
+    """Local dates of wrong-question redo submissions (including similar-question verifications)."""
     filt, args = '', ()
     if question_ids is not None:
         if not question_ids:
             return set()
         filt = ' and %s in (' + ','.join('?' for _ in question_ids) + ')'
         args = tuple(question_ids)
-    rows = c.execute('select a.submitted_at from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id where a.student_id=?'
-                     + (filt % 'w.question_id' if filt else ''), (uid, *args)).fetchall()
-    rows += c.execute('''select r.submitted_at from student_personal_redos r join student_personal_wrongs w on w.id=r.wrong_id
-        join student_bank_trials t on t.id=w.trial_id where r.student_id=?''' + (filt % 't.question_id' if filt else ''), (uid, *args)).fetchall()
-    if question_ids is None:
-        rows += c.execute('select submitted_at from student_bank_trials where student_id=? and submitted_at is not null', (uid,)).fetchall()
-    else:
-        try:
-            rows += c.execute('''select t.submitted_at from daily_similar_links l join student_bank_trials t on t.id=l.trial_id
-                where l.student_id=? and t.submitted_at is not null''' + filt % 'l.question_id', (uid, *args)).fetchall()
-        except sqlite3.OperationalError:
-            pass
+    rows = c.execute(
+        'select a.submitted_at from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id where a.student_id=?'
+        + (filt % 'w.question_id' if filt else ''),
+        (uid, *args),
+    ).fetchall()
+    rows += c.execute(
+        '''select r.submitted_at from student_personal_redos r join student_personal_wrongs w on w.id=r.wrong_id
+           join student_bank_trials t on t.id=w.trial_id where r.student_id=?'''
+        + (filt % 't.question_id' if filt else ''),
+        (uid, *args),
+    ).fetchall()
+    try:
+        rows += c.execute(
+            '''select t.submitted_at from daily_similar_links l join student_bank_trials t on t.id=l.trial_id
+               where l.student_id=? and t.outcome is not null and t.submitted_at is not null'''
+            + (filt % 'l.question_id' if filt else ''),
+            (uid, *args),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        pass
     return {learning.day(r[0]) for r in rows if r[0]}
 
 
+def _activity_dates(c, uid, question_ids=None):
+    """Local dates of every independent practice submission (optionally limited to questions)."""
+    dates = _student_wrong_activity_dates(c, uid, question_ids=question_ids)
+    if question_ids is None:
+        rows = c.execute(
+            'select submitted_at from student_bank_trials where student_id=? and submitted_at is not null',
+            (uid,),
+        ).fetchall()
+        dates.update(learning.day(r[0]) for r in rows if r[0])
+    return dates
+
+
+def _wrong_qids_by_date(c, uid):
+    """Map local date -> set of question_ids practiced on that date across all redo paths."""
+    by_date = {}
+    for qid, ts in c.execute(
+        'select w.question_id, a.submitted_at from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id where a.student_id=? and a.submitted_at is not null',
+        (uid,),
+    ):
+        d = learning.day(ts)
+        by_date.setdefault(d, set()).add(qid)
+    for qid, ts in c.execute(
+        '''select t.question_id, r.submitted_at from student_personal_redos r
+           join student_personal_wrongs w on w.id=r.wrong_id
+           join student_bank_trials t on t.id=w.trial_id
+           where r.student_id=? and r.submitted_at is not null''',
+        (uid,),
+    ):
+        d = learning.day(ts)
+        by_date.setdefault(d, set()).add(qid)
+    try:
+        for qid, ts in c.execute(
+            '''select l.question_id, t.submitted_at from daily_similar_links l
+               join student_bank_trials t on t.id=l.trial_id
+               where l.student_id=? and t.outcome is not null and t.submitted_at is not null''',
+            (uid,),
+        ):
+            d = learning.day(ts)
+            by_date.setdefault(d, set()).add(qid)
+    except sqlite3.OperationalError:
+        pass
+    return by_date
+
+
+def today_completions(c, uid, all_groups, target_date=None):
+    """Return completion summary across all redo entry points for target_date."""
+    target_date = target_date or today()
+    qids = _wrong_qids_by_date(c, uid).get(target_date, set())
+    done_ids = set()
+    done_choice = 0
+    done_major = 0
+    for g in all_groups:
+        if g.get('is_deleted'):
+            continue
+        if any(w['question_id'] in qids for w in g['members']):
+            done_ids.add(g['id'])
+            if group_category(g) == 'major':
+                done_major += 1
+            else:
+                done_choice += 1
+    return {
+        'done_ids': done_ids,
+        'done_choice': done_choice,
+        'done_major': done_major,
+        'total_done': len(done_ids),
+    }
+
+
+def daily_status(done_choice, done_major, avail_choice, avail_major, pol):
+    c_lim = pol['daily_choice_limit']
+    m_lim = pol['daily_major_limit']
+    if avail_choice == 0 and avail_major == 0 and done_choice == 0 and done_major == 0:
+        return 'no_due'
+    ratio = (done_choice / c_lim if c_lim else 0.0) + (done_major / m_lim if m_lim else 0.0)
+    if done_choice >= c_lim or done_major >= m_lim or ratio >= 1.0:
+        return 'met'
+    if avail_choice < c_lim and avail_major < m_lim and done_choice >= avail_choice and done_major >= avail_major:
+        return 'met'
+    if done_choice + done_major > 0:
+        return 'partial'
+    return 'none'
+
+
+def plan(repo, user, all_groups, due):
+    c, uid, d = repo.conn, user['id'], str(today())
+    pol = policy(c, user)
+    row = c.execute('select items_json from student_daily_plans where student_id=? and plan_date=?', (uid, d)).fetchone()
+    if row is not None:
+        data = _normalize_plan_data(loads(row[0], {}), all_groups)
+        active_by_id = {}
+        for g in all_groups:
+            if not g.get('is_deleted'):
+                for m in g['members']:
+                    active_by_id[m['id']] = g
+        done_map = today_completions(c, uid, all_groups)['done_ids']
+        changed = isinstance(loads(row[0], {}), list)
+        for cat in ('choice', 'major'):
+            cleaned = []
+            seen = set()
+            for gid in data[cat]:
+                g = active_by_id.get(gid)
+                if not g or g['id'] in seen:
+                    changed = True
+                    continue
+                if g.get('is_mastered') and g['id'] not in done_map:
+                    changed = True
+                    continue
+                seen.add(g['id'])
+                cleaned.append(gid)
+            data[cat] = cleaned
+        # Ensure any retry-priority items from missed attempts are surfaced at the top today.
+        planned_group_ids = {
+            active_by_id[gid]['id']
+            for cat in ('choice', 'major')
+            for gid in data[cat]
+            if gid in active_by_id
+        }
+        for g in due:
+            if _is_retry_priority(g) and g['id'] not in planned_group_ids:
+                cat = group_category(g)
+                data[cat].insert(0, g['id'])
+                planned_group_ids.add(g['id'])
+                changed = True
+        if changed:
+            c.execute(
+                'update student_daily_plans set items_json=?,updated_at=? where student_id=? and plan_date=?',
+                (dumps(data), learning.now(), uid, d),
+            )
+            c.commit()
+        return data
+
+    rates = _class_rates(c, user, due)
+    due_choice = [g for g in due if group_category(g) == 'choice']
+    due_major = [g for g in due if group_category(g) == 'major']
+    data = {
+        'choice': [g['id'] for g in pick(due_choice, rates, pol['daily_choice_limit'], today_date=today())],
+        'major': [g['id'] for g in pick(due_major, rates, pol['daily_major_limit'], today_date=today())],
+    }
+    now = learning.now()
+    c.execute('insert or ignore into student_daily_plans values(?,?,?,?,?)', (uid, d, dumps(data), now, now))
+    c.commit()
+    stored = c.execute('select items_json from student_daily_plans where student_id=? and plan_date=?', (uid, d)).fetchone()[0]
+    return _normalize_plan_data(loads(stored, {}), all_groups)
+
+
 def done_today(c, uid, g):
-    return today() in _activity_dates(c, uid, [w['question_id'] for w in g['members']])
+    return today() in _student_wrong_activity_dates(c, uid, [w['question_id'] for w in g['members']])
 
 
 def streak(c, uid):
@@ -195,21 +441,34 @@ def api(repo, user, action, p, groups, due):
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', key):
         raise InvalidRequest('缺少有效提交标识')
     if action == 'daily-more':
-        ids = plan(repo, user, groups, due)
+        pol = policy(c, user)
+        data = plan(repo, user, groups, due)
+        cat = str(p.get('category') or '').strip()
+        if cat not in ('choice', 'major'):
+            cat = 'major' if (not data['choice'] and due and any(group_category(g) == 'major' for g in due)) else 'choice'
+        ids = data[cat]
         current = [g for g in (_find(groups, i) for i in ids) if g]
-        if any(not done_today(c, uid, g) for g in current):
+        comp = today_completions(c, uid, groups)
+        if any(g['id'] not in comp['done_ids'] for g in current):
             return {'url': 'app?module=today'}
-        extra = [g['id'] for g in pick(due, _class_rates(c, user, due), size(c, user),
-                                      exclude={w['id'] for g in current for w in g['members']} | set(ids))]
+        existing_ids = {w['id'] for c_key in ('choice', 'major') for i in data[c_key] for g in (_find(groups, i),) if g for w in g['members']}
+        existing_ids.update(data['choice'])
+        existing_ids.update(data['major'])
+        pool = [g for g in due if group_category(g) == cat]
+        n = pol['daily_choice_limit'] if cat == 'choice' else pol['daily_major_limit']
+        extra = [g['id'] for g in pick(pool, _class_rates(c, user, pool), n, exclude=existing_ids)]
         if not extra:
             return {'url': 'app?module=today&empty=1'}
-        c.execute('update student_daily_plans set items_json=?,updated_at=? where student_id=? and plan_date=?',
-                  (dumps(ids + extra), learning.now(), uid, str(today())))
+        data[cat] = ids + extra
+        c.execute(
+            'update student_daily_plans set items_json=?,updated_at=? where student_id=? and plan_date=?',
+            (dumps(data), learning.now(), uid, str(today())),
+        )
         return {'url': 'app?module=today'}
     if action == 'daily-similar':
         g = _find(groups, str(p.get('wrong_id', '')))
         if not g:
-            raise StateConflict('错题不存在或已移出错题本')
+            raise StateConflict('错题不存在或已移出待复习队列')
         trial_key = 'similar-' + key
         old = c.execute('''select l.trial_id from daily_similar_links l join student_bank_trials t on t.id=l.trial_id
             where l.student_id=? and t.request_key=?''', (uid, trial_key)).fetchone()
@@ -238,56 +497,20 @@ def _title(c, g):
     return (row[0] + ' · ' if row else '') + number
 
 
-def render(repo, user, all_groups, due, params):
+def _render_task_items(c, items, rates):
     from .learning_views import form, hidden
-    c, uid = repo.conn, user['id']
-    value = lambda k: (params.get(k) or [''])[0]
-    ids = plan(repo, user, all_groups, due)
-    rates = _class_rates(c, user, [g for g in (_find(all_groups, i) for i in ids) if g])
-    items = []
-    for i in ids:
-        g = _find(all_groups, i)
-        if g and all(g is not item[0] for item in items):
-            items.append((g, done_today(c, uid, g)))
-    done = sum(1 for _, ok in items if ok)
-    counts = [w['progress']['count'] for g in all_groups for w in g['members']]
-    consolidated = sum(1 for n in counts if n >= 3)
-    reviewing = sum(1 for n in counts if 1 <= n < 3)
-    fresh = sum(1 for n in counts if n == 0)
-    days = streak(c, uid)
-    out = ['<section class="daily-tasks" aria-labelledby="daily-title">']
-    subtitle = ('今天安排 %s 题' % len(items)) if items else '今天没有到期的错题'
-    out.append('<header class="daily-head"><div><h2 id="daily-title">今日任务</h2><p class="daily-sub">%s</p></div>' % subtitle)
-    if items:
-        out.append('<div class="daily-progress" role="group" aria-label="今日进度"><strong>%s / %s</strong><span>已完成</span>'
-                   '<meter min="0" max="%s" value="%s">%s / %s</meter></div>' % (done, len(items), len(items), done, done, len(items)))
-    out.append('</header>')
-    if items:
-        out.append('<ul class="daily-stats"><li><strong>%s</strong><span>连续练习天数</span></li><li><strong>%s</strong><span>已巩固</span></li>'
-                   '<li><strong>%s</strong><span>复测中</span></li><li><strong>%s</strong><span>待首次订正</span></li></ul>' % (days, consolidated, reviewing, fresh))
-    if value('completed'):
-        out.append('<p class="daily-status" role="status">本轮练习已提交。</p>')
-    if value('empty'):
-        out.append('<p class="daily-status" role="status">当前关注范围内没有更多到期的错题了。</p>')
-    pending = [g for g, ok in items if not ok]
-    if pending:
-        rest = [g['id'] for g in pending[1:]]
-        out.append('<a class="daily-start-all" href="app?practice=%s&amp;queue=%s&amp;back=today">%s</a>' % (
-            quote(pending[0]['id']), quote(','.join(rest)), '开始今日任务' if not done else '继续今日任务'))
-    elif items:
-        out.append('<div class="daily-done"><p><strong>今天的任务已完成</strong>下次复测会按间隔安排。</p>')
-        if any(g['id'] not in ids for g in due):
-            out.append(form('daily-more', '<button type="submit">再来 %s 题</button>' % size(c, user)))
-        out.append('</div>')
-    else:
-        out.append('<p class="daily-empty">可以去<a href="app?module=bank">题库</a>试做新题，或在<a href="app?module=starmap">知识星图</a>里看看薄弱星区。</p>')
-    out.append('<ol class="daily-list">')
+    out = ['<ol class="daily-list">']
     for g, ok in items:
         top = max((w['progress']['count'] for w in g['members']), default=0)
+        target = max((w['progress'].get('target', 5) for w in g['members']), default=5)
+        is_retry = _is_retry_priority(g)
         if ok:
-            badge, reason = '今日已完成', '明天以后再按间隔复测'
+            badge, reason = '今日已完成', '明天以后再按间隔安排复测'
+        elif is_retry:
+            badge = '昨日错题重练 · 累计 %s / %s 次' % (top, target)
+            reason = '上次重做错题，今天再次加入任务巩固（保留之前做对次数）' if top > 0 else '上次重做没做对，今天再次加入任务重点巩固'
         elif top >= 1:
-            badge, reason = '间隔复测 · 第 %s / 3 次' % (top + 1), '上次做对了，今天到期再验证一次'
+            badge, reason = '间隔复测 · 第 %s / %s 次' % (top + 1, target), '之前已做对 %s 次，今天到期继续验证' % top
         else:
             badge = '首次订正'
             rate = _group_rate(g, rates)
@@ -324,14 +547,116 @@ def render(repo, user, all_groups, due, params):
             )
             + '</p>'
         ) if daily_tags else ''
+        cls = ' is-done' if ok else (' is-retry' if is_retry else '')
         out.append('<li class="daily-item%s"><div class="daily-item-main"><span class="daily-badge">%s</span><h3>%s</h3><p>%s</p>%s</div><div class="daily-actions">%s</div></li>' % (
-            ' is-done' if ok else '', esc(badge), esc(_title(c, g)), esc(reason),
-            tags_html, actions))
+            cls, esc(badge), esc(_title(c, g)), esc(reason), tags_html, actions))
     out.append('</ol>')
-    out.append('<details class="daily-rules"><summary>错题怎样才算"巩固"？</summary><ul>'
-               '<li>每道错题需要<strong>隔天以上</strong>独立做对 <strong>3 次</strong>（间隔约 1 天、3 天、7 天）才算巩固；中途做错就从头开始。</li>'
-               '<li>选择题由系统判对错；其他题型在纸上完成，查看答案后如实标注"做对了 / 做错了"。</li>'
-               '<li>原题订正过一次后，之后的复测可以换一道考查内容相似的题库题，做对同样计数。</li>'
-               '<li>今日任务优先安排到期的复测题，其次是同班多数同学做对、你却做错的题。</li></ul></details>')
+    return ''.join(out)
+
+
+def render(repo, user, all_groups, due, params):
+    from .learning_views import form, hidden
+    c, uid = repo.conn, user['id']
+    value = lambda k: (params.get(k) or [''])[0]
+    pol = policy(c, user)
+    c_lim, m_lim = pol['daily_choice_limit'], pol['daily_major_limit']
+    intervals_text = ' → '.join(str(x) for x in pol['intervals'])
+    target_count = pol['target_count']
+
+    active_groups = [g for g in all_groups if not g.get('is_deleted')]
+    data = plan(repo, user, active_groups, due)
+    comp = today_completions(c, uid, active_groups)
+    done_ids = comp['done_ids']
+
+    planned_groups = []
+    seen_groups = set()
+    choice_items = []
+    major_items = []
+    for cat, bucket in (('choice', choice_items), ('major', major_items)):
+        for gid in data[cat]:
+            g = _find(active_groups, gid)
+            if g and g['id'] not in seen_groups:
+                seen_groups.add(g['id'])
+                ok = g['id'] in done_ids
+                bucket.append((g, ok))
+                planned_groups.append((g, ok))
+
+    rates = _class_rates(c, user, [g for g, _ in planned_groups])
+    done_choice = comp['done_choice']
+    done_major = comp['done_major']
+    avail_choice = len({g['id'] for g in due if group_category(g) == 'choice'} | {g['id'] for g, ok in choice_items if ok})
+    avail_major = len({g['id'] for g in due if group_category(g) == 'major'} | {g['id'] for g, ok in major_items if ok})
+    status = daily_status(done_choice, done_major, avail_choice, avail_major, pol)
+
+    mastered_total = sum(1 for g in active_groups if g.get('is_mastered') or all(w['progress'].get('is_mastered') for w in g['members']))
+    reviewing = sum(1 for g in active_groups if not (g.get('is_mastered') or all(w['progress'].get('is_mastered') for w in g['members'])) and max((w['progress']['count'] for w in g['members']), default=0) >= 1)
+    fresh = sum(1 for g in active_groups if not (g.get('is_mastered') or all(w['progress'].get('is_mastered') for w in g['members'])) and max((w['progress']['count'] for w in g['members']), default=0) == 0)
+    days = streak(c, uid)
+
+    out = ['<section class="daily-tasks" aria-labelledby="daily-title">']
+    has_any = bool(planned_groups or comp['total_done'] > 0)
+    if has_any:
+        subtitle = '今日目标：完成 %s 道选择题，或 %s 道大题（实验/计算） · 错题本重做也自动计入' % (c_lim, m_lim)
+    else:
+        subtitle = '今天没有到期的错题'
+    out.append('<header class="daily-head"><div><h2 id="daily-title">今日任务</h2><p class="daily-sub">%s</p></div>' % esc(subtitle))
+    if has_any:
+        badge_text = '今日已达标' if status == 'met' else ('进行中' if status == 'partial' else '待开始')
+        out.append(
+            '<div class="daily-progress daily-progress-dual" role="group" aria-label="今日进度">'
+            '<span class="daily-goal-badge status-%s">%s</span>'
+            '<div class="daily-progress-tracks">'
+            '<div><small>选择题</small><strong>%s / %s</strong><meter min="0" max="%s" value="%s">%s / %s</meter></div>'
+            '<div><small>大题（实验/计算）</small><strong>%s / %s</strong><meter min="0" max="%s" value="%s">%s / %s</meter></div>'
+            '</div></div>'
+            % (
+                esc(status), esc(badge_text),
+                done_choice, c_lim, c_lim, min(done_choice, c_lim), done_choice, c_lim,
+                done_major, m_lim, m_lim, min(done_major, m_lim), done_major, m_lim,
+            )
+        )
+    out.append('</header>')
+    if has_any:
+        out.append('<ul class="daily-stats"><li><strong>%s</strong><span>连续练习天数</span></li><li><strong>%s</strong><span>已掌握错题</span></li>'
+                   '<li><strong>%s</strong><span>复测进行中</span></li><li><strong>%s</strong><span>待首次订正</span></li></ul>' % (days, mastered_total, reviewing, fresh))
+    if value('completed'):
+        out.append('<p class="daily-status" role="status">本轮练习已提交。</p>')
+    if value('empty'):
+        out.append('<p class="daily-status" role="status">当前关注范围内没有更多到期的错题了。</p>')
+
+    pending = [g for g, ok in planned_groups if not ok]
+    done_in_plan = sum(1 for _, ok in planned_groups if ok)
+    if status == 'met':
+        out.append('<div class="daily-done"><p><strong>今天的目标已达标！</strong>%s</p><div class="daily-more-actions">' % (
+            '还可继续完成其余待练题或加练一组。' if pending else '今天的任务已全部完成，下次复测会按间隔安排。'
+        ))
+        planned_ids = {g['id'] for g, _ in planned_groups}
+        if any(g['id'] not in planned_ids and group_category(g) == 'choice' for g in due) and not any(not ok for _, ok in choice_items):
+            out.append(form('daily-more', hidden('category', 'choice') + '<button type="submit">再来 %s 道选择题</button>' % c_lim))
+        if any(g['id'] not in planned_ids and group_category(g) == 'major' for g in due) and not any(not ok for _, ok in major_items):
+            out.append(form('daily-more', hidden('category', 'major') + '<button type="submit" class="secondary">再来 %s 道大题</button>' % m_lim))
+        out.append('</div></div>')
+    if pending:
+        rest = [g['id'] for g in pending[1:]]
+        out.append('<a class="daily-start-all" href="app?practice=%s&amp;queue=%s&amp;back=today">%s</a>' % (
+            quote(pending[0]['id']), quote(','.join(rest)), '开始今日任务' if not done_in_plan else '继续今日任务'))
+    elif not has_any:
+        out.append('<p class="daily-empty">可以去<a href="app?module=bank">题库</a>试做新题，或在<a href="app?module=starmap">知识星图</a>里看看薄弱星区。</p>')
+
+    if choice_items:
+        out.append('<section class="daily-bucket"><h3>选择题巩固（每日建议 %s 题）</h3>%s</section>' % (c_lim, _render_task_items(c, choice_items, rates)))
+    if major_items:
+        out.append('<section class="daily-bucket"><h3>实验 / 计算大题（每日建议 %s 题）</h3>%s</section>' % (m_lim, _render_task_items(c, major_items, rates)))
+
+    reset_desc = '中途做错会重置进度从头开始。' if pol['reset_on_wrong'] else '中途做错<strong>不清空前面已累计的正确次数</strong>，并会在第二天优先将该题再次加入当天错题。'
+    out.append(
+        '<details class="daily-rules"><summary>错题怎样才算“已掌握”？</summary><ul>'
+        '<li>每日目标：完成 <strong>%s 道选择题</strong>，或者 <strong>%s 道大题（实验/计算）</strong>即算今日达标；从今日任务或错题本自行筛选重做均自动计入。</li>'
+        '<li>自动掌握规则：同一道错题需隔天以上独立做对累计 <strong>%s 次</strong>（间隔 <strong>%s</strong> 天），累计达标自动标记为已掌握；也可以在错题本中手动标记「本题我已掌握，不需要再复习」。</li>'
+        '<li>%s</li>'
+        '<li>选择题由系统判对错；实验、填空与计算大题在纸上完成后，查看参考答案（或对照讲评）如实标注「我做对了 / 我做错了」。</li>'
+        '<li>原题订正过一次后，后续复测可换一道考查内容相似的题库题，做对同样计数。</li>'
+        '</ul></details>' % (c_lim, m_lim, target_count, esc(intervals_text), reset_desc)
+    )
     out.append('</section>')
     return ''.join(out)

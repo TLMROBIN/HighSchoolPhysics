@@ -102,20 +102,56 @@
   drawer.addEventListener('keydown',e=>{if(e.key==='Escape'&&drawer.open){e.preventDefault();close();}if(e.key==='Tab'&&drawer.open&&compactFilters.matches){const nodes=[summary,...drawer.querySelectorAll('input,select,button,a,details>summary')].filter(n=>n.getClientRects().length&&!n.disabled);const first=nodes[0],last=nodes.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}});
   compactFilters.addEventListener('change',()=>{if(compactFilters.matches)close();else sync();});sync();
  });
+ const showConfirmDialog=({title,body,confirmText='确认',danger=false})=>new Promise(resolve=>{
+  if(typeof HTMLDialogElement==='undefined'||!HTMLDialogElement.prototype.showModal){
+   resolve(confirm(`${title}\n\n${body}`));return;
+  }
+  const dlg=document.createElement('dialog');
+  dlg.className='student-confirm-dialog';
+  dlg.innerHTML=`<form method="dialog" class="student-confirm-body"><h3>${escHtml(title)}</h3><p>${escHtml(body)}</p><div class="student-confirm-actions"><button type="button" class="secondary" data-confirm-cancel>取消</button><button type="submit" class="${danger?'wrong-action-delete':'wrong-action-mastered-confirm'}">${escHtml(confirmText)}</button></div></form>`;
+  const done=ok=>{dlg.close();dlg.remove();resolve(ok);};
+  dlg.querySelector('[data-confirm-cancel]').addEventListener('click',()=>done(false));
+  dlg.querySelector('form').addEventListener('submit',e=>{e.preventDefault();done(true);});
+  dlg.addEventListener('cancel',e=>{e.preventDefault();done(false);});
+  dlg.addEventListener('click',e=>{if(e.target===dlg)done(false);});
+  document.body.append(dlg);
+  dlg.showModal();
+ });
  const bindLearningForms=scope=>{
   scope.querySelectorAll('.learning-form').forEach(f=>{
    if(f.dataset.studentBound==='1')return;
-   const action=f.dataset.action;if(!['bank-start','bank-add-wrong','student-preferences','wrong-mastered','daily-similar','daily-more'].includes(action))return;
+   const action=f.dataset.action;if(!['bank-start','bank-add-wrong','student-preferences','wrong-mastered','wrong-unmaster','wrong-delete','wrong-restore','daily-similar','daily-more'].includes(action))return;
    f.dataset.studentBound='1';
    const requestKey=key();f.addEventListener('submit',async e=>{
-    e.preventDefault();e.stopImmediatePropagation();if(action==='wrong-mastered'&&!confirm('确认已掌握这道题？确认后整道题将移出错题本，不再提示复习。首次作答和重做记录会保留。'))return;const status=f.querySelector('[role=status]'),button=f.querySelector('button[type=submit],button:not([type])');button.disabled=true;status.textContent='正在保存…';
+    e.preventDefault();e.stopImmediatePropagation();
+    if(action==='wrong-mastered'){
+     const ok=await showConfirmDialog({
+      title:'确认标记为已掌握？',
+      body:'确认后本题将不再进入每日复习计划，并移入「已掌握」分类统计（可在「已掌握」列表中查看或恢复）。原考试与重做记录会保留。',
+      confirmText:'确认已掌握',
+      danger:false,
+     });
+     if(!ok)return;
+    }else if(action==='wrong-delete'){
+     const ok=await showConfirmDialog({
+      title:'确认删除这道错题？',
+      body:'删除后本题将不再出现在错题本与每日复习任务中，也不计入已掌握/待掌握统计（原考试记录会保留，可在「已删除错题」中恢复）。',
+      confirmText:'确认删除',
+      danger:true,
+     });
+     if(!ok)return;
+    }
+    const status=f.querySelector('[role=status]'),button=f.querySelector('button[type=submit],button:not([type])');button.disabled=true;status.textContent='正在保存…';
     try{
-     const d=await request(action,{...payload(f),request_key:requestKey,...(action==='wrong-mastered'?{confirmed:true}:{})});
-     if(action==='wrong-mastered'&&wrongResults&&typeof reloadWrongAfterMastered==='function'){
-      await reloadWrongAfterMastered();
-     }else if(action==='wrong-mastered'&&wrongFilters){
+     const confirmed=(action==='wrong-mastered'||action==='wrong-delete')?{confirmed:true}:{};
+     const d=await request(action,{...payload(f),request_key:requestKey,...confirmed});
+     const isWrongAction=['wrong-mastered','wrong-unmaster','wrong-delete','wrong-restore'].includes(action);
+     if(isWrongAction&&wrongResults&&typeof reloadWrongAfterAction==='function'){
+      await reloadWrongAfterAction(action);
+     }else if(isWrongAction&&wrongFilters){
       const url=new URL(location.href);
-      url.searchParams.set('mastered','1');
+      const flag={ 'wrong-mastered':'mastered','wrong-unmaster':'unmastered','wrong-delete':'deleted','wrong-restore':'restored' }[action];
+      if(flag)url.searchParams.set(flag,'1');
       if(url.href===location.href)location.reload();
       else location.replace(url.href);
      }else location.assign(d.url||'app');
@@ -124,7 +160,7 @@
    });
   });
  };
- let reloadWrongAfterMastered=null;
+ let reloadWrongAfterAction=null;
  if(wrongFilters){
   const storageKey='hsp-wrong-filters:'+location.pathname+':'+wrongFilters.dataset.rememberWrongFilters;
   const fields=['search','knowledge','ability','literacy','cause','weak_knowledge','type','level'];
@@ -143,6 +179,9 @@
      wrongFilters.elements[field].value=val;
     }
    }
+   if(wrongFilters.elements.view){
+    wrongFilters.elements.view.value=u.searchParams.get('view')||'unmastered';
+   }
   };
   const saveWrongFilters=()=>{
    const selected=new URLSearchParams();
@@ -151,6 +190,8 @@
     const val=String(formData.get(field)||'').trim();
     if(val)selected.set(field,val);
    }
+   const viewVal=String(formData.get('view')||'unmastered').trim();
+   if(viewVal==='mastered'||viewVal==='all')selected.set('view',viewVal);
    try{
     const encoded=selected.toString();
     if(encoded)localStorage.setItem(storageKey,encoded);
@@ -160,10 +201,11 @@
   if(wrongResults){
    let currentPage=Number(wrongResults.dataset.page)||1;
    let currentPageSize=Number(wrongResults.dataset.pageSize)||10;
+   let currentView=wrongResults.dataset.view||wrongFilters.elements.view?.value||'unmastered';
    let wrongController=null;
    let wrongRequestSeq=0;
    let searchTimer=null;
-   const loadWrongPage=async(targetPage,{pushHistory=true,scrollTop=false,showMastered=false,pageSize=currentPageSize}={})=>{
+   const loadWrongPage=async(targetPage,{pushHistory=true,scrollTop=false,statusFlag='',pageSize=currentPageSize,view=currentView,save=false,reset=false}={})=>{
     if(wrongController)wrongController.abort();
     const controller=new AbortController();
     wrongController=controller;
@@ -171,15 +213,20 @@
     const q=new URLSearchParams();
     q.set('module','wrong');
     q.set('filters','1');
+    if(save)q.set('save','1');
+    if(reset)q.set('reset','1');
     const formData=new FormData(wrongFilters);
-    for(const field of fields){
-     const val=String(formData.get(field)||'').trim();
-     if(val)q.set(field,val);
+    if(!reset){
+     for(const field of fields){
+      const val=String(formData.get(field)||'').trim();
+      if(val)q.set(field,val);
+     }
     }
+    if(view&&view!=='unmastered')q.set('view',view);
     if(targetPage>1)q.set('page',String(targetPage));
     if(pageSize!==10)q.set('page_size',String(pageSize));
-    if(showMastered)q.set('mastered','1');
-    saveWrongFilters();
+    if(statusFlag)q.set(statusFlag,'1');
+    if(!reset)saveWrongFilters();
     wrongResults.setAttribute('aria-busy','true');
     wrongResults.classList.add('is-loading');
     try{
@@ -191,11 +238,22 @@
      wrongResults.innerHTML=res.html;
      currentPage=res.page;
      currentPageSize=res.page_size;
+     currentView=res.view||'unmastered';
      wrongResults.dataset.page=String(res.page);
      wrongResults.dataset.pageSize=String(res.page_size);
      wrongResults.dataset.totalPages=String(res.total_pages);
-     const dueStrong=document.querySelector('.student-review-count strong');
-     if(dueStrong&&res.due_count!==undefined)dueStrong.textContent=String(res.due_count);
+     wrongResults.dataset.view=currentView;
+     if(wrongFilters.elements.view)wrongFilters.elements.view.value=currentView;
+     const trashCount=document.querySelector('[data-wrong-deleted-count]');
+     if(trashCount&&res.deleted_total!==undefined)trashCount.textContent=String(res.deleted_total);
+     const trashLink=document.querySelector('.student-wrong-trash-link');
+     if(trashLink)trashLink.classList.toggle('is-active',currentView==='deleted');
+     const badgeEl=document.querySelector('.student-review-count');
+     if(badgeEl&&res.today_badge_html){
+      const tmp=document.createElement('div');
+      tmp.innerHTML=res.today_badge_html;
+      if(tmp.firstElementChild)badgeEl.replaceWith(tmp.firstElementChild);
+     }
      bindLearningForms(wrongResults);
      window.HSPRenderQuestionMath?.(wrongResults);
      const nextUrl=new URL(location.href);
@@ -206,13 +264,15 @@
       if(val)nextUrl.searchParams.set(field,val);
       else nextUrl.searchParams.delete(field);
      }
+     if(currentView&&currentView!=='unmastered')nextUrl.searchParams.set('view',currentView);
+     else nextUrl.searchParams.delete('view');
      if(res.page>1)nextUrl.searchParams.set('page',String(res.page));
      else nextUrl.searchParams.delete('page');
      if(res.page_size!==10)nextUrl.searchParams.set('page_size',String(res.page_size));
      else nextUrl.searchParams.delete('page_size');
-     nextUrl.searchParams.delete('mastered');
-     if(pushHistory&&nextUrl.href!==location.href)history.pushState({wrongPage:res.page},'',nextUrl.toString());
-     else if(!pushHistory&&nextUrl.href!==location.href)history.replaceState({wrongPage:res.page},'',nextUrl.toString());
+     ['mastered','unmastered','deleted','restored','save','reset'].forEach(k=>nextUrl.searchParams.delete(k));
+     if(pushHistory&&nextUrl.href!==location.href)history.pushState({wrongPage:res.page,wrongView:currentView},'',nextUrl.toString());
+     else if(!pushHistory&&nextUrl.href!==location.href)history.replaceState({wrongPage:res.page,wrongView:currentView},'',nextUrl.toString());
      if(scrollTop)wrongResults.scrollIntoView({block:'start'});
     }catch(err){
      if(err.name==='AbortError'||seq!==wrongRequestSeq)return;
@@ -224,43 +284,38 @@
      if(wrongController===controller)wrongController=null;
     }
    };
-   reloadWrongAfterMastered=()=>loadWrongPage(currentPage,{pushHistory:false,showMastered:true});
-   const url=new URL(location.href);
-   if(url.searchParams.has('filters')||fields.some(f=>url.searchParams.has(f))||url.searchParams.has('page')||url.searchParams.has('page_size')){
-    saveWrongFilters();
-   }else{
-    try{
-     const saved=new URLSearchParams(localStorage.getItem(storageKey)||'');
-     let hasSaved=false;
-     for(const field of fields){
-      const value=saved.get(field);
-      if(value){url.searchParams.set(field,value);hasSaved=true;}
-     }
-     if(hasSaved){
-      url.searchParams.set('filters','1');
-      syncFormFromUrl(url);
-      history.replaceState({wrongPage:1},'',url.toString());
-      loadWrongPage(1,{pushHistory:false});
-     }
-    }catch{}
-   }
+   reloadWrongAfterAction=action=>{
+    const statusFlag={'wrong-mastered':'mastered','wrong-unmaster':'unmastered','wrong-delete':'deleted','wrong-restore':'restored'}[action]||'';
+    return loadWrongPage(currentPage,{pushHistory:false,statusFlag,view:currentView});
+   };
+   saveWrongFilters();
    wrongFilters.addEventListener('submit',e=>{
     e.preventDefault();
     clearTimeout(searchTimer);
     if(compactFilters.matches){const d=wrongFilters.closest('.student-filter-drawer');if(d)d.open=false;}
-    loadWrongPage(1,{scrollTop:true});
+    loadWrongPage(1,{scrollTop:true,save:true});
    });
    wrongFilters.addEventListener('change',e=>{
     if(!e.target.matches('select,input[type="radio"]'))return;
     clearTimeout(searchTimer);
-    loadWrongPage(1,{scrollTop:false});
+    loadWrongPage(1,{scrollTop:false,save:true});
    });
    wrongFilters.addEventListener('input',e=>{
     if(!e.target.matches('input[type="search"]'))return;
     clearTimeout(searchTimer);
-    searchTimer=setTimeout(()=>loadWrongPage(1,{scrollTop:false}),300);
+    searchTimer=setTimeout(()=>loadWrongPage(1,{scrollTop:false,save:true}),300);
    });
    document.addEventListener('click',e=>{
+    const viewLink=e.target.closest('[data-wrong-view]');
+    if(viewLink&&!e.metaKey&&!e.ctrlKey&&!e.shiftKey&&!e.altKey){
+     e.preventDefault();
+     clearTimeout(searchTimer);
+     const nextView=viewLink.dataset.wrongView||'unmastered';
+     if(wrongFilters.elements.view)wrongFilters.elements.view.value=nextView;
+     if(compactFilters.matches){const d=wrongFilters.closest('.student-filter-drawer');if(d)d.open=false;}
+     loadWrongPage(1,{scrollTop:true,view:nextView,save:nextView!=='deleted'});
+     return;
+    }
     const reset=e.target.closest('[data-wrong-reset]');
     if(!reset||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
     e.preventDefault();
@@ -272,9 +327,11 @@
       wrongFilters.elements[field].value='';
      }
     }
+    currentView='unmastered';
+    if(wrongFilters.elements.view)wrongFilters.elements.view.value='unmastered';
     try{localStorage.removeItem(storageKey);}catch{}
     if(compactFilters.matches){const d=wrongFilters.closest('.student-filter-drawer');if(d)d.open=false;}
-    loadWrongPage(1,{scrollTop:true});
+    loadWrongPage(1,{scrollTop:true,view:'unmastered',save:true,reset:true});
    });
    wrongResults.addEventListener('click',e=>{
     const link=e.target.closest('a[data-wrong-page]');
@@ -287,7 +344,7 @@
     const sel=e.target.closest('[data-wrong-page-size]');
     if(!sel)return;
     const nextSize=Number(sel.value)||10;
-    loadWrongPage(1,{pageSize:nextSize,scrollTop:true});
+    loadWrongPage(1,{pageSize:nextSize,scrollTop:true,save:true});
    });
    window.addEventListener('popstate',()=>{
     const u=new URL(location.href);
@@ -295,18 +352,11 @@
     syncFormFromUrl(u);
     const targetPage=Math.max(1,Number(u.searchParams.get('page')||'1'));
     const targetSize=Number(u.searchParams.get('page_size')||'10')||10;
-    loadWrongPage(targetPage,{pushHistory:false,pageSize:targetSize});
+    const targetView=u.searchParams.get('view')||'unmastered';
+    loadWrongPage(targetPage,{pushHistory:false,pageSize:targetSize,view:targetView});
    });
   }else{
-   const url=new URL(location.href);
-   if(url.searchParams.has('filters')||fields.some(field=>url.searchParams.has(field)))saveWrongFilters();
-   else{
-    try{
-     const saved=new URLSearchParams(localStorage.getItem(storageKey)||'');
-     for(const field of fields){const value=saved.get(field);if(value)url.searchParams.set(field,value);}
-     if(url.href!==location.href)location.replace(url.href);
-    }catch{}
-   }
+   saveWrongFilters();
   }
  }
  bindLearningForms(document.querySelector('.student-workspace')||document);
@@ -467,6 +517,7 @@
    try{
     const d=await request(f.dataset.action,p);sessionStorage.removeItem(draft);status.textContent=labels[d.outcome]||'已保存';if(d.parts)status.textContent+=' · '+d.parts.map(part=>part.label+'：'+labels[part.outcome]).join('；');
     if(p.self_outcome)status.textContent+=' · 学生自评';
+    if(d.progress_message)status.textContent+=' · '+d.progress_message;
     f.querySelectorAll('input,select,button').forEach(input=>input.disabled=true);
     const article=f.closest('.student-practice'),next=article.querySelector('.practice-next');next.hidden=false;next.textContent=f.dataset.next.includes('module=today')?(f.dataset.next.includes('completed=1')||f.dataset.action==='bank-submit'?'返回今日任务':'下一题'):f.dataset.action==='bank-submit'?'返回题库':(f.dataset.next.includes('completed=1')?'完成本轮复习':'下一题');
     if(f.dataset.action==='bank-submit'&&['wrong','blank'].includes(d.outcome)){
@@ -478,11 +529,30 @@
    }catch(err){status.textContent=err.message;buttons.forEach(b=>b.disabled=false);}
   });
  });
+ const unlockSelfControls=(article,markPaperChecked=false)=>{
+  const self=article.querySelector('[data-self-controls],[data-group-controls]');
+  if(self)self.hidden=false;
+  const paperInput=article.querySelector('input[name="paper_checked"]');
+  if(paperInput&&markPaperChecked)paperInput.value='1';
+ };
+ document.querySelectorAll('[data-paper-checked]').forEach(button=>button.addEventListener('click',()=>{
+  const article=button.closest('.student-practice');
+  if(!article)return;
+  unlockSelfControls(article,true);
+  button.disabled=true;
+  button.textContent='已确认对照纸质答案/讲评';
+  const status=article.querySelector('.student-practice-form [role=status]');
+  if(status&&!status.textContent)status.textContent='请在下方如实标注本次做对了还是做错了。';
+ }));
  document.querySelectorAll('[data-student-solution]').forEach(button=>button.addEventListener('click',async()=>{
   const article=button.closest('.student-practice'),out=article.querySelector('.solution-output');button.disabled=true;out.textContent='正在加载答案…';
   try{const action=button.dataset.studentSolution,p=action==='bank-solution'?{trial_id:button.dataset.id}:{wrong_id:button.dataset.id};const d=await request(action,p);
-   if(d.solution_html){out.innerHTML=d.solution_html;window.HSPRenderQuestionMath?.(out);}else out.textContent='参考答案：'+(Array.isArray(d.answer)?d.answer.join('、'):String(d.answer||'尚未导入'))+'；解析：'+(d.analysis||'尚未导入');
-   const self=article.querySelector('[data-self-controls],[data-group-controls]');if(self){self.hidden=!(d.can_self_report??d.solution_available??Boolean(d.solution_html||d.answer));}
+   const hasOnline=Boolean(d.can_self_report??d.solution_available??(d.solution_html||d.answer));
+   if(d.solution_html){out.innerHTML=d.solution_html;window.HSPRenderQuestionMath?.(out);}
+   else if(d.answer||d.analysis){out.textContent='参考答案：'+(Array.isArray(d.answer)?d.answer.join('、'):String(d.answer||'尚未导入'))+'；解析：'+(d.analysis||'尚未导入');}
+   else{out.textContent='本题暂未导入线上参考答案与解析，请对照纸质答案或课堂讲评，在下方如实选择本次结果。';}
+   unlockSelfControls(article,!hasOnline);
+   const paperBtn=article.querySelector('[data-paper-checked]');if(paperBtn)paperBtn.hidden=true;
    button.textContent='答案与解析已显示';
   }catch(err){out.textContent=err.message;button.disabled=false;}
  }));

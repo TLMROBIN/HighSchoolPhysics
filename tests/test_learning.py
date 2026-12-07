@@ -33,7 +33,23 @@ class LearningTests(unittest.TestCase):
   self.assertEqual(learning.progress(self.c,self.w,date(2026,1,4))['count'],1)
   add(4,'2026-01-05','correct');add(5,'2026-01-12','correct')
   self.assertEqual(learning.progress(self.c,self.w,date(2026,1,12))['count'],3)
-  add(6,'2026-01-13','wrong');p=learning.progress(self.c,self.w,date(2026,1,13));self.assertEqual(p['count'],0);self.assertEqual(p['due'],'2026-01-14')
+  # Default policy keeps accumulated correct count on wrong and schedules next-day retry priority.
+  add(6,'2026-01-13','wrong')
+  p=learning.progress(self.c,self.w,date(2026,1,13))
+  self.assertEqual(p['count'],3)
+  self.assertEqual(p['due'],'2026-01-14')
+  p_next=learning.progress(self.c,self.w,date(2026,1,14))
+  self.assertTrue(p_next['retry_priority'])
+  # When reset_on_wrong is explicitly enabled, a wrong attempt clears count back to 0.
+  p_reset=learning.progress(self.c,self.w,date(2026,1,13),policy={'intervals':[1,3,7,14,30],'reset_on_wrong':True})
+  self.assertEqual(p_reset['count'],0)
+  self.assertEqual(p_reset['due'],'2026-01-14')
+  # Completing the remaining 2 spaced intervals (14d -> 30d -> +30d) reaches 5-pass auto mastery.
+  add(7,'2026-01-14','correct');add(8,'2026-01-28','correct');add(9,'2026-02-27','correct')
+  p_done=learning.progress(self.c,self.w,date(2026,2,27))
+  self.assertEqual(p_done['count'],5)
+  self.assertTrue(p_done['auto_mastered'])
+  self.assertTrue(p_done['is_mastered'])
  def test_pending_review_replays_submission_time(self):
   self.c.execute("update student_responses set created_at='2026-01-01T00:00:00+00:00'")
   self.c.execute('insert into redo_attempts(id,school_id,wrong_question_id,student_id,outcome,purpose,submitted_at) values(?,?,?,?,?,?,?)',('pending',self.w['school_id'],self.w['id'],self.w['student_id'],'pending','verify','2026-01-02T00:00:00+00:00'));self.c.commit()
@@ -196,7 +212,7 @@ class LearningTests(unittest.TestCase):
   self.c.execute("update student_responses set created_at='2026-01-01T00:00:00+00:00'")
   self.c.execute("update users set display_name=? where id=?",('</script><script>alert(1)</script>',self.w['student_id']))
   self.c.execute('update question_version_snapshots set tag_snapshot_json=? where id=(select snapshot_id from student_responses where id=?)',(json.dumps([dict(tag_type='knowledge',tag_id='test-progress-tag',name='测试知识点')]),self.w['response_id']))
-  for attempt_id,day in [('stage-one','2026-01-02'),('stage-two','2026-01-05'),('stage-three','2026-01-12')]:
+  for attempt_id,day in [('stage-one','2026-01-02'),('stage-two','2026-01-05'),('stage-three','2026-01-12'),('stage-four','2026-01-26'),('stage-five','2026-02-25')]:
    self.c.execute('insert into redo_attempts(id,school_id,wrong_question_id,student_id,outcome,purpose,submitted_at) values(?,?,?,?,?,?,?)',(attempt_id,self.w['school_id'],self.w['id'],self.w['student_id'],'correct','verify',day+'T00:00:00+00:00'))
   self.c.commit()
   evidence=learning_views._teacher_learning_evidence(self.repo,self.repo.assessment_overview(self.admin['id']))
@@ -205,14 +221,14 @@ class LearningTests(unittest.TestCase):
   student=next(s for s in records if s['id']==self.w['student_id'])
   self.assertEqual(student['stages'][3],1)
   self.assertEqual(student['consolidated'],1)
-  self.assertTrue(any(t['verify']==3 and t['verified']==3 for t in student['topics']))
-  self.c.execute('insert into redo_attempts(id,school_id,wrong_question_id,student_id,outcome,purpose,submitted_at) values(?,?,?,?,?,?,?)',('needs-review',self.w['school_id'],self.w['id'],self.w['student_id'],'pending','verify','2026-01-20T00:00:00+00:00'))
+  self.assertTrue(any(t['verify']==5 and t['verified']==5 for t in student['topics']))
+  self.c.execute('insert into redo_attempts(id,school_id,wrong_question_id,student_id,outcome,purpose,submitted_at) values(?,?,?,?,?,?,?)',('needs-review',self.w['school_id'],self.w['id'],self.w['student_id'],'pending','verify','2026-03-01T00:00:00+00:00'))
   self.c.commit()
   evidence=learning_views._teacher_learning_evidence(self.repo,self.repo.assessment_overview(self.admin['id']))
   records=json.loads(re.search(r'data-review-data>(.*?)</script>',evidence,re.S).group(1))
   student=next(s for s in records if s['id']==self.w['student_id'])
   self.assertEqual(student['pending'],1)
-  self.assertTrue(all(t['verify']==3 for t in student['topics'] if t['pending']))
+  self.assertTrue(all(t['verify']==5 for t in student['topics'] if t['pending']))
  def test_http_active_mode_blocks_grades_and_serves_outcomes(self):
   import tempfile,sqlite3
   from pathlib import Path

@@ -55,7 +55,7 @@ class DailyTaskTests(unittest.TestCase):
         self.assertIn('back=today', page)
         self.assertIn('同班', page)
         row = self.c.execute('select items_json from student_daily_plans where student_id=?', (self.user['id'],)).fetchone()
-        self.assertEqual(['wq-assess-week-1-stu-1001-q-newton-1'], json.loads(row[0]))
+        self.assertEqual({'choice': ['wq-assess-week-1-stu-1001-q-newton-1'], 'major': []}, json.loads(row[0]))
         learning_views.student(self.repo, self.user, {})
         self.assertEqual(1, self.c.execute('select count(*) from student_daily_plans where student_id=?', (self.user['id'],)).fetchone()[0])
         # Plans never touch first-attempt evidence.
@@ -83,10 +83,28 @@ class DailyTaskTests(unittest.TestCase):
         self.assertNotIn('0 / 0', page)
 
     def test_daily_size_uses_class_setting_and_defaults_to_three(self):
-        self.assertEqual(3, daily.size(self.c, self.user))
-        learning.api(self.repo, dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone()),
-                     'settings', dict(class_id=self.user['class_id'], daily_limit='5'))
+        pol = learning.class_policy(self.c, self.user['class_id'])
         self.assertEqual(5, daily.size(self.c, self.user))
+        self.assertEqual(1, pol['daily_major_limit'])
+        self.assertEqual([1, 3, 7, 14, 30], pol['intervals'])
+        self.assertFalse(pol['reset_on_wrong'])
+        learning.api(
+            self.repo,
+            dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone()),
+            'settings',
+            dict(
+                class_id=self.user['class_id'],
+                daily_choice_limit='8',
+                daily_major_limit='2',
+                review_intervals='1,2,5',
+                reset_on_wrong='1',
+            ),
+        )
+        updated = learning.class_policy(self.c, self.user['class_id'])
+        self.assertEqual(8, daily.size(self.c, self.user))
+        self.assertEqual(2, updated['daily_major_limit'])
+        self.assertEqual([1, 2, 5], updated['intervals'])
+        self.assertTrue(updated['reset_on_wrong'])
 
     def test_pick_puts_due_spaced_reviews_first_then_easiest_points(self):
         def group(gid, count, rate_key, created):
@@ -132,6 +150,14 @@ class DailyTaskTests(unittest.TestCase):
         self.redo_correct(3)
         tid = student_learning.api(self.repo, self.other, 'daily-similar', dict(wrong_id=self.wid, request_key='sim2'))['url'].split('trial=')[1].split('&')[0]
         student_learning.api(self.repo, self.other, 'bank-submit', dict(trial_id=tid, answer='A'))
+        # Default policy preserves prior correct count and marks next-day retry priority.
+        self.assertEqual(1, self.progress()['count'])
+        tomorrow = learning.datetime.now(learning.TZ).date() + learning.timedelta(days=1)
+        p_tomorrow = learning.progress(self.c, dict(self.c.execute('select * from wrong_questions where id=?', (self.wid,)).fetchone()), today=tomorrow)
+        self.assertTrue(p_tomorrow['retry_priority'])
+        # If teacher turns reset_on_wrong=1, wrong attempt resets progress back to 0.
+        teacher = dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone())
+        learning.api(self.repo, teacher, 'settings', dict(class_id=self.other['class_id'], daily_choice_limit='5', daily_major_limit='1', review_intervals='1,3,7,14,30', reset_on_wrong='1'))
         self.assertEqual(0, self.progress()['count'])
 
     def test_similar_unavailable_without_matching_bank_question(self):
@@ -151,7 +177,8 @@ class DailyTaskTests(unittest.TestCase):
         learning.api(self.repo, self.other, 'solution', dict(wrong_id=self.wid))
         learning.submit(self.repo, self.other['id'], dict(wrong_id=self.wid, unified='1', self_outcome='correct', request_key='today-redo'))
         page = learning_views.student(self.repo, self.other, {})
-        self.assertIn('今天的任务已完成', page)
+        self.assertIn('今天的目标已达标！', page)
+        self.assertIn('今天的任务已全部完成', page)
         self.assertIn('今日已完成', page)
         self.assertEqual('app?module=today&empty=1', student_learning.api(self.repo, self.other, 'daily-more', dict(request_key='more2'))['url'])
 
@@ -171,6 +198,94 @@ class DailyTaskTests(unittest.TestCase):
         self.assertIn('class="daily-tags"', page)
         self.assertIn('app?module=bank&amp;knowledge=kn-pep2019-r1-c02', page)
         self.assertIn('app?module=bank&amp;ability=ab-model-construction', page)
+
+    def test_dual_track_daily_target_choice_or_major_cross_entry_shortage_and_retry(self):
+        teacher = dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone())
+        # Add 6 choice wrongs + 1 solution (major) wrong for stu-1002 in a newly published assessment.
+        q_major = self.repo.create_question(teacher['id'], '牛顿第二定律计算大题', {}, {'answer': '4 m/s^2'}, '解析', 'structured', '动力学', '高三', '', 'medium')['id']
+        self.repo.confirm_question_tags(teacher['id'], q_major, knowledge_node_ids=['kn-pep2019-r1-c02'], ability_tag_ids=['ab-calculation'], literacy_tag_ids=[])
+        q_choices = [self.bank_question('kn-pep2019-r1-c02', f'力学选择{i}') for i in range(1, 7)]
+        aid = learning.api(self.repo, teacher, 'assessment', dict(title='选择与大题双轨测试', class_id=self.other['class_id'], questions=[q_major, *q_choices]))['url'].split('=')[1]
+        students = self.c.execute(
+            'select u.username from users u join assessment_participants p on p.student_id=u.id where p.assessment_id=?',
+            (aid,),
+        ).fetchall()
+        records = []
+        for (uname,) in students:
+            wrong_student = uname == self.other['username']
+            records.append(dict(student=uname, number='1', score=0 if wrong_student else 4, max_score=4))
+            for idx in range(2, 8):
+                records.append(dict(student=uname, number=str(idx), answer='A' if wrong_student else 'B'))
+        prev = learning.api(self.repo, teacher, 'answers', dict(assessment_id=aid, records=records, request_key='dual-import'))
+        learning.api(self.repo, teacher, 'answers', dict(assessment_id=aid, records=records, request_key='dual-import', confirm=True, preview_token=prev['preview_token']))
+        learning.api(self.repo, teacher, 'publish', dict(assessment_id=aid))
+        self.c.execute("update student_responses set effective_from='2026-01-01T00:00:00+00:00' where assessment_id=?", (aid,))
+        self.c.commit()
+
+        pol = daily.policy(self.c, self.other)
+        def check_today(stu, all_g):
+            due_g = student_learning.due_groups(self.repo, stu['id'], all_g, apply_preferences=False)
+            comp = daily.today_completions(self.c, stu['id'], all_g)
+            # Available pool = still due items + items completed today (when done items became waiting).
+            av_c = sum(1 for g in due_g if daily.group_category(g) == 'choice' and g['id'] not in comp['done_ids']) + comp['done_choice']
+            av_m = sum(1 for g in due_g if daily.group_category(g) == 'major' and g['id'] not in comp['done_ids']) + comp['done_major']
+            return comp, daily.daily_status(comp['done_choice'], comp['done_major'], av_c, av_m, daily.policy(self.c, stu)), due_g
+
+        all_wrongs = student_learning.group_wrongs(self.repo, self.other, include_mastered=True, include_deleted=True)
+        comp0, st0, due_all = check_today(self.other, all_wrongs)
+        self.assertEqual(5, pol['daily_choice_limit'])
+        self.assertEqual(1, pol['daily_major_limit'])
+        self.assertEqual('none', st0)
+
+        # Doing 1 major question directly from wrong book (unified submit) satisfies the daily target!
+        major_g = next(g for g in due_all if g['anchor']['question_id'] == q_major)
+        learning.api(self.repo, self.other, 'solution', dict(wrong_id=major_g['id']))
+        learning.submit(self.repo, self.other['id'], dict(wrong_id=major_g['id'], unified='1', self_outcome='correct', request_key='major-cross-1'))
+        all_after_major = student_learning.group_wrongs(self.repo, self.other, include_mastered=True, include_deleted=True)
+        comp_m, st_m, due_m = check_today(self.other, all_after_major)
+        self.assertEqual(1, comp_m['done_major'])
+        self.assertEqual('met', st_m)
+        self.assertIn('status-met', daily.render(self.repo, self.other, all_after_major, due_m, {}))
+
+        # Clear that attempt and verify 5 choices from wrong book also reach met, plus retry priority after a wrong attempt.
+        self.c.execute('delete from redo_attempts where student_id=?', (self.other['id'],))
+        self.c.execute('delete from student_daily_plans where student_id=?', (self.other['id'],))
+        self.c.commit()
+        choice_gs = [g for g in due_all if daily.group_category(g) == 'choice']
+        # Wrong attempt yesterday on a single_choice item puts it first as retry_priority today.
+        wrong_target = next(g for g in choice_gs if g['anchor']['question_id'] in q_choices)
+        learning.api(self.repo, self.other, 'solution', dict(wrong_id=wrong_target['id']))
+        learning.submit(self.repo, self.other['id'], dict(wrong_id=wrong_target['id'], unified='1', answer='A', request_key='yest-wrong'))
+        self.c.execute("update redo_attempts set submitted_at=? where request_key='yest-wrong'", (ago(1),))
+        self.c.commit()
+        refreshed = student_learning.group_wrongs(self.repo, self.other, include_mastered=True, include_deleted=True)
+        refreshed_due = student_learning.due_groups(self.repo, self.other['id'], refreshed, apply_preferences=False)
+        picked = daily.pick([g for g in refreshed_due if daily.group_category(g) == 'choice'], {}, 5)
+        self.assertEqual(wrong_target['id'], picked[0]['id'])
+
+        # Completing 5 distinct choices reaches daily target met.
+        for idx, cg in enumerate(choice_gs[:5]):
+            learning.api(self.repo, self.other, 'solution', dict(wrong_id=cg['id']))
+            payload = dict(wrong_id=cg['id'], unified='1', request_key=f'ch-cross-{idx}')
+            if cg['anchor']['kind'] in student_learning.CHOICE:
+                payload['answer'] = 'B'
+            else:
+                payload['self_outcome'] = 'correct'
+            learning.submit(self.repo, self.other['id'], payload)
+        refreshed2 = student_learning.group_wrongs(self.repo, self.other, include_mastered=True, include_deleted=True)
+        comp_c, st_c, due_c = check_today(self.other, refreshed2)
+        self.assertEqual(5, comp_c['done_choice'])
+        self.assertEqual('met', st_c)
+
+        # Shortage exemption: when a student only has 1 due choice and 0 due major, finishing that 1 meets today's goal.
+        user_wrongs = student_learning.group_wrongs(self.repo, self.user, include_mastered=True, include_deleted=True)
+        _, _, user_due = check_today(self.user, user_wrongs)
+        self.assertEqual(1, len(user_due))
+        learning.api(self.repo, self.user, 'solution', dict(wrong_id=user_due[0]['id']))
+        learning.submit(self.repo, self.user['id'], dict(wrong_id=user_due[0]['id'], unified='1', answer='B', request_key='shortage-one'))
+        user_wrongs_after = student_learning.group_wrongs(self.repo, self.user, include_mastered=True, include_deleted=True)
+        _, st_u, _ = check_today(self.user, user_wrongs_after)
+        self.assertEqual('met', st_u)
 
 
 if __name__ == '__main__':

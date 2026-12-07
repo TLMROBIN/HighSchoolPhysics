@@ -1,6 +1,6 @@
 import unittest
 
-from highschoolphysics import starmap, student_learning
+from highschoolphysics import learning, starmap, student_learning
 from highschoolphysics.errors import InvalidRequest, PermissionDenied
 from tests import test_diagnosis_adaptive as adaptive_tests
 from tests.http_support import seed_other_class
@@ -57,3 +57,49 @@ class StarMapTests(unittest.TestCase):
         html = starmap.page(self.repo, self.user, {})
         self.assertIn('data-starmap', html)
         self.assertIn('对比同班同题', html)
+
+    def test_starmap_option_a_manual_does_not_inflate_deleted_excluded_and_teacher_nav(self):
+        # self.other (stu-1002) has seeded wrong responses on tagged questions in assess-week-1.
+        sdata_0 = starmap.build(self.repo, self.other, {})
+        wrong_keys = {r[0] for r in sdata_0['records'] if r[1] != 'c'}
+        self.assertTrue(wrong_keys)
+        wrongs = student_learning.wrongs(self.repo, self.other)
+        w1 = next(w for w in wrongs if any(k.startswith('question:' + w['question_id'] + '@') for k in wrong_keys))
+
+        # Manual mastery: Option A keeps credit=0.0, manual_only=True, status='manual', and removes from active practice url.
+        learning.api(self.repo, self.other, 'wrong-mastered', dict(wrong_id=w1['id'], confirmed=True))
+        sdata = starmap.build(self.repo, self.other, {})
+        manual_entries = [rs for rs in sdata['review_state'].values() if rs.get('status') == 'manual']
+        self.assertTrue(manual_entries)
+        self.assertEqual(0.0, manual_entries[0]['credit'])
+        self.assertTrue(manual_entries[0]['manual_only'])
+        self.assertFalse(any(u.startswith('app?practice=' + w1['id']) for u in [q['url'] for q in sdata['questions'].values()]))
+
+        # Unmaster & instead reach 5-step auto mastery: credit becomes 1.0, status='auto', manual_only=False.
+        learning.api(self.repo, self.other, 'wrong-unmaster', dict(wrong_id=w1['id']))
+        self.c.execute("update student_responses set created_at='2026-01-01T00:00:00+00:00',effective_from='2026-01-01T00:00:00+00:00'")
+        for idx, day_str in enumerate(('2026-01-02', '2026-01-05', '2026-01-12', '2026-01-26', '2026-02-25')):
+            self.c.execute(
+                'insert into redo_attempts(id,school_id,wrong_question_id,student_id,answer,outcome,purpose,submitted_at) values(?,?,?,?,?,?,?,?)',
+                (f'auto-{idx}', w1['school_id'], w1['id'], self.other['id'], '2', 'correct', 'verify', day_str + 'T00:00:00+00:00'),
+            )
+        self.c.commit()
+        sdata_auto = starmap.build(self.repo, self.other, {})
+        self.assertTrue(any(rs.get('status') == 'auto' and rs.get('credit') == 1.0 and not rs.get('manual_only') for rs in sdata_auto['review_state'].values()))
+
+        # Delete wrong question: deleted wrongs stay excluded from practice URL and credit stays 0.0.
+        self.c.execute('delete from redo_attempts where wrong_question_id=?', (w1['id'],))
+        self.c.commit()
+        learning.api(self.repo, self.other, 'wrong-delete', dict(wrong_id=w1['id'], confirmed=True))
+        sdata_del = starmap.build(self.repo, self.other, {})
+        self.assertFalse(any(u.startswith('app?practice=' + w1['id']) for u in [q['url'] for q in sdata_del['questions'].values()]))
+        del_key = next(k for k in sdata_del['review_state'] if k.startswith('question:' + w1['question_id'] + '@'))
+        self.assertEqual(0.0, sdata_del['review_state'][del_key]['credit'])
+
+        # Teacher single-student StarMap navigation links and upgraded toolbar labels.
+        t_single = starmap.build(self.repo, self.teacher(), {'student_id': [self.other['id']]})
+        self.assertTrue(t_single['back_progress_url'].startswith('teacher?module=progress'))
+        self.assertTrue(t_single['prev_student_url'] or t_single['next_student_url'])
+        t_html = starmap.page(self.repo, self.teacher(), {'student_id': [self.other['id']]})
+        for expected in ('综合掌握（首考+复习）', '仅看考试首考', '章节热力矩阵', 'data-starmap-matrix', '返回复习督学'):
+            self.assertIn(expected, t_html)

@@ -16,7 +16,7 @@ from urllib.parse import quote
 from .errors import InvalidRequest, PermissionDenied
 from .repository import loads
 
-ASSET_VERSION = '20261202-starmap-bank-link-v1'
+ASSET_VERSION = '20261207-starmap-v2'
 WINDOWS = (('all', '全部测评'), ('90', '最近90天'), ('30', '最近30天'))
 
 
@@ -143,19 +143,67 @@ def build(repo, user, params=None):
             first.setdefault((r['student_id'], key), (r['id'], r['snapshot_id'], r['outcome']))
 
     wrong_by_response = {}
+    wrong_row_by_response = {}
     active_wrong_ids = set()
+    wrong_progress = {}
+    if peers:
+        marks = ','.join('?' for _ in peers)
+        deleted_by_stu = defaultdict(set)
+        for sid, wid in c.execute(
+            f'select student_id, wrong_id from student_deleted_wrongs where student_id in ({marks})',
+            [*peers],
+        ):
+            deleted_by_stu[sid].add(wid)
+        mastered_by_stu = defaultdict(set)
+        for sid, wid in c.execute(
+            f'select student_id, wrong_id from student_mastered_wrongs where student_id in ({marks})',
+            [*peers],
+        ):
+            mastered_by_stu[sid].add(wid)
+        wrong_items_by_stu = defaultdict(list)
+        for r in c.execute(
+            f'select w.*, s.question_version from wrong_questions w '
+            f'join student_responses r on r.id=w.response_id '
+            f'join question_version_snapshots s on s.id=r.snapshot_id '
+            f'where w.school_id=? and w.is_active=1 and w.student_id in ({marks})',
+            [school, *peers],
+        ):
+            wr = dict(r)
+            sid = wr['student_id']
+            if wr.get('response_id') and wr['id'] not in deleted_by_stu.get(sid, set()):
+                wrong_row_by_response[wr['response_id']] = wr
+            wrong_items_by_stu[sid].append((wr, {'question_version': wr['question_version']}))
+        from . import learning
+        pol = learning.class_policy(c, class_id)
+        for sid, stu_items in wrong_items_by_stu.items():
+            wrong_progress.update(
+                learning.progress_bulk(
+                    c,
+                    sid,
+                    stu_items,
+                    mastered_ids=mastered_by_stu.get(sid, set()),
+                    deleted_ids=deleted_by_stu.get(sid, set()),
+                    policy=pol,
+                )
+            )
+
     if user['role'] == 'student' and viewed:
-        wrong_by_response = {r['response_id']: r['id'] for r in c.execute(
-            'select id,response_id from wrong_questions where school_id=? and student_id=? and is_active=1 '
-            'and id not in (select wrong_id from student_mastered_wrongs where student_id=?)',
-            (school, viewed, viewed)) if r['response_id']}
+        wrong_by_response = {
+            r['response_id']: r['id'] for r in c.execute(
+                'select id,response_id from wrong_questions where school_id=? and student_id=? and is_active=1 '
+                'and id not in (select wrong_id from student_mastered_wrongs where student_id=?) '
+                'and id not in (select wrong_id from student_deleted_wrongs where student_id=?)',
+                (school, viewed, viewed, viewed),
+            ) if r['response_id']
+        }
         active_wrong_ids.update(wrong_by_response.values())
         active_wrong_ids.update(
             r[0] for r in c.execute(
                 'select w.id from student_personal_wrongs w join student_bank_trials t on t.id=w.trial_id '
                 'where w.student_id=? and t.school_id=? '
-                'and w.id not in (select wrong_id from student_mastered_wrongs where student_id=?)',
-                (viewed, school, viewed),
+                'and w.id not in (select wrong_id from student_mastered_wrongs where student_id=?) '
+                'and w.id not in (select wrong_id from student_deleted_wrongs where student_id=?)',
+                (viewed, school, viewed, viewed),
             )
         )
 
@@ -167,10 +215,53 @@ def build(repo, user, params=None):
         ).items() if k in ids
     }
 
+    def _entry_review_credit(resp_id, outcome):
+        if outcome == 'correct':
+            return 1.0, 'correct', 0, 0, False
+        wr = wrong_row_by_response.get(resp_id)
+        if not wr:
+            return 0.0, 'wrong', 0, 5, False
+        st = wrong_progress.get(wr['id'])
+        if not st:
+            return 0.0, 'wrong', 0, 5, False
+        cnt = int(st.get('count') or 0)
+        target = int(st.get('target') or 5)
+        if st.get('auto_mastered'):
+            return 1.0, 'auto', cnt, target, False
+        if cnt > 0:
+            # Real spaced redo evidence counts 0.5; manual marking never adds bonus credit.
+            return 0.5, 'progress', cnt, target, bool(st.get('manually_mastered'))
+        if st.get('manually_mastered'):
+            return 0.0, 'manual', 0, target, True
+        return 0.0, 'wrong', 0, target, False
+
     tally = defaultdict(lambda: [0, 0])
-    for (sid, key), (_, snap_id, outcome) in first.items():
+    class_rev = defaultdict(lambda: {'curr': 0.0, 'auto': 0, 'progress': 0, 'manual_only': 0, 'pending': 0})
+    student_rev = {}
+    for (sid, key), (resp_id, snap_id, outcome) in first.items():
         tally[key][0] += outcome == 'correct'
         tally[key][1] += 1
+        credit, rstatus, cnt, target, man_only = _entry_review_credit(resp_id, outcome)
+        cr = class_rev[key]
+        cr['curr'] += credit
+        if rstatus == 'auto':
+            cr['auto'] += 1
+        elif rstatus == 'progress':
+            cr['progress'] += 1
+        elif rstatus == 'manual':
+            cr['manual_only'] += 1
+            cr['pending'] += 1
+        elif rstatus == 'wrong':
+            cr['pending'] += 1
+        if viewed and sid == viewed:
+            student_rev[key] = {
+                'status': rstatus,
+                'credit': credit,
+                'count': cnt,
+                'target': target,
+                'manual_only': man_only,
+            }
+
     questions = {}
     def question(key, snap_id, response_id=None):
         if key not in questions:
@@ -188,17 +279,32 @@ def build(repo, user, params=None):
                                   date=(a['published_at'] or a['created_at'] or '')[:10])
         return key
     records = []
+    review_state = {}
     if viewed:
         for (sid, key), (resp_id, snap_id, outcome) in first.items():
             if sid == viewed:
-                records.append([question(key, snap_id, resp_id), outcome[0]])
+                qkey = question(key, snap_id, resp_id)
+                records.append([qkey, outcome[0]])
+                if qkey in student_rev:
+                    review_state[qkey] = student_rev[qkey]
     else:
         seen = set()
         for (sid, key), (_, snap_id, _) in first.items():
             if key not in seen:
                 seen.add(key)
                 right, total = tally[key]
-                records.append([question(key, snap_id), right, total])
+                qkey = question(key, snap_id)
+                records.append([qkey, right, total])
+                cr = class_rev[key]
+                review_state[qkey] = {
+                    'first_sum': right,
+                    'current_sum': round(cr['curr'], 2),
+                    'total': total,
+                    'auto': cr['auto'],
+                    'progress': cr['progress'],
+                    'manual_only': cr['manual_only'],
+                    'pending': cr['pending'],
+                }
     records.sort(key=lambda r: (questions[r[0]]['date'], r[0]))
 
     if viewed:
@@ -207,11 +313,29 @@ def build(repo, user, params=None):
     else:
         label = '班级整体星图'
     class_name = next((x['name'] for x in classes if x['id'] == class_id), '')
+    student_list = sorted(
+        [dict(id=k, name=v.get('display_name') or '', no=v.get('student_no') or '') for k, v in peers.items()],
+        key=lambda x: (x['no'], x['name'], x['id']),
+    ) if user['role'] != 'student' else []
+    prev_student_url = ''
+    next_student_url = ''
+    if user['role'] != 'student' and viewed and student_list:
+        ids_order = [s['id'] for s in student_list]
+        if viewed in ids_order:
+            idx = ids_order.index(viewed)
+            base_qs = f'teacher?module=starmap&class_id={quote(class_id)}&window={quote(window)}'
+            if idx > 0:
+                prev_student_url = base_qs + '&student_id=' + quote(ids_order[idx - 1])
+            if idx + 1 < len(ids_order):
+                next_student_url = base_qs + '&student_id=' + quote(ids_order[idx + 1])
+    back_progress_url = ('teacher?module=progress&class_id=' + quote(class_id)) if user['role'] != 'student' and class_id else ''
     return dict(nodes=nodes, edges=edges, questions=questions, records=records,
+                review_state=review_state,
                 mode='student' if viewed else 'class', label=label, audience=user['role'],
                 class_size=len(peers), class_name=class_name, classes=classes, class_id=class_id,
-                students=[dict(id=k, name=v.get('display_name') or '', no=v.get('student_no') or '')
-                          for k, v in peers.items()] if user['role'] != 'student' else [],
+                students=student_list,
+                prev_student_url=prev_student_url, next_student_url=next_student_url,
+                back_progress_url=back_progress_url,
                 viewed=viewed or '', window=window, self_weak=self_weak,
                 assessments=len({questions[r[0]]['title'] for r in records}))
 
@@ -237,7 +361,17 @@ def _picker(data, teacher):
     out.append('</select></label><label>范围<select name="window" data-starmap-autosubmit>')
     for k, label in WINDOWS:
         out.append('<option value="%s"%s>%s</option>' % (k, ' selected' if k == data['window'] else '', label))
-    out.append('</select></label><noscript><button>查看</button></noscript></form>')
+    out.append('</select></label><noscript><button>查看</button></noscript>')
+    if data.get('prev_student_url') or data.get('next_student_url') or data.get('back_progress_url'):
+        out.append('<span class="starmap-nav-links">')
+        if data.get('prev_student_url'):
+            out.append('<a class="secondary button" href="%s">← 上一位</a>' % esc(data['prev_student_url']))
+        if data.get('next_student_url'):
+            out.append('<a class="secondary button" href="%s">下一位 →</a>' % esc(data['next_student_url']))
+        if data.get('back_progress_url'):
+            out.append('<a class="secondary button" href="%s">返回复习督学</a>' % esc(data['back_progress_url']))
+        out.append('</span>')
+    out.append('</form>')
     return ''.join(out)
 
 
@@ -249,12 +383,16 @@ def page(repo, user, params=None):
                                         '测评发布后，这里会按作答情况自动点亮。</p>')
     noscript = ''.join('<li>%s</li>' % esc(n['name']) for n in data['nodes'] if n['kind'] == 'ability' or n.get('level') == 2)
     return ('<section class="starmap" data-starmap aria-label="知识星图">'
-            '<header class="starmap-head"><div><h2>知识星图</h2><p>每颗星是一个知识点或能力，颜色表示作答表现，'
-            '连线表示知识与能力之间的联系。</p></div>' + _picker(data, teacher) + '</header>' + empty +
+            '<header class="starmap-head"><div><h2>知识星图</h2><p>每颗星代表一个知识点或能力，支持“综合掌握（首考+复习）”与“仅看考试首考”双口径，'
+            '直观展示错题复习后的真实提升。</p></div>' + _picker(data, teacher) + '</header>' + empty +
             '<div class="starmap-toolbar">'
             '<div class="starmap-seg" role="group" aria-label="着色口径" data-starmap-modes>'
-            '<button type="button" data-mode="relative" aria-pressed="true" title="与同班同学做同样题目时的正确率比较，排除试题难度影响">对比同班同题</button>'
-            '<button type="button" data-mode="absolute" aria-pressed="false" title="直接按正确率着色">按正确率</button></div>'
+            '<button type="button" data-mode="comprehensive" aria-pressed="true" title="综合考试首考与错题间隔复习巩固表现；仅手动标记已掌握不加分">综合掌握（首考+复习）</button>'
+            '<button type="button" data-mode="absolute" aria-pressed="false" title="仅按已发布测评首次作答正确率着色">仅看考试首考</button>'
+            '<button type="button" data-mode="relative" aria-pressed="false" title="与同班同学做同样题目时的首考正确率比较">对比同班同题</button></div>'
+            '<div class="starmap-seg" role="group" aria-label="视图切换" data-starmap-views>'
+            '<button type="button" data-view="canvas" aria-pressed="true">知识星图</button>'
+            '<button type="button" data-view="matrix" aria-pressed="false">章节热力矩阵</button></div>'
             '<div class="starmap-search"><label>查找<input type="search" data-starmap-search placeholder="搜索知识点或能力" autocomplete="off" maxlength="50"></label>'
             '<div class="starmap-results" data-starmap-results hidden></div></div>'
             '<button type="button" class="secondary" data-starmap-reset>全景</button></div>'
@@ -265,11 +403,13 @@ def page(repo, user, params=None):
             '<label><input type="checkbox" data-layer="tree" checked><i class="line tree"></i>教材脉络</label>'
             '<label><input type="checkbox" data-layer="cotest" checked><i class="line cotest"></i>知识关联</label>'
             '<label><input type="checkbox" data-layer="ability" checked><i class="line ability"></i>能力关联</label></div>'
-            '<div class="starmap-overlay starmap-legend"><div><span><i class="dot weak"></i>薄弱</span><span><i class="dot shaky"></i>待巩固</span>'
-            '<span><i class="dot solid"></i>掌握较好</span><span><i class="dot none"></i>题目不足/未考</span><span><i class="dot self-weak"></i>主动标记薄弱</span></div>'
+            '<div class="starmap-overlay starmap-legend"><div><span><i class="dot weak"></i>薄弱 (&lt;50%)</span><span><i class="dot shaky"></i>待巩固 (50%–79%)</span>'
+            '<span><i class="dot solid"></i>掌握较好 (≥80%)</span><span><i class="dot none"></i>样本不足 (&lt;2题)</span><span><i class="dot self-weak"></i>主动标记薄弱</span></div>'
             '<div class="starmap-legend-shapes"><span>● 知识点（越大题越多）</span><span>✦ 能力</span><span>◎ 章节/教材</span><span>星云 = 章节整体</span></div></div>'
             '<div class="starmap-overlay starmap-zoom"><button type="button" data-zoom="in" aria-label="放大">＋</button>'
             '<button type="button" data-zoom="out" aria-label="缩小">−</button></div>'
-            '</div><aside class="starmap-panel" data-starmap-panel tabindex="-1" aria-live="polite"></aside></div>'
+            '</div>'
+            '<div class="starmap-matrix" data-starmap-matrix hidden></div>'
+            '<aside class="starmap-panel" data-starmap-panel tabindex="-1" aria-live="polite"></aside></div>'
             '<noscript><p>启用脚本后可查看知识星图。章节与能力：</p><ul>' + noscript + '</ul></noscript>'
             '<script type="application/json" data-starmap-data>' + encoded + '</script></section>' + assets())

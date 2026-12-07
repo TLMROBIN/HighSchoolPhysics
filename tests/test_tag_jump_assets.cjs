@@ -260,9 +260,121 @@ function testStarmapBankLinks() {
   console.log('PASS starmap.js student and teacher jump-to-bank links');
 }
 
+function testStarmapComprehensiveAndMatrix() {
+  const source = fs.readFileSync('highschoolphysics/assets/starmap.js', 'utf8');
+  const stage = { clientWidth: 800, clientHeight: 600, hidden: false, classList: { add() {}, remove() {} }, scrollIntoView() {} };
+  const ctx = new Proxy({}, { get: () => () => {} });
+  const cv = { getContext: () => ctx, addEventListener() {}, style: {}, setPointerCapture() {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  const panel = { innerHTML: '', listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; }, focus() {} };
+  const matrix = { hidden: true, innerHTML: '', listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; } };
+  const makeBtn = (attrs) => {
+    const map = { ...attrs };
+    return {
+      dataset: { ...attrs },
+      disabled: false,
+      getAttribute: (k) => map[k],
+      setAttribute: (k, v) => { map[k] = v; },
+    };
+  };
+  const modeBtns = [
+    makeBtn({ mode: 'comprehensive', 'aria-pressed': 'true' }),
+    makeBtn({ mode: 'absolute', 'aria-pressed': 'false' }),
+    makeBtn({ mode: 'relative', 'aria-pressed': 'false' }),
+  ];
+  const viewBtns = [
+    makeBtn({ view: 'canvas', 'aria-pressed': 'true' }),
+    makeBtn({ view: 'matrix', 'aria-pressed': 'false' }),
+  ];
+  const modesEl = {
+    listeners: {},
+    querySelector: (s) => modeBtns.find((b) => s.includes(b.dataset.mode)) || null,
+    querySelectorAll: () => modeBtns,
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+  };
+  const viewsEl = {
+    listeners: {},
+    querySelectorAll: () => viewBtns,
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+  };
+  const payload = {
+    mode: 'student',
+    audience: 'student',
+    label: '我的知识星图',
+    class_size: 20,
+    class_name: '高三(1)班',
+    assessments: 1,
+    self_weak: {},
+    nodes: [
+      { id: 'book-1', name: '必修一', kind: 'knowledge', depth: 1, level: 1, parent: null },
+      { id: 'ch-1', name: '匀变速运动', kind: 'knowledge', depth: 2, level: 2, parent: 'book-1' },
+      { id: 'kn-1', name: '自由落体', kind: 'knowledge', depth: 3, level: 3, parent: 'ch-1' },
+      { id: 'kn-2', name: '追及相遇', kind: 'knowledge', depth: 3, level: 3, parent: 'ch-1' },
+      { id: 'ab-1', name: '模型建构', kind: 'ability', depth: 0, level: 0, parent: null },
+    ],
+    edges: [],
+    questions: {
+      q1: { title: '周测', no: '1', k: ['kn-1'], a: ['ab-1'], cr: 0.5, url: 'app?practice=w1', date: '2026-10-01' },
+      q2: { title: '周测', no: '2', k: ['kn-1'], a: ['ab-1'], cr: 0.5, url: 'app?practice=w2', date: '2026-10-01' },
+      q3: { title: '周测', no: '3', k: ['kn-2'], a: ['ab-1'], cr: 0.5, url: 'app?practice=w3', date: '2026-10-01' },
+      q4: { title: '周测', no: '4', k: ['kn-2'], a: ['ab-1'], cr: 0.5, url: 'app?practice=w4', date: '2026-10-01' },
+    },
+    records: [['q1', 'w'], ['q2', 'w'], ['q3', 'w'], ['q4', 'w']],
+    review_state: {
+      q1: { status: 'auto', credit: 1.0, count: 5, target: 5, manual_only: false },
+      q2: { status: 'auto', credit: 1.0, count: 5, target: 5, manual_only: false },
+      q3: { status: 'manual', credit: 0.0, count: 0, target: 5, manual_only: true },
+      q4: { status: 'manual', credit: 0.0, count: 0, target: 5, manual_only: true },
+    },
+  };
+  const root = {
+    querySelector(sel) {
+      if (sel === '[data-starmap-data]') return { textContent: JSON.stringify(payload) };
+      if (sel === '[data-starmap-stage]') return stage;
+      if (sel === '[data-starmap-canvas]') return cv;
+      if (sel === '[data-starmap-tip]') return { hidden: true, style: {} };
+      if (sel === '[data-starmap-panel]') return panel;
+      if (sel === '[data-starmap-modes]') return modesEl;
+      if (sel === '[data-starmap-views]') return viewsEl;
+      if (sel === '[data-starmap-matrix]') return matrix;
+      if (sel === '[data-starmap-reset]') return { addEventListener() {} };
+      if (sel === '[data-starmap-search]') return { value: '', addEventListener() {} };
+      if (sel === '[data-starmap-results]') return { hidden: true, innerHTML: '', addEventListener() {} };
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  vm.runInNewContext(source, {
+    document: { querySelectorAll: (s) => s === '[data-starmap]' ? [root] : [] },
+    window: { devicePixelRatio: 1 },
+    matchMedia: () => ({ matches: true }),
+    performance: { now: () => 0 },
+    requestAnimationFrame: () => {},
+    ResizeObserver: class { observe() {} },
+    Math,
+    encodeURIComponent,
+  });
+
+  // Switch to matrix view and verify both chapters/points appear cleanly.
+  viewsEl.listeners.click({ target: { closest: () => viewBtns[1] } });
+  assert.strictEqual(stage.hidden, true);
+  assert.strictEqual(matrix.hidden, false);
+  assert.match(matrix.innerHTML, /自由落体/);
+  assert.match(matrix.innerHTML, /100%/);
+  assert.match(matrix.innerHTML, /追及相遇/);
+  assert.match(matrix.innerHTML, /0%/);
+
+  // Clicking manual-only node shows comparison + non-inflation warning + wrong-book redo link.
+  matrix.listeners.click({ target: { closest: () => ({ dataset: { go: 'kn-2' } }) } });
+  assert.match(panel.innerHTML, /综合掌握度/);
+  assert.match(panel.innerHTML, /手动标记已掌握/);
+  assert.match(panel.innerHTML, /app\?module=wrong&amp;filters=1&amp;knowledge=kn-2&amp;view=unmastered/);
+  console.log('PASS starmap.js comprehensive mode and chapter matrix');
+}
+
 (async () => {
   await testQuestionBankUrlAndChipJump();
   testStarmapBankLinks();
+  testStarmapComprehensiveAndMatrix();
 })().catch((err) => {
   console.error(err);
   process.exit(1);

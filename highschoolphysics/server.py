@@ -3340,6 +3340,24 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     self._base_path(),
                 )
                 self._send_json({"ok": True, "result": result}, no_store=True)
+            elif path == "/api/teacher/review-progress":
+                if not user:
+                    self._send_json({"error": "unauthorized", "message": "请先登录"}, status=HTTPStatus.UNAUTHORIZED, no_store=True)
+                    return
+                if user.get("must_change_password"):
+                    raise PasswordChangeRequired("请先完成密码修改")
+                if user.get("role") not in ("teacher", "admin"):
+                    self._send_json({"error": "forbidden", "message": "仅教师或管理员可访问"}, status=HTTPStatus.FORBIDDEN, no_store=True)
+                    return
+                if not learning.enabled(conn):
+                    raise ResourceNotFound("学习模块未启用")
+                from . import teacher_progress
+                result = teacher_progress.build(
+                    PhysicsRepository(conn),
+                    user,
+                    parse_qs(parsed.query),
+                )
+                self._send_json({"ok": True, "result": result}, no_store=True)
             elif path == "/api/admin/users":
                 if not user or user["role"] != "admin":
                     self._send_json(
