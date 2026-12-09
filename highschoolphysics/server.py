@@ -8,10 +8,19 @@ import re
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 import html
 import os
+import secrets
 from http.cookies import SimpleCookie
 
 from .question_difficulty import badge
 from .auth import AuthService, validate_password
+from .campus_sso import (
+    CONFIRM_SECONDS as CAMPUS_CONFIRM_SECONDS,
+    CampusLoginError,
+    campus_sso_allow_http,
+    confirm_campus_login,
+    pending_campus_login,
+    prepare_campus_login,
+)
 from .db import (
     DEFAULT_DB_PATH,
     bootstrap_admin,
@@ -44,9 +53,10 @@ from .question_export import (
 from .question_content import visible_question_asset_ids
 
 
-ASSET_VERSION = "20261012-toolbox-navigation-v1"
+ASSET_VERSION = "20261209-campus-sso-v1"
 QUESTION_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
+_CAMPUS_COOKIE = "hsp_campus_confirmation"
 
 
 def ensure_database(path, demo_mode=False):
@@ -74,6 +84,11 @@ def document_ingestion_enabled():
 
 
 def render_layout(title, user, body, active="", question_math=False):
+    is_campus_sso = bool(user and user.get("session_source") == "campus_sso")
+    if is_campus_sso:
+        toolbox_html = '<button class="toolbox-link" type="button" data-action="campus-toolbox-blocked" aria-label="于博的工具箱">于博的工具箱</button>'
+    else:
+        toolbox_html = '<a class="toolbox-link" href="http://10.50.159.62/platform/" aria-label="于博的工具箱，返回功能选择目录页">于博的工具箱</a>'
     user_text = ""
     if user:
         role_label = {
@@ -102,7 +117,7 @@ def render_layout(title, user, body, active="", question_math=False):
 </head>
 <body data-active="{active}">
   <header class="topbar">
-    <div class="toolbox-heading"><a class="toolbox-link" href="http://10.50.159.62/platform/" aria-label="于博的工具箱，返回功能选择目录页">于博的工具箱</a><a class="brand" href="/">高中物理闭环系统</a></div>
+    <div class="toolbox-heading">{toolbox_html}<a class="brand" href="/">高中物理闭环系统</a></div>
     {user_text}
   </header>
   <main>{body}</main>
@@ -116,6 +131,7 @@ def render_layout(title, user, body, active="", question_math=False):
         title=escape(title),
         active=escape(active),
         asset_version=escape(ASSET_VERSION),
+        toolbox_html=toolbox_html,
         user_text=user_text,
         body=body,
         bank_styles='<link rel="stylesheet" href="/assets/question-bank.css?v=20261202-tag-jump-v1">' if 'data-question-bank' in body else '',
@@ -151,6 +167,14 @@ def render_login_page(error="", demo_mode=False):
 
 
 def render_change_password_page(user, error=""):
+    if user and user.get("session_source") == "campus_sso":
+        home = {"student": "app", "teacher": "teacher", "admin": "admin"}.get(user.get("role"), "app")
+        return render_layout(
+            "账号管理",
+            user,
+            f'<section class="panel"><p>当前入口不支持此跳转方式，如需修改密码请联系学校管理员。</p><a href="{escape(home)}">返回首页</a></section>',
+            "account",
+        )
     return render_layout("账号管理", user, '<section class="panel"><p>本地密码已停用，请返回统一目录页管理统一账号。</p><a href="http://10.50.159.62/platform/">返回统一目录</a></section>', "account")
 
 
@@ -3084,6 +3108,14 @@ class PhysicsHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
+    def log_request(self, code="-", size="-"):
+        requestline = getattr(self, "requestline", "")
+        if "token=" in requestline:
+            sanitized = re.sub(r"([?&]token=)[^&\s]+", r"\1[redacted]", requestline)
+            self.log_message('"%s" %s %s', sanitized, str(code), str(size))
+            return
+        super().log_request(code, size)
+
     def do_GET(self):
         try:
             self._do_GET()
@@ -3106,13 +3138,20 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             self._serve_asset(path)
             return
         if path == "/login":
+            query_params = parse_qs(parsed.query, keep_blank_values=True)
+            if "token" in query_params:
+                self._handle_campus_prepare(parsed)
+                return
             self._send_html(render_login_page("", self.demo_mode))
             return
         if path == "/logout":
             self._handle_logout()
             return
-        if path == "/sso/change-password":
-            self._redirect("http://10.50.159.62/platform/")
+        if path == "/sso":
+            self._handle_campus_prepare(parsed)
+            return
+        if path == "/sso/confirm":
+            self._handle_campus_confirmation(parsed)
             return
         if path == "/sso/login":
             self._handle_sso_login()
@@ -3142,8 +3181,11 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 self._send_json({'ok':True,'result':result})
                 return
             user = self._current_user(conn)
-            if path == "/change-password":
-                self._redirect("http://10.50.159.62/platform/")
+            if path in ("/change-password", "/sso/change-password"):
+                if user and user.get("session_source") == "campus_sso":
+                    self._send_html(render_change_password_page(user))
+                else:
+                    self._redirect("http://10.50.159.62/platform/")
             elif user and user["must_change_password"]:
                 self._redirect("/change-password")
             elif path in ('/question-bank','/question-bank/agent-guide'):
@@ -3428,7 +3470,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     repo = PhysicsRepository(conn)
                     self._send_json(repo.export_backup(user["id"]), filename="highschoolphysics-backup.json")
             else:
-                self._send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                self._send_error(HTTPStatus.NOT_FOUND, "Not Found", user=user)
         finally:
             conn.close()
 
@@ -3463,6 +3505,9 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         path = parsed.path
         if path == "/login":
             self._handle_login()
+            return
+        if path == "/sso/confirm":
+            self._handle_campus_confirm()
             return
 
         if path.startswith('/api/question-bank/'):
@@ -4326,6 +4371,217 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _request_scheme(self):
+        proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",", 1)[0].strip().lower()
+        return "https" if proto == "https" else "http"
+
+    def _campus_confirm_cookie_path(self):
+        return f"{self._base_path()}/sso/confirm"
+
+    def _cookie_value(self, name):
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return ""
+        cookies = SimpleCookie()
+        try:
+            cookies.load(raw)
+        except Exception:
+            for part in raw.split(";"):
+                if "=" not in part:
+                    continue
+                key, value = part.strip().split("=", 1)
+                if key == name:
+                    return value
+            return ""
+        morsel = cookies.get(name)
+        return morsel.value if morsel else ""
+
+    def _format_cookie(self, name, value, *, path, max_age=None, secure=False):
+        parts = [f"{name}={value}", f"Path={path}"]
+        if max_age is not None:
+            parts.append(f"Max-Age={max_age}")
+        parts.extend(["HttpOnly", "SameSite=Lax"])
+        if secure:
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _campus_can_accept(self):
+        scheme = self._request_scheme()
+        return scheme == "https" or (scheme == "http" and campus_sso_allow_http())
+
+    def _send_campus_html(self, content, status=HTTPStatus.OK, set_cookies=()):
+        document = (
+            '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>校园中台登录</title>'
+            f'<main><h1>校园中台登录</h1>{content}</main></html>'
+        ).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(document)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        )
+        for cookie_header in set_cookies:
+            self.send_header("Set-Cookie", cookie_header)
+        self.end_headers()
+        self.wfile.write(document)
+
+    def _handle_campus_prepare(self, parsed):
+        if not self._campus_can_accept():
+            self._send_campus_html(
+                "<p>校园中台登录暂不可用，请从原统一平台进入。</p>",
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+        secure = self._request_scheme() == "https"
+        confirm_path = self._campus_confirm_cookie_path()
+        header_token = self.headers.get("X-HSP-Campus-Token")
+        if header_token is not None:
+            token = header_token
+        else:
+            token_values = parse_qs(parsed.query, keep_blank_values=True).get("token") or []
+            token = token_values[0] if len(token_values) == 1 else ""
+        conn = connect(self.db_path)
+        try:
+            ticket = prepare_campus_login(conn, token)
+        except CampusLoginError as exc:
+            error = "unavailable" if exc.status == 503 else "invalid"
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", f"/sso/confirm?error={error}")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header(
+                "Set-Cookie",
+                self._format_cookie(_CAMPUS_COOKIE, "", path=confirm_path, max_age=0, secure=secure),
+            )
+            self.end_headers()
+        else:
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", "/sso/confirm")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header(
+                "Set-Cookie",
+                self._format_cookie(
+                    _CAMPUS_COOKIE,
+                    ticket,
+                    path=confirm_path,
+                    max_age=CAMPUS_CONFIRM_SECONDS,
+                    secure=secure,
+                ),
+            )
+            self.end_headers()
+        finally:
+            conn.close()
+
+    def _handle_campus_confirmation(self, parsed):
+        if not self._campus_can_accept():
+            self._send_campus_html(
+                "<p>校园中台登录暂不可用，请从原统一平台进入。</p>",
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+        error = (parse_qs(parsed.query, keep_blank_values=True).get("error") or [""])[0]
+        if error == "unavailable":
+            self._send_campus_html(
+                "<p>校园中台暂不可用，请稍后重试。</p>",
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+        ticket = self._cookie_value(_CAMPUS_COOKIE)
+        conn = connect(self.db_path)
+        try:
+            pending = pending_campus_login(conn, ticket) if ticket and not error else None
+        finally:
+            conn.close()
+        if not pending:
+            self._send_campus_html(
+                "<p>身份未匹配或登录已失效，请从校园中台重新打开高中物理闭环系统。</p>",
+                status=HTTPStatus.UNAUTHORIZED,
+            )
+            return
+        name = escape(pending["name"])
+        ticket_attr = html.escape(ticket, quote=True)
+        self._send_campus_html(
+            f"<p>以 <strong>{name}</strong> 的身份进入高中物理闭环系统。</p>"
+            '<form method="post">'
+            f'<input type="hidden" name="confirmation" value="{ticket_attr}">'
+            '<button type="submit">进入高中物理闭环系统</button></form>'
+        )
+
+    def _handle_campus_confirm(self):
+        if not self._campus_can_accept():
+            self._send_campus_html(
+                "<p>校园中台登录暂不可用，请从原统一平台进入。</p>",
+                status=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+        secure = self._request_scheme() == "https"
+        confirm_path = self._campus_confirm_cookie_path()
+        clear_confirm = self._format_cookie(_CAMPUS_COOKIE, "", path=confirm_path, max_age=0, secure=secure)
+        ticket = self._cookie_value(_CAMPUS_COOKIE)
+        try:
+            payload = self._read_payload(max_bytes=64 * 1024)
+        except InvalidRequest:
+            payload = {}
+        confirmation = payload.get("confirmation", "") if isinstance(payload, dict) else ""
+        if not isinstance(confirmation, str):
+            confirmation = ""
+        if not ticket or not secrets.compare_digest(ticket.encode("utf-8"), confirmation.encode("utf-8")):
+            self._send_campus_html(
+                "<p>请从校园中台重新打开高中物理闭环系统。</p>",
+                status=HTTPStatus.FORBIDDEN,
+                set_cookies=(clear_confirm,),
+            )
+            return
+        conn = connect(self.db_path)
+        try:
+            user = confirm_campus_login(conn, ticket)
+            session = AuthService(conn).session_for_user(
+                user["id"],
+                self.headers.get("User-Agent", ""),
+                source="campus_sso",
+            )
+        except CampusLoginError as exc:
+            self._send_campus_html(
+                f"<p>{escape(str(exc))}</p>",
+                status=exc.status,
+                set_cookies=(clear_confirm,),
+            )
+            return
+        finally:
+            conn.close()
+
+        target = self._home_for(session.user)
+        self.send_response(HTTPStatus.SEE_OTHER)
+        self.send_header("Location", target)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Set-Cookie",
+            self._format_cookie(
+                "hsp_session",
+                session.token,
+                path="/",
+                max_age=2592000,
+                secure=secure,
+            ),
+        )
+        self.send_header(
+            "Set-Cookie",
+            self._format_cookie("hsp_id_token_hint", "", path="/", max_age=0, secure=secure),
+        )
+        self.send_header("Set-Cookie", clear_confirm)
+        self.end_headers()
+
     def _bank_user(self, conn):
         authorization = self.headers.get('Authorization','')
         if authorization:
@@ -4338,9 +4594,12 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         auth = AuthService(conn)
         token = self._session_token()
         user = auth.user_from_token(token)
-        if user and auth.session_source(token) == "sso":
-            # Password requirements belong to the identity provider for SSO sessions.
-            user["must_change_password"] = False
+        if user:
+            source = auth.session_source(token)
+            user["session_source"] = source
+            if source in ("sso", "campus_sso"):
+                # Password requirements belong to the identity provider for SSO sessions.
+                user["must_change_password"] = False
         return user
 
     def _session_token(self):

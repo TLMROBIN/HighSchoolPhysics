@@ -56,7 +56,9 @@ class AuthService:
         user.pop("password_hash", None)
         return LoginResult(token=token, user=user)
 
-    def session_for_user(self, user_id, user_agent=""):
+    def session_for_user(self, user_id, user_agent="", source="sso"):
+        if source not in ("sso", "campus_sso"):
+            raise ValueError("Unsupported external session source")
         row = self.conn.execute(
             "select * from users where id = ? and status = 'active'",
             (user_id,),
@@ -69,11 +71,12 @@ class AuthService:
         self.conn.execute(
             """
             insert into auth_sessions(token_hash, user_id, user_agent, expires_at, source)
-            values(?,?,?,?,'sso')
+            values(?,?,?,?,?)
             """,
-            (hash_token(token), row["id"], user_agent, expires_at),
+            (hash_token(token), row["id"], user_agent, expires_at, source),
         )
-        self._identity_audit(row["id"], "sso_login", row["id"], {"user_agent": user_agent})
+        audit_action = "campus_sso_login" if source == "campus_sso" else "sso_login"
+        self._identity_audit(row["id"], audit_action, row["id"], {"user_agent": user_agent})
         self.conn.commit()
         user = _row_to_dict(row)
         user.pop("password_hash", None)

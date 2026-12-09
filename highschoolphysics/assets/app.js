@@ -65,6 +65,24 @@ function reloadSoon() {
 }
 
 let studentUndoAction = null;
+let campusToastTimer = null;
+
+function showCampusToolboxBlockedNotice() {
+  let toast = document.querySelector(".campus-toast");
+  if (!toast) {
+    toast = document.createElement("div");
+    toast.className = "campus-toast";
+    toast.setAttribute("role", "status");
+    toast.setAttribute("aria-live", "polite");
+    document.body.appendChild(toast);
+  }
+  toast.textContent = "当前入口不支持此跳转方式";
+  toast.hidden = false;
+  window.clearTimeout(campusToastTimer);
+  campusToastTimer = window.setTimeout(() => {
+    toast.hidden = true;
+  }, 3000);
+}
 
 function setStudentBusy(container, busy) {
   if (!container) {
@@ -1209,6 +1227,12 @@ document.addEventListener("click", async (event) => {
   }
 
   try {
+    if (action.dataset.action === "campus-toolbox-blocked") {
+      event.preventDefault();
+      showCampusToolboxBlockedNotice();
+      return;
+    }
+
     if (action.dataset.action === "undo-student-action") {
       if (!studentUndoAction) {
         return;

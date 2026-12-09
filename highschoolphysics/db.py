@@ -299,6 +299,8 @@ def initialize_database(conn):
     install_shared_goals(conn)
     from .exam_review import migrate as migrate_exam_review
     migrate_exam_review(conn)
+    from .campus_sso import migrate as migrate_campus_sso
+    migrate_campus_sso(conn)
 
 
 def _initialize_legacy_schema(conn):
