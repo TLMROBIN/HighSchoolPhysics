@@ -505,6 +505,116 @@
    fetchBankPage(targetPage,'popstate');
   });
  }
+ const renderSolutionOutput=(article,d,{autoOpened=false}={})=>{
+  const out=article.querySelector('.solution-output');
+  const button=article.querySelector('[data-student-solution]');
+  const hasOnline=Boolean(d.can_self_report??d.solution_available??(d.solution_html||d.answer));
+  if(out){
+   if(d.solution_html){out.innerHTML=d.solution_html;window.HSPRenderQuestionMath?.(out);}
+   else if(d.answer||d.analysis){out.textContent='参考答案：'+(Array.isArray(d.answer)?d.answer.join('、'):String(d.answer||'尚未导入'))+'；解析：'+(d.analysis||'尚未导入');}
+   else{out.textContent='本题暂未导入线上参考答案与解析，请对照纸质答案或课堂讲评，在下方如实选择本次结果。';}
+  }
+  if(button){
+   button.disabled=true;
+   button.textContent=autoOpened?'答案与解析已自动展开':'答案与解析已显示';
+  }
+  return hasOnline;
+ };
+ const applyChoiceHighlight=(f,fieldName,cf)=>{
+  if(!cf)return;
+  const correctSet=new Set(cf.correct||[]),selectedSet=new Set(cf.selected||[]),wrongSet=new Set(cf.wrong_selected||[]),missedSet=new Set(cf.missed||[]);
+  f.querySelectorAll(`input[name="${CSS.escape(fieldName)}"]`).forEach(input=>{
+   const option=input.closest('.student-option');if(!option)return;
+   option.classList.remove('is-answer-correct','is-answer-wrong','is-answer-missed');
+   option.querySelector('.option-result-badge')?.remove();
+   const keyVal=String(input.value||'').toUpperCase();
+   let cls='',text='';
+   if(correctSet.has(keyVal)){
+    if(selectedSet.has(keyVal)){cls='is-answer-correct';text='✓ 选对了';}
+    else if(missedSet.has(keyVal)&&cf.question_type==='multiple_choice'){cls='is-answer-missed';text='漏选 · 正确答案';}
+    else{cls='is-answer-correct';text='✓ 正确答案';}
+   }else if(wrongSet.has(keyVal)){cls='is-answer-wrong';text='✗ 选错了';}
+   if(cls){
+    option.classList.add(cls);
+    const badge=document.createElement('span');
+    badge.className='option-result-badge';
+    badge.textContent=text;
+    option.append(badge);
+   }
+  });
+ };
+ const formatKeyList=keys=>(keys&&keys.length)?keys.join('、'):'未作答';
+ const renderKnowledgeLinks=tags=>{
+  if(!tags||!tags.length)return '';
+  return `<div class="practice-feedback-tags"><span class="practice-feedback-tags-label">考查知识点：</span>${tags.map(t=>`<a class="pill tag-link tag-link-knowledge" href="app?module=bank&amp;knowledge=${encodeURIComponent(t.id)}" title="前往题库查看该知识点相关题目">${escHtml(t.name)}</a>`).join('')}</div>`;
+ };
+ const renderWrongGuides=article=>{
+  const diag=article.querySelector('.diagnosis-panel');
+  if(!diag)return '';
+  const hasWeak=Boolean(diag.querySelector('[data-weak-knowledge]'));
+  return `<div class="practice-feedback-actions"><button type="button" class="secondary" data-open-diagnosis>排查这道题的卡点（错题诊断）</button>${hasWeak?'<button type="button" class="secondary" data-open-weak-knowledge>标记薄弱知识点</button>':''}</div>`;
+ };
+ const renderPracticeFeedback=(article,f,status,d,p)=>{
+  const hasSingleChoice=Boolean(d.choice_feedback);
+  const hasGroupChoice=Boolean(d.parts&&d.parts.some(part=>part.choice_feedback));
+  if(!hasSingleChoice&&!hasGroupChoice){
+   status.textContent=labels[d.outcome]||'已保存';
+   if(d.parts)status.textContent+=' · '+d.parts.map(part=>part.label+'：'+labels[part.outcome]).join('；');
+   if(p.self_outcome)status.textContent+=' · 学生自评';
+   if(d.progress_message)status.textContent+=' · '+d.progress_message;
+   return false;
+  }
+  if(hasSingleChoice)applyChoiceHighlight(f,'answer',d.choice_feedback);
+  if(hasGroupChoice){
+   d.parts.forEach(part=>{if(part.choice_feedback&&part.field_index!==undefined)applyChoiceHighlight(f,'answer_'+part.field_index,part.choice_feedback);});
+  }
+  const outcome=d.outcome;
+  const cls=outcome==='correct'?'is-correct':outcome==='pending'?'is-pending':'is-wrong';
+  let title=outcome==='correct'?'✓ 回答正确':outcome==='pending'?'答案尚待确认':'✗ 本次答错了';
+  let detailHtml='';
+  if(hasSingleChoice){
+   const cf=d.choice_feedback;
+   if(outcome==='wrong'&&cf.question_type==='multiple_choice'&&cf.missed.length&&!cf.wrong_selected.length)title='✗ 漏选了正确选项';
+   if(cf.correct.length){
+    let extra='';
+    if(cf.wrong_selected.length&&cf.missed.length)extra=`（误选 ${escHtml(formatKeyList(cf.wrong_selected))}，漏选 ${escHtml(formatKeyList(cf.missed))}）`;
+    else if(cf.missed.length)extra=`（漏选 ${escHtml(formatKeyList(cf.missed))}）`;
+    detailHtml=`<p class="practice-feedback-compare"><span>你的选择：<strong>${escHtml(formatKeyList(cf.selected))}</strong></span><span>正确答案：<strong>${escHtml(formatKeyList(cf.correct))}</strong>${extra}</span></p>`;
+   }
+  }else if(hasGroupChoice){
+   detailHtml='<ul class="practice-feedback-parts">'+d.parts.map(part=>{
+    const cf=part.choice_feedback;
+    const tag=part.outcome==='correct'?'✓ 正确':part.outcome==='pending'?'待确认':'✗ 有误';
+    const cmp=cf&&cf.correct.length?` · 你的选择：${escHtml(formatKeyList(cf.selected))} · 正确答案：${escHtml(formatKeyList(cf.correct))}`:'';
+    return `<li><strong>${escHtml(part.label)}</strong>：${tag}${cmp}</li>`;
+   }).join('')+'</ul>';
+  }
+  const progressHtml=d.progress_message?`<p class="practice-feedback-progress">${escHtml(d.progress_message)}</p>`:'';
+  const tagsHtml=renderKnowledgeLinks(d.knowledge_tags);
+  const wrongGuides=(outcome==='wrong'||outcome==='blank')?renderWrongGuides(article):'';
+  const correctNote=outcome==='correct'?'<p class="practice-feedback-note">如需核对思路，可点击下方「查看答案与解析」。</p>':'';
+  status.innerHTML=`<div class="practice-feedback ${cls}" tabindex="-1"><p class="practice-feedback-title">${escHtml(title)}</p>${detailHtml}${progressHtml}${tagsHtml}${correctNote}${wrongGuides}</div>`;
+  if(d.auto_show_solution&&d.solution){
+   renderSolutionOutput(article,d.solution,{autoOpened:true});
+  }
+  return Boolean(d.auto_show_solution);
+ };
+ document.addEventListener('click',e=>{
+  const openDiag=e.target.closest('[data-open-diagnosis]');
+  if(openDiag){
+   const article=openDiag.closest('.student-practice');
+   const panel=article?.querySelector('.diagnosis-panel');
+   if(panel){panel.open=true;panel.scrollIntoView({behavior:'smooth',block:'start'});}
+   return;
+  }
+  const openWeak=e.target.closest('[data-open-weak-knowledge]');
+  if(openWeak){
+   const article=openWeak.closest('.student-practice');
+   const panel=article?.querySelector('.diagnosis-panel');
+   const weak=panel?.querySelector('[data-weak-knowledge]');
+   if(panel){panel.open=true;(weak||panel).scrollIntoView({behavior:'smooth',block:'start'});}
+  }
+ });
  document.querySelectorAll('.student-practice-form').forEach(f=>{
   const status=f.querySelector('[role=status]'),id=f.elements.wrong_id?.value||f.elements.trial_id?.value;
   const draft='hsp-student-practice-'+id;let requestKey=key();
@@ -515,17 +625,19 @@
    e.preventDefault();save();const buttons=[...f.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);status.textContent='正在保存…';
    const p={...payload(f),request_key:requestKey};if(e.submitter?.name==='self_outcome')p.self_outcome=e.submitter.value;
    try{
-    const d=await request(f.dataset.action,p);sessionStorage.removeItem(draft);status.textContent=labels[d.outcome]||'已保存';if(d.parts)status.textContent+=' · '+d.parts.map(part=>part.label+'：'+labels[part.outcome]).join('；');
-    if(p.self_outcome)status.textContent+=' · 学生自评';
-    if(d.progress_message)status.textContent+=' · '+d.progress_message;
+    const d=await request(f.dataset.action,p);sessionStorage.removeItem(draft);
+    const article=f.closest('.student-practice');
+    const autoExpanded=renderPracticeFeedback(article,f,status,d,p);
     f.querySelectorAll('input,select,button').forEach(input=>input.disabled=true);
-    const article=f.closest('.student-practice'),next=article.querySelector('.practice-next');next.hidden=false;next.textContent=f.dataset.next.includes('module=today')?(f.dataset.next.includes('completed=1')||f.dataset.action==='bank-submit'?'返回今日任务':'下一题'):f.dataset.action==='bank-submit'?'返回题库':(f.dataset.next.includes('completed=1')?'完成本轮复习':'下一题');
+    const next=article.querySelector('.practice-next');next.hidden=false;next.textContent=f.dataset.next.includes('module=today')?(f.dataset.next.includes('completed=1')||f.dataset.action==='bank-submit'?'返回今日任务':'下一题'):f.dataset.action==='bank-submit'?'返回题库':(f.dataset.next.includes('completed=1')?'完成本轮复习':'下一题');
     if(f.dataset.action==='bank-submit'&&['wrong','blank'].includes(d.outcome)){
      const box=document.createElement('div'),text=document.createElement('p'),add=document.createElement('button'),skip=document.createElement('a'),feedback=document.createElement('p');
      box.className='student-add-wrong';text.textContent='是否将这道题加入错题本？';add.textContent='加入错题本';add.type='button';skip.href='app?module=bank';skip.textContent='暂不加入';feedback.setAttribute('role','status');box.append(text,add,skip,feedback);status.after(box);
      add.addEventListener('click',async()=>{add.disabled=true;try{await request('bank-add-wrong',{trial_id:d.trial_id});feedback.textContent='已加入错题本';}catch(err){feedback.textContent=err.message;add.disabled=false;}});
     }
-    next.focus();
+    const feedbackCard=status.querySelector('.practice-feedback');
+    if(autoExpanded&&feedbackCard)feedbackCard.focus({preventScroll:false});
+    else next.focus();
    }catch(err){status.textContent=err.message;buttons.forEach(b=>b.disabled=false);}
   });
  });
@@ -547,13 +659,9 @@
  document.querySelectorAll('[data-student-solution]').forEach(button=>button.addEventListener('click',async()=>{
   const article=button.closest('.student-practice'),out=article.querySelector('.solution-output');button.disabled=true;out.textContent='正在加载答案…';
   try{const action=button.dataset.studentSolution,p=action==='bank-solution'?{trial_id:button.dataset.id}:{wrong_id:button.dataset.id};const d=await request(action,p);
-   const hasOnline=Boolean(d.can_self_report??d.solution_available??(d.solution_html||d.answer));
-   if(d.solution_html){out.innerHTML=d.solution_html;window.HSPRenderQuestionMath?.(out);}
-   else if(d.answer||d.analysis){out.textContent='参考答案：'+(Array.isArray(d.answer)?d.answer.join('、'):String(d.answer||'尚未导入'))+'；解析：'+(d.analysis||'尚未导入');}
-   else{out.textContent='本题暂未导入线上参考答案与解析，请对照纸质答案或课堂讲评，在下方如实选择本次结果。';}
+   const hasOnline=renderSolutionOutput(article,d,{autoOpened:false});
    unlockSelfControls(article,!hasOnline);
    const paperBtn=article.querySelector('[data-paper-checked]');if(paperBtn)paperBtn.hidden=true;
-   button.textContent='答案与解析已显示';
   }catch(err){out.textContent=err.message;button.disabled=false;}
  }));
 })();

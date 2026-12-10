@@ -113,3 +113,67 @@ class AdaptiveTests(unittest.TestCase):
         changed['adaptive']=sample()
         with patch('highschoolphysics.learning_graph.effective',return_value=(changed,[],'reviewed-release')):
             self.assertEqual(3,self.api('state')['protocol_version'])
+
+    def test_step_immediate_feedback_optional_reveal_and_full_review(self):
+        # Step 1 passed: immediate feedback shows passed=True and explanation without setting assisted.
+        s=self.start()
+        s=self.event(s,'probe',answer=0)
+        self.assertTrue(s['last_feedback']['passed'])
+        self.assertTrue(s['last_feedback']['revealed'])
+        self.assertFalse(s['last_feedback']['can_reveal'])
+        self.assertTrue(s['last_feedback']['explanation'])
+        self.assertFalse(s['assisted'])
+        self.assertNotIn('correct',json.dumps(s))
+
+        # Step 2 failed mid-branch (Plan A): immediate wrong feedback WITHOUT leaking answer/explanation yet.
+        s=self.event(s,'probe',answer=1)
+        self.assertIn('reflection',s)
+        self.assertFalse(s['last_feedback']['passed'])
+        self.assertFalse(s['last_feedback']['revealed'])
+        self.assertTrue(s['last_feedback']['can_reveal'])
+        self.assertEqual('',s['last_feedback']['reference_text'])
+        self.assertEqual('',s['last_feedback']['explanation'])
+        self.assertEqual('只看重力',s['last_feedback']['selected_text'])
+        self.assertFalse(s['assisted'])
+        self.assertNotIn('correct',json.dumps(s))
+
+        # Cannot reveal an unanswered step.
+        with self.assertRaises(InvalidRequest):
+            self.event(s,'reveal',node='foundation')
+
+        # Student optionally clicks "我想先看这一步的答案与解析": reveals answer + explanation and marks assisted.
+        s=self.event(s,'reveal',node='a:1')
+        self.assertTrue(s['last_feedback']['revealed'])
+        self.assertFalse(s['last_feedback']['can_reveal'])
+        self.assertEqual('合外力',s['last_feedback']['reference_text'])
+        self.assertTrue(s['last_feedback']['explanation'])
+        self.assertTrue(s['assisted'])
+        self.assertIn('reflection',s)
+
+        # Complete branch and confirm reviews include a:0, a:1, foundation, and cue.
+        s=self.event(s,'locate',reason='not_recalled')
+        s=self.event(s,'probe',answer=0)
+        s=self.event(s,'probe',answer=0)
+        self.assertEqual('completed',s['status'])
+        nodes=[r['node'] for r in s['reviews']]
+        self.assertEqual(['a:0','a:1','foundation','cue'],nodes)
+        self.assertTrue(all(r['revealed'] and r['reference_text'] and r['explanation'] for r in s['reviews']))
+        self.assertEqual(4,len(s['findings']))
+        self.assertEqual('2m/s²',s['exercise']['selected_text'])
+        self.assertEqual('2m/s²',s['exercise']['reference_text'])
+
+        # When 24h delayed verification becomes ready, reviews and exercise hide details until answered.
+        row=self.c.execute("select id,result_json from diagnostic_events where action='probe' and json_extract(result_json,'$.node')='cue'").fetchone()
+        r=json.loads(row['result_json']);r['at']=(datetime.now(timezone.utc)-timedelta(hours=25)).isoformat()
+        self.c.execute('update diagnostic_events set result_json=? where id=?',(diagnosis.dumps(r),row['id']));self.c.commit()
+        s=self.api('state')['state']
+        self.assertTrue(s['verification']['ready'])
+        self.assertTrue(all(not item['revealed'] and item['reference_text']=='' and item['explanation']=='' for item in s['reviews']))
+        self.assertEqual('',s['exercise']['reference_text'])
+        self.assertEqual('',s['exercise']['feedback'])
+        # Answering verification restores full details and returns verify feedback.
+        s=self.event(s,'verify',answer=1)
+        self.assertFalse(s['verification']['passed'])
+        self.assertEqual('18m/s²',s['verification']['selected_text'])
+        self.assertEqual('2m/s²',s['verification']['reference_text'])
+        self.assertTrue(all(item['revealed'] and item['reference_text'] for item in s['reviews']))

@@ -179,6 +179,56 @@ def trial_render(trial, base_path='', solution=False, options=True, whole_group=
                            child_key=None if whole_group else trial['child_key'] or None, include_options=options, compact_layout=True)
 
 
+def trial_solution_payload(trial, base_path=''):
+    rendered = trial_render(trial, base_path, solution=True)
+    marker = '<section class="question-solution">'
+    has_sol = marker in rendered
+    solution = marker + rendered.split(marker, 1)[1].split('</section>', 1)[0] + '</section>' if has_sol else '<p>答案与解析尚未导入，暂不能自评。</p>'
+    return {'solution_html': solution, 'can_self_report': has_sol, 'solution_available': has_sol}
+
+
+def _attach_trial_choice_feedback(repo, trial, res, answer, base_path=''):
+    kind = trial['question_type']
+    if kind not in CHOICE:
+        return
+    rule = loads(trial['rule_json'], {})
+    res['choice_feedback'] = learning.choice_feedback_for_rule(
+        kind, rule, answer, res['outcome'], verified=rule.get('verified', True)
+    )
+    tags = learning.knowledge_tags_summary(loads(trial.get('tags_json'), []))
+    if not tags:
+        tags = learning.knowledge_tags_summary(repo.tags_for_question(trial['question_id']))
+    res['knowledge_tags'] = tags
+    if res['outcome'] in ('wrong', 'blank'):
+        res['auto_show_solution'] = True
+        res['solution'] = trial_solution_payload(trial, base_path)
+    else:
+        res['auto_show_solution'] = False
+
+
+def _wrong_solution_fragment(repo, user, w, base_path=''):
+    if w['personal']:
+        t = owned_trial(repo.conn, user, w['trial_id'])
+        result = trial_solution_payload(t, base_path)
+    else:
+        result = learning.snapshot_solution_payload(repo, w, w['snapshot'], user['school_id'], base_path)
+    content = result.get('solution_html') or render_markdown('参考答案：' + str(result.get('answer') or '尚未导入')) + render_markdown(result.get('analysis') or '')
+    return '<section><h4>%s</h4>%s</section>' % (esc(w['part_label']), content)
+
+
+def _wrong_choice_feedback(c, user, w, answer, outcome):
+    if w['kind'] not in CHOICE:
+        return None
+    if w['personal']:
+        t = owned_trial(c, user, w['trial_id'])
+        rule = loads(t['rule_json'], {})
+        return learning.choice_feedback_for_rule(w['kind'], rule, answer, outcome, verified=rule.get('verified', True))
+    s = w['snapshot']
+    content = snapshot_content(c, s['id'], user['school_id'])
+    verified = content is None or content['answer_state'] == 'verified'
+    return learning.choice_feedback_for_rule(w['kind'], loads(s['grading_rule_json'], {}), answer, outcome, verified=verified)
+
+
 def trial_outcome(t, answer):
     from .outcomes import decide
     rule=loads(t['rule_json'], {})
@@ -307,8 +357,13 @@ def _api(repo, user, action, p, base_path=''):
                     reset_on_wrong=policy['reset_on_wrong'],
                     replay=True,
                 )
-                results.append(dict(label=w['part_label'],outcome=old[w['id']]['outcome'],progress_message=msg))
-            return group_result(results)
+                part_res = dict(label=w['part_label'],outcome=old[w['id']]['outcome'],progress_message=msg)
+                cf = _wrong_choice_feedback(c, user, w, old[w['id']]['answer'], old[w['id']]['outcome'])
+                if cf is not None:
+                    part_res['choice_feedback'] = cf
+                    part_res['field_index'] = i
+                results.append(part_res)
+            return _group_submit_response(repo, user, saved, results, base_path)
         if not members:raise StateConflict('当前没有可提交的小问')
         if loads(p.get('member_ids','[]'),[])!=[w['id'] for w in members]:raise StateConflict('需要复习的小问已变化，请刷新页面')
         # Validate every result before saving any member.
@@ -323,12 +378,16 @@ def _api(repo, user, action, p, base_path=''):
             else:
                 item['self_outcome']=p.get('result_%s'%i)
                 if item['self_outcome'] not in ('correct','wrong'):raise InvalidRequest('请标注%s的对错'%w['part_label'])
-            payloads.append((w,item))
+            payloads.append((i,w,item))
         results=[]
-        for w,item in payloads:
-            result=_api(repo,user,'personal-submit',item,base_path) if w['personal'] else learning.submit(repo,uid,item,_transaction=False)
-            results.append(dict(label=w['part_label'],outcome=result['outcome'],progress_message=result.get('progress_message','')))
-        return group_result(results)
+        for i,w,item in payloads:
+            result=_api(repo,user,'personal-submit',item,base_path) if w['personal'] else learning.submit(repo,uid,item,_transaction=False,base_path=base_path)
+            part_res = dict(label=w['part_label'],outcome=result['outcome'],progress_message=result.get('progress_message',''))
+            if result.get('choice_feedback') is not None:
+                part_res['choice_feedback'] = result['choice_feedback']
+                part_res['field_index'] = i
+            results.append(part_res)
+        return _group_submit_response(repo, user, members, results, base_path)
     if action == 'student-preferences':
         def selected(key, allowed):
             value = p.get(key, [])
@@ -367,10 +426,7 @@ def _api(repo, user, action, p, base_path=''):
             c.execute('update student_bank_trials set viewed_at=coalesce(viewed_at,?) where id=? and outcome is null',
                       (learning.now(), t['id']))
             c.commit()
-            rendered = trial_render(t, base_path, solution=True)
-            marker = '<section class="question-solution">'
-            solution = marker + rendered.split(marker, 1)[1].split('</section>', 1)[0] + '</section>' if marker in rendered else '<p>答案与解析尚未导入，暂不能自评。</p>'
-            return {'solution_html': solution, 'can_self_report': marker in rendered}
+            return trial_solution_payload(t, base_path)
         if action == 'bank-add-wrong':
             if t['outcome'] not in ('wrong', 'blank'):
                 raise InvalidRequest('只有做错的试做题可以加入错题本')
@@ -386,14 +442,18 @@ def _api(repo, user, action, p, base_path=''):
         if t['outcome']:
             if t['answer'] != answer or (result and t['outcome'] != result):
                 raise StateConflict('本次试做已经提交')
-            return {'outcome': t['outcome'], 'trial_id': t['id']}
+            res = {'outcome': t['outcome'], 'trial_id': t['id']}
+            _attach_trial_choice_feedback(repo, t, res, t['answer'], base_path)
+            return res
         if t['question_type'] in CHOICE and not answer.strip():
             raise InvalidRequest('请先选择选项')
         result = result or trial_outcome(t, answer)
         c.execute('update student_bank_trials set answer=?,outcome=?,submitted_at=? where id=?',
                   (answer, result, learning.now(), t['id']))
         c.commit()
-        return {'outcome': result, 'trial_id': t['id']}
+        res = {'outcome': result, 'trial_id': t['id']}
+        _attach_trial_choice_feedback(repo, t, res, answer, base_path)
+        return res
     if action in ('personal-solution', 'personal-submit'):
         w = c.execute('select * from student_personal_wrongs where id=? and student_id=?', (p.get('wrong_id'), uid)).fetchone()
         if not w:
@@ -425,6 +485,7 @@ def _api(repo, user, action, p, base_path=''):
             res['progress_message'] = learning.progress_feedback_message(
                 p_after, p_after, res['outcome'], res['purpose'], reset_on_wrong=policy['reset_on_wrong'], replay=True
             )
+            _attach_trial_choice_feedback(repo, t, res, old['answer'], base_path)
             return res
         if t['question_type'] in CHOICE and not answer.strip(): raise InvalidRequest('请先选择选项')
         result = result or trial_outcome(t, answer)
@@ -436,15 +497,41 @@ def _api(repo, user, action, p, base_path=''):
         c.execute('insert into student_personal_redos(id,student_id,wrong_id,answer,outcome,self_reported,submitted_at,request_key,purpose) values(?,?,?,?,?,?,?,?,?)',
                   (rid,uid,w['id'],answer,result,int(t['question_type'] not in CHOICE),learning.now(),key,purpose))
         p_after = personal_progress(c, pw_row, is_mastered=is_mast, policy=policy)
-        if not p.get('_group_transaction'):c.commit()
-        return {
+        res = {
             'outcome': result,
             'progress': p_after,
             'progress_message': learning.progress_feedback_message(
                 p_before, p_after, result, purpose, reset_on_wrong=policy['reset_on_wrong']
             ),
         }
+        _attach_trial_choice_feedback(repo, t, res, answer, base_path)
+        if res.get('auto_show_solution'):
+            c.execute('insert into learning_views values(?,?,?) on conflict(student_id,question_id) do update set viewed_at=excluded.viewed_at', (uid,t['question_id'],learning.now()))
+        if not p.get('_group_transaction'):c.commit()
+        return res
     raise InvalidRequest('未知学生操作')
+
+
+def _group_submit_response(repo, user, members, results, base_path=''):
+    res = group_result(results)
+    choice_members = [w for w, r in zip(members, results) if r.get('choice_feedback') is not None]
+    if not choice_members:
+        return res
+    all_tags = []
+    for w in choice_members:
+        member_tags = learning.knowledge_tags_summary(w.get('tag_list', []))
+        if not member_tags:
+            member_tags = learning.knowledge_tags_summary(repo.tags_for_question(w['question_id']))
+        all_tags.extend(member_tags)
+    res['knowledge_tags'] = list({t['id']: t for t in all_tags}.values())
+    wrong_choice = [w for w, r in zip(members, results) if r.get('choice_feedback') is not None and r['outcome'] in ('wrong', 'blank')]
+    if wrong_choice:
+        fragments = [_wrong_solution_fragment(repo, user, w, base_path) for w in wrong_choice]
+        res['auto_show_solution'] = True
+        res['solution'] = {'solution_html': ''.join(fragments), 'solution_available': True}
+    else:
+        res['auto_show_solution'] = False
+    return res
 
 
 def group_result(results):
@@ -1655,7 +1742,7 @@ def page(repo,user,params,base_path=''):
     if value('review') and not wid:out.append('<p>当前关注范围内暂无待复习题目，可进入题库试做。</p>')
     if wk_catalog is not None:
         out.append(weak_catalog_script(wk_catalog))
-    out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261202-weak-knowledge-v1"><script src="assets/diagnosis.js?v=20261202-poll-v3" defer></script>')
-    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261207-wrong-upgrade-v1"><script src="assets/student-learning.js?v=20261207-wrong-upgrade-v1" defer></script>')
+    out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261210-feedback-v1"><script src="assets/diagnosis.js?v=20261210-feedback-v1" defer></script>')
+    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261210-feedback-v1"><script src="assets/student-learning.js?v=20261210-feedback-v1" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()

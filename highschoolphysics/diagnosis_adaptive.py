@@ -66,7 +66,55 @@ def content_for(c,card):
 
 
 def events(c,s):
-    return [dict(action=r['action'],**json.loads(r['result_json'])) for r in c.execute('select action,result_json from diagnostic_events where session_id=? order by created_at,id',(s['id'],))]
+    out=[]
+    for r in c.execute('select action,payload_json,result_json from diagnostic_events where session_id=? order by created_at,id',(s['id'],)):
+        item=dict(action=r['action'],**json.loads(r['result_json']))
+        payload=json.loads(r['payload_json']) if r['payload_json'] else {}
+        if 'answer' in payload and 'answer' not in item:
+            item['answer']=payload['answer']
+        out.append(item)
+    return out
+
+
+def _option_text(probe, answer):
+    if answer == -1:
+        return '还说不清 / 不知道怎么选'
+    opts = probe.get('options') or []
+    if isinstance(answer, int) and 0 <= answer < len(opts):
+        return opts[answer]
+    return ''
+
+
+def _probe_item(content, evs, node):
+    if isinstance(node, str) and node.startswith('a:'):
+        a = content['actions'][int(node[2:])]
+        return a['name'], a
+    focus = focused(content, evs)
+    if node == 'foundation':
+        return '区分基础理解与应用', focus.get('foundation', content['foundation'])
+    if node == 'cue':
+        return '最小线索后的新应用', focus.get('practice', content['practice'])
+    if node == 'practice':
+        return '针对性小练习', focus.get('practice', content['practice'])
+    if node == 'verify':
+        return '独立再检查', focus.get('verify', content['verify'])
+    raise InvalidRequest('无效的检查步骤')
+
+
+def _review_entry(stage, probe, ev, *, reveal_answer, allow_reveal=False):
+    ref_text = _option_text(probe, probe.get('correct'))
+    passed = ev.get('passed')
+    return {
+        'node': ev.get('node') or ev.get('action'),
+        'stage': stage,
+        'prompt': probe['prompt'],
+        'selected_text': _option_text(probe, ev.get('answer')),
+        'passed': passed,
+        'revealed': bool(reveal_answer),
+        'can_reveal': bool(allow_reveal and not reveal_answer and passed is not True),
+        'reference_text': ref_text if reveal_answer else '',
+        'explanation': probe['explanation'] if reveal_answer else '',
+    }
 
 
 def route(s,content,evs):
@@ -156,6 +204,13 @@ def focused(content,evs):
 def state(c,s):
     content=json.loads(s['effective_card_json'])['adaptive'];evs=events(c,s);node=route(s,content,evs) if s['status']=='active' else None
     summary=summarize(s,content,evs);out=dict(protocol_version=3,session_id=s['id'],mode=s['mode'],status=s['status'],self_report=s['self_report'],cursor=s['cursor'],checked_count=sum(e['action']=='probe' for e in evs),summary=summary,assisted=bool(s['assisted_at']),confirmation=summary['confirmation'])
+    revealed_nodes={e['node'] for e in evs if e['action']=='reveal' and e.get('node')}
+    if node:
+        last_probe=next((e for e in reversed(evs) if e['action']=='probe'),None)
+        if last_probe:
+            stage_name,q_obj=_probe_item(content,evs,last_probe['node'])
+            reveal_ans=(last_probe['passed'] is True) or (last_probe['node'] in revealed_nodes)
+            out['last_feedback']=_review_entry(stage_name,q_obj,last_probe,reveal_answer=reveal_ans,allow_reveal=True)
     if node=='recall':
         codes=('not_reached','ran_out','omitted','unsure') if s['self_report']=='time' else RECALL[focused(content,evs).get('kind',REPORT_KIND.get(s['self_report'],'condition'))]
         out['reflection']=dict(prompt='回想原来做题时，最接近刚才这处困难的情况是？',options=[dict(value=k,label=REASONS[k][0]) for k in codes]);return out
@@ -164,14 +219,39 @@ def state(c,s):
         else:p=focused(content,evs).get('foundation' if node=='foundation' else 'practice',content['foundation' if node=='foundation' else 'practice']);stage='区分基础理解与应用' if node=='foundation' else '最小线索后的新应用';blocked=next(e for e in evs if e['action']=='probe' and e['node'].startswith('a:') and e['passed'] is not True);hint=content['actions'][int(blocked['node'][2:])]['cue'] if node=='cue' else ''
         out['step']=dict(node=node,stage=stage,prompt=p['prompt'],options=p['options'],hint=hint);return out
     # Completed/ended summary reveals explanations, so any later redo is learning, not independent mastery.
-    out['findings']=[dict(stage=content['actions'][int(e['node'][2:])]['name'],explanation=content['actions'][int(e['node'][2:])]['explanation']) for e in evs if e['action']=='probe' and e['node'].startswith('a:')]
     practice=next((e for e in evs if e['action']=='practice' or e['action']=='probe' and e.get('node')=='cue'),None)
     focus=focused(content,evs);exercise=focus.get('practice',content['practice']);verify=focus.get('verify',content['verify'])
-    out['exercise']=dict(prompt=exercise['prompt'],options=exercise['options'],answered=bool(practice),feedback=exercise['explanation'] if practice else '',passed=practice.get('passed') if practice else None)
     verification=next((e for e in evs if e['action']=='verify'),None)
     due=datetime.fromisoformat(practice['at'])+timedelta(hours=24) if practice else None
     ready=due is not None and datetime.now(timezone.utc)>=due
-    out['verification']=dict(ready=ready,available_at=due.isoformat() if due else '',answered=bool(verification),passed=verification.get('passed') if verification else None,feedback=verify['explanation'] if verification else '',**(dict(prompt=verify['prompt'],options=verify['options']) if ready and not verification else {}))
+    hide_for_verify=ready and not verification
+    findings=[];reviews=[]
+    for e in evs:
+        if e['action']!='probe':continue
+        stage_name,q_obj=_probe_item(content,evs,e['node'])
+        findings.append(dict(stage=stage_name,explanation=q_obj['explanation']))
+        reviews.append(_review_entry(stage_name,q_obj,e,reveal_answer=not hide_for_verify,allow_reveal=False))
+    out['findings']=findings
+    out['reviews']=reviews
+    out['exercise']=dict(
+        prompt=exercise['prompt'],
+        options=exercise['options'],
+        answered=bool(practice),
+        selected_text=_option_text(exercise,practice.get('answer')) if practice else '',
+        reference_text=_option_text(exercise,exercise.get('correct')) if practice and not hide_for_verify else '',
+        feedback=exercise['explanation'] if practice and not hide_for_verify else '',
+        passed=practice.get('passed') if practice else None,
+    )
+    out['verification']=dict(
+        ready=ready,
+        available_at=due.isoformat() if due else '',
+        answered=bool(verification),
+        selected_text=_option_text(verify,verification.get('answer')) if verification else '',
+        reference_text=_option_text(verify,verify.get('correct')) if verification else '',
+        passed=verification.get('passed') if verification else None,
+        feedback=verify['explanation'] if verification else '',
+        **(dict(prompt=verify['prompt'],options=verify['options']) if ready and not verification else {}),
+    )
     return out
 
 
@@ -192,7 +272,8 @@ def api(repo,user,action,p,g,w,data,card,s):
         s=c.execute('select * from diagnostic_sessions where student_id=? and wrong_id=? and question_id=? and fingerprint=?',(user['id'],g['id'],w['question_id'],fingerprint(data))).fetchone();return dict(available=True,state=state(c,s))
     if action!='diagnosis-event' or not s or s['id']!=p.get('session_id'):raise InvalidRequest('诊断记录无效')
     event=p.get('event');key=p.get('request_key');value={k:p.get(k) for k in ('event','cursor','answer','reason','confirmation','mode','self_report')}
-    if event not in ('probe','locate','finish','deepen','select-mode','revise','practice','verify') or not isinstance(key,str) or not 0<len(key)<=100:raise InvalidRequest('诊断提交无效')
+    if event=='reveal':value['node']=p.get('node')
+    if event not in ('probe','locate','finish','deepen','select-mode','revise','practice','verify','reveal') or not isinstance(key,str) or not 0<len(key)<=100:raise InvalidRequest('诊断提交无效')
     c.execute('begin immediate')
     try:
         s=c.execute('select * from diagnostic_sessions where id=?',(s['id'],)).fetchone();old=c.execute('select payload_json from diagnostic_events where session_id=? and request_key=?',(s['id'],key)).fetchone()
@@ -223,6 +304,13 @@ def api(repo,user,action,p,g,w,data,card,s):
         elif event=='locate':
             if s['status']!='active' or p.get('reason') not in {o['value'] for o in current.get('reflection',{}).get('options',[])}:raise InvalidRequest('请选择当前回顾选项')
             r.update(reason=p['reason'],source='student-recall')
+        elif event=='reveal':
+            if s['status']!='active':raise InvalidRequest('诊断已结束，结果页已展示完整解析')
+            target_node=p.get('node')
+            answered_probe=next((e for e in evs if e['action']=='probe' and e.get('node')==target_node),None)
+            if not answered_probe:raise InvalidRequest('只能查看已完成检查步骤的解析')
+            r.update(node=target_node,source='student-reveal')
+            c.execute('update diagnostic_sessions set assisted_at=coalesce(assisted_at,?) where id=?',(now(),s['id']))
         else:
             if event=='probe':
                 if s['status']!='active' or 'step' not in current:raise StateConflict('请先完成当前回顾')
@@ -240,7 +328,7 @@ def api(repo,user,action,p,g,w,data,card,s):
         if updated['status']=='active' and node is None:c.execute("update diagnostic_sessions set status='completed' where id=?",(s['id'],))
         # Mark assistance when a cue, result explanation or exercise is actually served.
         checked=any(e['action']=='probe' for e in new_evs)
-        if node=='cue' or checked and (node is None or updated['status']!='active') or event=='practice':c.execute('update diagnostic_sessions set assisted_at=coalesce(assisted_at,?) where id=?',(now(),s['id']))
+        if node=='cue' or checked and (node is None or updated['status']!='active') or event in ('practice','reveal'):c.execute('update diagnostic_sessions set assisted_at=coalesce(assisted_at,?) where id=?',(now(),s['id']))
         if event in ('practice','verify','finish') and checked:
             c.execute('update diagnostic_sessions set assisted_at=? where id=?',(now(),s['id']))
         updated=c.execute('select * from diagnostic_sessions where id=?',(s['id'],)).fetchone()

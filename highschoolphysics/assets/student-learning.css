@@ -306,3 +306,26 @@ button.wrong-action-delete:hover:not(:disabled) { background:#fdecec; border-col
 @media (max-width:620px) {
  .daily-progress-tracks { grid-template-columns:1fr; }
 }
+
+/* Immediate choice submission feedback and option highlights */
+.student-workspace .student-option.is-answer-correct { border-color:#08766f; background:#e7f6f3; }
+.student-workspace .student-option.is-answer-wrong { border-color:#c6463d; background:#fdf0ef; }
+.student-workspace .student-option.is-answer-missed { border-color:#c4841d; background:#fff7e6; }
+.student-workspace .student-option .option-result-badge { flex:0 0 auto; margin-left:auto; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; white-space:nowrap; }
+.student-workspace .student-option.is-answer-correct .option-result-badge { background:#08766f; color:#fff; }
+.student-workspace .student-option.is-answer-wrong .option-result-badge { background:#b42318; color:#fff; }
+.student-workspace .student-option.is-answer-missed .option-result-badge { background:#a15c07; color:#fff; }
+.practice-feedback { margin:16px 0 6px; padding:14px 16px; border:1px solid #d8dee8; border-left:4px solid #08766f; border-radius:8px; background:#f6fbfa; display:grid; gap:8px; }
+.practice-feedback:focus { outline:3px solid #08766f; outline-offset:2px; }
+.practice-feedback.is-correct { border-color:#9ed7cf; border-left-color:#08766f; background:#eef8f6; color:#0b4f4a; }
+.practice-feedback.is-wrong { border-color:#f0c2be; border-left-color:#b42318; background:#fff7f6; color:#5a1a16; }
+.practice-feedback.is-pending { border-color:#e5cfa0; border-left-color:#a15c07; background:#fffaf0; color:#5c3a04; }
+.practice-feedback-title { margin:0; font-size:17px; font-weight:700; }
+.practice-feedback-compare { margin:0; display:flex; flex-wrap:wrap; gap:8px 20px; font-size:15px; }
+.practice-feedback-progress { margin:0; font-size:14px; color:#334155; }
+.practice-feedback-note { margin:0; font-size:13px; color:#41556f; }
+.practice-feedback-parts { margin:0; padding-left:20px; display:grid; gap:4px; font-size:14px; }
+.practice-feedback-tags { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; }
+.practice-feedback-tags-label { font-size:13px; font-weight:600; color:#41556f; }
+.practice-feedback-actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:4px; }
+.practice-feedback-actions button { min-height:44px; }

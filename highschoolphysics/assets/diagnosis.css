@@ -2,3 +2,18 @@
 
 .diagnosis-chain li{margin:10px 0}.diagnosis-panel summary{min-height:44px;cursor:pointer}.diagnosis-panel :focus-visible{outline:3px solid #08766f;outline-offset:3px}.diagnosis-panel select{width:100%;box-sizing:border-box;font:inherit}
 .diagnosis-panel .weak-knowledge{margin:1.1rem 0 0;padding:1rem 0 0;border-top:1px solid #bed8d2}
+.diagnosis-feedback{margin:.85rem 0;padding:.9rem 1rem;border:1px solid #bed8d2;border-left:4px solid #08766f;border-radius:8px;background:#fff;display:grid;gap:.45rem}
+.diagnosis-feedback.is-pass{border-color:#9ed7cf;border-left-color:#08766f;background:#f2faf8}
+.diagnosis-feedback.is-fail{border-color:#f0c2be;border-left-color:#b42318;background:#fff8f7}
+.diagnosis-feedback.is-unsure{border-color:#e5cfa0;border-left-color:#a15c07;background:#fffbf2}
+.diagnosis-fb-head{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
+.diagnosis-badge{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:.82rem;font-weight:700}
+.diagnosis-badge.is-pass{background:#08766f;color:#fff}
+.diagnosis-badge.is-fail{background:#b42318;color:#fff}
+.diagnosis-badge.is-unsure{background:#a15c07;color:#fff}
+.diagnosis-fb-prompt,.diagnosis-fb-meta,.diagnosis-fb-exp{margin:0;line-height:1.6}
+.diagnosis-fb-prompt{color:#163b36}
+.diagnosis-fb-meta{font-size:.93rem;color:#334155}
+.diagnosis-fb-exp{font-size:.94rem;color:#163b36;background:rgba(255,255,255,.7);padding:.45rem .65rem;border-radius:6px}
+.diagnosis-review-section{margin:1rem 0}
+.diagnosis-review-list{display:grid;gap:.65rem}

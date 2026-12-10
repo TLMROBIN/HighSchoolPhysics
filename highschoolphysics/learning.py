@@ -436,7 +436,94 @@ def snapshot(conn, wrong):
     result['question_type']=loads(result['grading_rule_json'],{}).get('type','fill')
     return result
 
-def submit(repo, actor, payload, _transaction=True):
+def choice_feedback_for_rule(kind, rule, answer, outcome, *, verified=True):
+    if kind not in ('single_choice', 'multiple_choice'):
+        return None
+    selected = sorted(set(re.findall(r'[A-F]', str(answer or '').upper())))
+    if outcome == 'pending' or not verified:
+        return {
+            'question_type': kind,
+            'selected': selected,
+            'correct': [],
+            'wrong_selected': [],
+            'missed': [],
+            'outcome': outcome,
+        }
+    expected = sorted(set(re.findall(r'[A-F]', str((rule or {}).get('answer') or '').upper())))
+    return {
+        'question_type': kind,
+        'selected': selected,
+        'correct': expected,
+        'wrong_selected': [k for k in selected if k not in expected],
+        'missed': [k for k in expected if k not in selected],
+        'outcome': outcome,
+    }
+
+
+def knowledge_tags_summary(tag_list):
+    seen = set()
+    items = []
+    for t in tag_list or ():
+        if t.get('tag_type') != 'knowledge':
+            continue
+        tid = t.get('tag_id') or t.get('id')
+        name = t.get('name')
+        if not tid or not name or tid in seen:
+            continue
+        seen.add(tid)
+        items.append({'id': tid, 'name': name})
+    return items
+
+
+def snapshot_solution_payload(repo, wrong, s, school_id, base_path=''):
+    c = repo.conn
+    q = repo.get_question(wrong['question_id'])
+    content = snapshot_content(c, s['id'], school_id)
+    if content is not None:
+        item = content['document']
+        if content['child_key']:
+            child = next((row for row in item['children'] if row['key'] == content['child_key']), {})
+            answer = child.get('answer_md', '')
+            analysis = child.get('analysis_md', '')
+        else:
+            answer = item.get('answer_md', '')
+            analysis = item.get('analysis_md', '')
+        return {
+            'answer': answer,
+            'analysis': analysis,
+            'solution_html': render_snapshot_solution(c, s['id'], school_id, base_path),
+            'message': '答案与解析已显示',
+            'solution_available': bool(render_snapshot_content(c, s['id'], school_id, base_path, include_solution=True) and (answer or analysis)),
+        }
+    from .fill_rules import reference_answer
+    return dict(
+        answer=reference_answer(loads(s['grading_rule_json'], {})),
+        analysis=q['analysis'] if q else '',
+        message='答案与解析已显示',
+    )
+
+
+def _attach_choice_submit_feedback(repo, wrong, question_snapshot, res, answer, base_path=''):
+    kind = question_snapshot['question_type']
+    if kind not in ('single_choice', 'multiple_choice'):
+        return
+    c = repo.conn
+    content = snapshot_content(c, question_snapshot['id'], wrong['school_id'])
+    verified = content is None or content['answer_state'] == 'verified'
+    rule = loads(question_snapshot['grading_rule_json'], {})
+    res['choice_feedback'] = choice_feedback_for_rule(kind, rule, answer, res['outcome'], verified=verified)
+    tags = knowledge_tags_summary(loads(question_snapshot.get('tag_snapshot_json'), []))
+    if not tags:
+        tags = knowledge_tags_summary(repo.tags_for_question(wrong['question_id']))
+    res['knowledge_tags'] = tags
+    if res['outcome'] in ('wrong', 'blank'):
+        res['auto_show_solution'] = True
+        res['solution'] = snapshot_solution_payload(repo, wrong, question_snapshot, wrong['school_id'], base_path)
+    else:
+        res['auto_show_solution'] = False
+
+
+def submit(repo, actor, payload, _transaction=True, base_path=''):
     wrong=repo._require_wrong_question_student(actor,payload['wrong_id'])
     if repo.conn.execute('select grading_status from assessment_sessions where id=?',(wrong['assessment_id'],)).fetchone()[0]!='published': raise PermissionDenied('尚未发布')
     if not c_active(repo.conn,wrong['id']): raise StateConflict('该错误来源已撤销，请刷新错题本')
@@ -455,6 +542,7 @@ def submit(repo, actor, payload, _transaction=True):
     if _transaction:c.execute('begin immediate')
     try:
         policy = student_policy(c, actor)
+        question_snapshot = snapshot(c, wrong)
         old=c.execute('select * from redo_attempts where student_id=? and request_key=?',(actor,key)).fetchone()
         if old:
             if old['answer']!=answer or old['wrong_question_id']!=wrong['id'] or (payload.get('self_outcome') and old['outcome']!=payload['self_outcome']): raise StateConflict('重复请求内容不一致')
@@ -462,12 +550,12 @@ def submit(repo, actor, payload, _transaction=True):
             p_after = progress(c, wrong, policy=policy)
             res['progress'] = p_after
             res['progress_message'] = progress_feedback_message(p_after, p_after, res['outcome'], res['purpose'], reset_on_wrong=policy['reset_on_wrong'], replay=True)
+            _attach_choice_submit_feedback(repo, wrong, question_snapshot, res, old['answer'], base_path)
             if _transaction:c.rollback()
             return res
         if c.execute("select 1 from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id where a.student_id=? and w.question_id=? and w.is_active=1 and a.outcome='pending'",(actor,wrong['question_id'])).fetchone(): raise StateConflict('这道题有一次作答待教师确认，请勿重复提交')
         p_before = progress(c, wrong, policy=policy)
         viewed=c.execute('select viewed_at from learning_views where student_id=? and question_id=?',(actor,wrong['question_id'])).fetchone()
-        question_snapshot = snapshot(c, wrong)
         unified = payload.get('unified') == '1'
         choice = question_snapshot['question_type'] in ('single_choice', 'multiple_choice')
         verify = unified or payload.get('purpose') == 'verify'
@@ -493,6 +581,9 @@ def submit(repo, actor, payload, _transaction=True):
         p_after = progress(c, wrong, policy=policy)
         res['progress'] = p_after
         res['progress_message'] = progress_feedback_message(p_before, p_after, outcome, purpose, reset_on_wrong=policy['reset_on_wrong'])
+        _attach_choice_submit_feedback(repo, wrong, question_snapshot, res, answer, base_path)
+        if res.get('auto_show_solution'):
+            c.execute('insert into learning_views values(?,?,?) on conflict(student_id,question_id) do update set viewed_at=excluded.viewed_at',(actor,wrong['question_id'],now()))
         if _transaction:c.commit()
         return res
     except Exception:
@@ -623,36 +714,17 @@ def api(repo,user,action,p,base_path=""):
     if action=='response-review-batch': return response_workflow.review_batch(repo,user,p)
     if action=='response-review': return response_workflow.review_or_correct(repo,user,p)
     if action=='response-correct': return response_workflow.review_or_correct(repo,user,p,correction=True)
-    if action=='submit': return submit(repo,actor,p)
+    if action=='submit': return submit(repo,actor,p,base_path=base_path)
     if action=='solution':
         w=repo._require_wrong_question_student(actor,p['wrong_id'])
         if c.execute('select grading_status from assessment_sessions where id=?',(w['assessment_id'],)).fetchone()[0]!='published': raise PermissionDenied('尚未发布')
         c.execute('insert into learning_views values(?,?,?) on conflict(student_id,question_id) do update set viewed_at=excluded.viewed_at',(actor,w['question_id'],now()));c.commit()
         s=snapshot(c,w)
-        q=repo.get_question(w['question_id'])
         school_id = user.get("school_id") if hasattr(user, "get") else None
         if not school_id:
             owner = c.execute("select school_id from users where id=?", (actor,)).fetchone()
             school_id = owner["school_id"] if owner else ""
-        content = snapshot_content(c, s["id"], school_id)
-        if content is not None:
-            item = content["document"]
-            if content["child_key"]:
-                child = next((row for row in item["children"] if row["key"] == content["child_key"]), {})
-                answer = child.get("answer_md", "")
-                analysis = child.get("analysis_md", "")
-            else:
-                answer = item.get("answer_md", "")
-                analysis = item.get("analysis_md", "")
-            return {
-                "answer": answer,
-                "analysis": analysis,
-                "solution_html": render_snapshot_solution(c,s["id"],school_id,base_path),
-                "message": "答案与解析已显示",
-                "solution_available": bool(render_snapshot_content(c,s["id"],school_id,base_path,include_solution=True) and (answer or analysis)),
-            }
-        from .fill_rules import reference_answer
-        return dict(answer=reference_answer(loads(s['grading_rule_json'],{})),analysis=q['analysis'],message='答案与解析已显示')
+        return snapshot_solution_payload(repo, w, s, school_id, base_path)
     if user['role'] not in ('admin','teacher'): raise PermissionDenied('需要教师身份')
     if action=='settings':
         group=c.execute('select * from class_groups where id=? and school_id=?',(p['class_id'],user['school_id'])).fetchone()

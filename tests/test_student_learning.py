@@ -655,3 +655,80 @@ class StudentLearningTests(unittest.TestCase):
         self.assertEqual('correct', attempt['outcome'])
         self.assertEqual(1, attempt['self_reported'])
         self.assertIn('巩固进度 1 / 5', attempt['progress_message'])
+
+    def test_choice_submit_returns_feedback_and_auto_expands_solution_only_when_wrong(self):
+        exam = next(w for w in student_learning.wrongs(self.repo, self.user) if w['kind'] in student_learning.CHOICE)
+        self.repo.confirm_question_tags(
+            'user-teacher-li',
+            exam['question_id'],
+            knowledge_node_ids=['kn-pep2019-r1-c04-s03'],
+            ability_tag_ids=[],
+            literacy_tag_ids=[],
+        )
+        rule = json.loads(exam['snapshot']['grading_rule_json'])
+        correct_ans = ''.join(sorted(set(str(rule['answer']))))
+        wrong_ans = next(k for k in ('A', 'B', 'C', 'D') if k not in correct_ans)
+        self.c.execute('delete from learning_views where student_id=? and question_id=?', (self.user['id'], exam['question_id']))
+        self.c.commit()
+
+        # Submitting wrong choice returns immediate feedback, auto-expanded solution, and knowledge tags.
+        wrong_res = learning.submit(
+            self.repo,
+            self.user['id'],
+            dict(wrong_id=exam['id'], unified='1', answer=wrong_ans, request_key='choice-fb-wrong'),
+        )
+        self.assertEqual('wrong', wrong_res['outcome'])
+        self.assertEqual('verify', wrong_res['purpose'])
+        self.assertTrue(wrong_res['auto_show_solution'])
+        self.assertIn('solution', wrong_res)
+        self.assertEqual([wrong_ans], wrong_res['choice_feedback']['wrong_selected'])
+        self.assertEqual(list(correct_ans), wrong_res['choice_feedback']['correct'])
+        self.assertTrue(wrong_res['knowledge_tags'])
+        # Idempotent replay matches identically.
+        replay = learning.submit(
+            self.repo,
+            self.user['id'],
+            dict(wrong_id=exam['id'], unified='1', answer=wrong_ans, request_key='choice-fb-wrong'),
+        )
+        self.assertEqual(wrong_res['choice_feedback'], replay['choice_feedback'])
+        self.assertEqual(wrong_res['auto_show_solution'], replay['auto_show_solution'])
+        self.assertEqual(wrong_res['solution'], replay['solution'])
+        # Because solution was auto-shown on wrong submit, an immediate same-day retry records purpose='learn'.
+        same_day_retry = learning.submit(
+            self.repo,
+            self.user['id'],
+            dict(wrong_id=exam['id'], unified='1', answer=correct_ans, request_key='choice-fb-retry-today'),
+        )
+        self.assertEqual('correct', same_day_retry['outcome'])
+        self.assertEqual('learn', same_day_retry['purpose'])
+        self.assertFalse(same_day_retry['auto_show_solution'])
+        self.assertNotIn('solution', same_day_retry)
+        self.assertEqual([], same_day_retry['choice_feedback']['wrong_selected'])
+
+        # Correct choice on fresh trial does NOT auto-expand solution and does not touch learning_views.
+        trial_ok = self.trial()
+        ok_res = student_learning.api(self.repo, self.user, 'bank-submit', dict(trial_id=trial_ok['id'], answer='B'))
+        self.assertEqual('correct', ok_res['outcome'])
+        self.assertFalse(ok_res['auto_show_solution'])
+        self.assertNotIn('solution', ok_res)
+        self.assertEqual(['B'], ok_res['choice_feedback']['correct'])
+
+        # Wrong choice on trial returns auto_show_solution without setting student_bank_trials.viewed_at.
+        q_bad = self.repo.create_question('user-teacher-li', '试做答错新题', {'A': '甲', 'B': '乙'}, {'answer': 'B'}, '解析', 'single_choice', '测试', '高三', '', 'medium')['id']
+        start_bad = student_learning.api(self.repo, self.user, 'bank-start', dict(question_id=q_bad, request_key='start-bad-choice'))
+        trial_bad = student_learning.owned_trial(self.c, self.user, start_bad['url'].split('=')[1])
+        bad_res = student_learning.api(self.repo, self.user, 'bank-submit', dict(trial_id=trial_bad['id'], answer='A'))
+        self.assertEqual('wrong', bad_res['outcome'])
+        self.assertTrue(bad_res['auto_show_solution'])
+        self.assertIn('solution_html', bad_res['solution'])
+        self.assertEqual(['A'], bad_res['choice_feedback']['wrong_selected'])
+        self.assertEqual(['B'], bad_res['choice_feedback']['correct'])
+        row = self.c.execute('select viewed_at from student_bank_trials where id=?', (trial_bad['id'],)).fetchone()
+        self.assertIsNone(row['viewed_at'])
+
+        # Multiple-choice partial selection distinguishes missed options from wrong selections.
+        mc_fb = learning.choice_feedback_for_rule('multiple_choice', {'answer': 'AC'}, 'A', 'wrong')
+        self.assertEqual(['A'], mc_fb['selected'])
+        self.assertEqual(['A', 'C'], mc_fb['correct'])
+        self.assertEqual([], mc_fb['wrong_selected'])
+        self.assertEqual(['C'], mc_fb['missed'])

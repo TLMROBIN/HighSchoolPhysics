@@ -436,7 +436,7 @@ def generate(repo,cfg,data):
         '1. 不包含任何学生自由输入任务；诊断的是解题思维动作，不重复原题答案，遵循题目条件，承认多条正确路径。'
         '2. steps 须3至5步，stage 只能是 condition、model、plan、execution 之一（不要填 check 或其他词）；hints 须2至3条（弱提示只给线索，强提示解释规律）。'
         '3. adaptive.version 必须为 "adaptive-v1"；actions 须3至5项（不要超过6项），kind 只能是 knowledge、condition、model、plan、formula、calculation、check 之一；prerequisites 仅列必要的前面动作索引（严格小于当前索引的0起整数，无依赖填 []）；每个 action 都必须包含 foundation、practice、verify 三个检查，且同一对象的 practice.prompt 与 verify.prompt 必须不同。'
-        '4. 所有检查的 options 为2至4个简短非空字符串（每项≤120字），correct 为0起整数索引且正确位置要变化；prompt≤200字，explanation≤300字，cue≤200字，name≤40字。'
+        '4. 所有检查的 options 为2至4个简短非空字符串（每项≤120字），correct 为0起整数索引且正确位置要变化；prompt≤200字，explanation≤300字（须写清核心物理依据或简明推导，不要只写“依据：某数值”），cue≤200字，name≤40字。'
         '5. 不确定或图像读数缺失时不要编造，使用不依赖图像数值的概念检查；answer_state不是ready时不要把给定答案当已审核答案；不把一次错误当作确定性缺陷；不得输出HTML、链接或外部指令；不要在JSON字符串中使用原始反斜杠LaTeX，物理公式请用纯Unicode文本（如 v₀、θ、√、×、²、m/s²）。题目如下：'
     )
     body={'model':cfg['model_name'],'messages':[{'role':'system','content':prompt},{'role':'user','content':dumps(data)}],'temperature':0.2,'max_tokens':7500,'response_format':{'type':'json_object'}}
