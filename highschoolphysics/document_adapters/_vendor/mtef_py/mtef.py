@@ -48,6 +48,12 @@ class MTEF:
         self.mProduct = Helper.bytes2int(self.reader.read(1)) # uint8
         self.mVersion = Helper.bytes2int(self.reader.read(1)) # uint8
         self.mVersionSub = Helper.bytes2int(self.reader.read(1)) # uint8
+        # 本解析器只实现 MTEF v5（MathType DSMT6）布局。旧版 Equation 3.x
+        # （v3 等）头部与记录结构不同，按 v5 误读长度字节会在
+        # readDimensionArrays 中死循环；这里直接判为不可解析。
+        if self.mMtefVer != 5:
+            self.Valid = False
+            return
         self.mApplication, _ = self.readNullTerminatedString()
         self.mInline = Helper.bytes2int(self.reader.read(1)) # uint8
 
@@ -178,8 +184,9 @@ class MTEF:
         err = None
         while True:
             p = self.reader.read(1)
-            if len(p) != 1:
+            if p is None or len(p) != 1:
                 err = 'MTEF.readNullTerminatedString.error: read byte error'
+                break
             if p[0] == 0:
                 break
             buf.append(p)
@@ -295,8 +302,13 @@ class MTEF:
                 print('(DEBUG)MTEF.readDimensionArrays:break with size=', size)
                 break
 
-            ch = 0 # uint8
-            ch =  Helper.bytes2int(self.reader.read(1))
+            raw = self.reader.read(1)
+            if raw is None or len(raw) != 1:
+                # 数据截断时 read 返回空字节；继续循环会把空读当成 0
+                # 无限累加导致死循环，这里必须终止并标记非法。
+                self.Valid = False
+                return shareData['array'], 'MTEF.readDimensionArrays: read byte error'
+            ch = Helper.bytes2int(raw) # uint8
 
             # print('(DEBUG)MTEF.readDimensionArrays.ch:', ch)
 
@@ -1354,6 +1366,8 @@ class MTEF:
                     eqn = MTEF()
                     eqn.reader = BytesIO(eqnBody)
                     eqn.readRecord()
+                    if not eqn.Valid:
+                        return eqn, 'MTEF.Open: unsupported or invalid MTEF data'
                     eqn.makeAST()
                     return eqn, None
 

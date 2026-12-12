@@ -37,7 +37,7 @@ MAX_OLE_OBJECTS = 512
 MAX_OLE_OBJECT_BYTES = 5 * 1024 * 1024
 MAX_OLE_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_MTEF_OUTPUT_BYTES = 8 * 1024 * 1024
-DOCX_ADAPTER_VERSION = "1.6.2"
+DOCX_ADAPTER_VERSION = "1.6.3"
 
 
 def _run_markitdown(source_path):
@@ -209,8 +209,7 @@ def _reconcile_markitdown_blocks(native_blocks, markitdown_markdown):
 
 class DocxAdapterError(AdapterError):
     def __init__(self, code, message):
-        self.code = code
-        super().__init__(message)
+        super().__init__(code, message)
 
 
 def _q(namespace, name):

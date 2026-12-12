@@ -1,10 +1,12 @@
 import io
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import stat
+import sys
 import tempfile
 import threading
 import unittest
@@ -294,7 +296,7 @@ class DocumentAdapterTests(unittest.TestCase):
             self.assertEqual(issue["details"]["shape_name"], "矩形 6")
             self.assertEqual(issue["details"]["geometry"], "rect")
             self.assertEqual(issue["details"]["extent_emu"], {"cx": "6330950", "cy": "3599180"})
-            self.assertEqual(result["manifest"]["adapter_version"], "1.6.2")
+            self.assertEqual(result["manifest"]["adapter_version"], "1.6.3")
 
     def test_docx_counts_each_embedded_ole_object_once(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -362,6 +364,38 @@ class DocumentAdapterTests(unittest.TestCase):
     def test_mtef_replacement_character_requires_visible_source_fallback(self):
         self.assertEqual(_normalise_formula("$F^{\ufffd}+mg=ma$"),
                          (None, "formula_contains_replacement_character"))
+
+    def test_docx_adapter_error_keeps_code_and_message(self):
+        from highschoolphysics.document_adapters.docx_native import DocxAdapterError
+        error = DocxAdapterError("invalid_adapter_output", "The MathType decoder returned invalid output")
+        self.assertIsInstance(error, AdapterError)
+        self.assertEqual(error.code, "invalid_adapter_output")
+        self.assertIn("The MathType decoder returned invalid output", str(error))
+
+    def test_mtef_worker_rejects_legacy_v3_equation_without_hanging(self):
+        fixture = Path(__file__).parent / "fixtures" / "mtef" / "legacy-v3.ole"
+        payload = json.dumps({"rId1": base64.b64encode(fixture.read_bytes()).decode("ascii")}).encode("utf-8")
+        process = subprocess.run(
+            [sys.executable, "-m", "highschoolphysics.document_adapters.mtef_worker"],
+            input=payload, capture_output=True, timeout=30,
+            cwd=str(Path(__file__).resolve().parents[1]),
+        )
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(json.loads(process.stdout)["rId1"], {"status": "failed", "code": "mtef_parse_failed"})
+
+    def test_docx_legacy_mtef_v3_object_stays_blocked_with_visible_preview(self):
+        fixture = Path(__file__).parent / "fixtures" / "mtef" / "legacy-v3.ole"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.docx"
+            make_docx(path, include_ole=True, ole_payload=fixture.read_bytes())
+            store = DocumentStore(Path(directory) / "documents")
+            result = convert_docx(path, store, "school-1", "doc-ole-v3", "conv-ole-v3", "b" * 64, timeout_seconds=30)
+            self.assertEqual(result["manifest"]["embedded_formula_converted_count"], 0)
+            self.assertEqual(result["manifest"]["embedded_formula_unresolved_count"], 1)
+            self.assertEqual(result["markdown"].count("![公式预览（待复核）](asset:"), 1)
+            issue = next(issue for issue in result["manifest"]["issues"] if issue["code"] == "embedded_formula_unconverted")
+            self.assertEqual(issue["severity"], "blocking")
+            self.assertEqual(issue["details"]["reason"], "mtef_parse_failed")
 
     def test_legacy_doc_routes_through_pdf_recognition_and_keeps_source_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
