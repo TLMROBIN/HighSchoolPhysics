@@ -486,10 +486,82 @@ class Pipeline:
         self.state.setdefault('blank_preamble_evidence', {})[asset_id] = evidence
         return True
 
+    def preamble_figure_binding(self, task, block, first_block, assigned, page):
+        source = self.state['paper']['files']['paper']
+        locator = block.get('source_locator', {})
+        if (block['id'] in assigned or not block.get('asset_ids')
+                or block.get('type') != 'paragraph' or locator.get('kind') != 'word'
+                or locator.get('part') != 'word/document.xml'
+                or Path(source['path']).suffix.lower() != '.docx'):
+            raise Halt('preamble_figure_scope_invalid')
+        if block is first_block:
+            if locator.get('paragraph_index') != 1 or page != 1:
+                raise Halt('preamble_figure_scope_invalid')
+        else:
+            first_review = self.state.get('preamble_figure_reviews', {}).get(first_block['id'], {})
+            first_title = ASSET_URI_RE.sub('', first_block.get('markdown', '')).strip()
+            title = ASSET_URI_RE.sub('', block.get('markdown', '')).strip()
+            if (page < 2 or not first_title or title != first_title
+                    or not set(block['asset_ids']).issubset(first_review.get('receipt', {}).get('assets', {}))):
+                raise Halt('preamble_figure_scope_invalid')
+        conversion = self.conn.execute('select layout_key from document_conversions where id=?',
+                                       (task['conversion_id'],)).fetchone()
+        preview = self.store.read(str(Path(conversion['layout_key']).parent/'preview.pdf'),
+                                  max_bytes=100*1024*1024)
+        assets = {}
+        for asset_id in block['asset_ids']:
+            rows = self.conn.execute("""select a.storage_key, a.sha256, r.asset_role
+                from document_assets a join conversion_asset_refs r on r.asset_id=a.id
+                where r.conversion_id=? and a.id=? and a.school_id=?""",
+                (task['conversion_id'], asset_id, self.actor['school_id'])).fetchall()
+            if not rows or any(row['asset_role'] != 'figure' for row in rows):
+                raise Halt('preamble_asset_is_not_source_figure')
+            self.store.read(rows[0]['storage_key'], rows[0]['sha256'], max_bytes=25*1024*1024)
+            assets[asset_id] = rows[0]['sha256']
+        return {'paper_sha256': source['sha256'], 'preview_sha256': hashlib.sha256(preview).hexdigest(),
+                'conversion_id': task['conversion_id'], 'block_id': block['id'],
+                'block_sha256': canonical_sha256(block), 'assets': assets}
+
+    def accept_agent_preamble_review(self, receipt):
+        """Record a visual decision about every image in an unassigned DOCX title block."""
+        self.check_stop()
+        if self.state['stage'] != 'review_paper':
+            raise Halt('paper_review_stage_required')
+        if (not isinstance(receipt, dict) or not isinstance(receipt.get('reviewer'), str)
+                or not receipt['reviewer'].strip() or not isinstance(receipt.get('note'), str)
+                or len(receipt['note'].strip()) < 20):
+            raise Halt('visual_evidence_note_required')
+        if (not isinstance(receipt.get('page_image_sha256'), str)
+                or not re.fullmatch(r'[0-9a-f]{64}', receipt['page_image_sha256'])
+                or type(receipt.get('page')) is not int):
+            raise Halt('visual_page_image_hash_required')
+        layout, _ = self.layout(self.state['paper_task'])
+        blocks = layout['blocks']
+        block = next((entry for entry in blocks if entry['id'] == receipt.get('block_id')), None)
+        if block is None:
+            raise Halt('preamble_figure_scope_invalid')
+        assigned = {span['block_id'] for entry in self.items()
+                    for span in entry['document']['source_spans']}
+        assigned.update(span['block_id'] for entry in self.state.get('deferred_items', {}).values()
+                        for span in entry['source_spans'])
+        task = ingestion.get_task(self.conn, self.actor, self.state['paper_task'])
+        expected = self.preamble_figure_binding(task, block, blocks[0], assigned, receipt['page'])
+        if any(receipt.get(key) != value for key, value in expected.items()):
+            raise Halt('preamble_visual_receipt_evidence_mismatch')
+        reviews = self.state.setdefault('preamble_figure_reviews', {})
+        prior = reviews.get(block['id'])
+        if prior and prior['receipt'] != receipt:
+            raise Halt('visual_receipt_changed')
+        if not prior:
+            self.check_stop()
+            reviews[block['id']] = {'receipt': receipt, 'actor_id': self.actor['id'], 'at': time.time()}
+            self.save()
+        return reviews[block['id']]
+
     def defer_item(self, item_id, reason):
         """Keep an incomplete source item for later without publishing it."""
         initial_stage = self.state['stage']
-        if initial_stage not in ('review_paper', 'attach_answers') or len(reason.strip()) < 8:
+        if initial_stage not in ('review_paper', 'attach_answers', 'watchdog_content') or len(reason.strip()) < 8:
             raise Halt('deferral_requires_paper_review_and_reason')
         if initial_stage == 'attach_answers' and 'attach_answers' in self.state.get('actions', {}):
             raise Halt('cannot_defer_after_answer_attachment_started')
@@ -509,6 +581,21 @@ class Pipeline:
                        'number':item['document']['number'], 'document_sha256':canonical_sha256(item['document']),
                        'source_spans':item['document']['source_spans'], 'reason':reason,
                        'request_key':self.key(name)}
+            if initial_stage == 'watchdog_content':
+                review_key = 'watchdog_content-'+item_id
+                reviews = [*self.state.get('rejected_reviews', []), self.state.get('reviews', {})]
+                blocked_review = next((
+                    (key, entry) for review in reversed(reviews) for key, entry in review.items()
+                    if (key == review_key or key.startswith(review_key+'-'))
+                    and entry['result'].get('verdict') == 'blocked'
+                ), None)
+                if (item_id not in self.state.get('sample', [])
+                        or item_id in self.state.get('watchdog_content_done', [])
+                        or self.state.get('reviewed_answers', {}).get(item_id) != payload['document_sha256']
+                        or blocked_review is None):
+                    raise Halt('content_deferral_requires_blocked_watchdog_item')
+                payload['blocked_review_key'], blocked_entry = blocked_review
+                payload['blocked_review_sha256'] = canonical_sha256(blocked_entry)
         def apply(value):
             conn=self.conn
             fingerprint=canonical_sha256(value)
@@ -527,7 +614,9 @@ class Pipeline:
                 conn.execute("update question_import_batches set item_count=(select count(*) from parsed_question_items where import_batch_id=question_import_batches.id and disposition='active') where id=?",(row['import_batch_id'],))
                 result={'item_id':value['item_id'],'number':value['number'],'status':'deferred'}
                 conn.execute("insert into content_operation_keys(school_id,actor_id,operation,request_key,request_hash,result_json) values(?,?,'defer_import_item',?,?,?)",(self.actor['school_id'],self.actor['id'],value['request_key'],fingerprint,json.dumps(result,ensure_ascii=False)))
-                ingestion._audit(conn,self.actor,'document_item_deferred','parsed_question_item',value['item_id'],{'number':value['number'],'reason':value['reason'],'document_sha256':value['document_sha256']})
+                audit = {key: value[key] for key in ('number', 'reason', 'document_sha256',
+                         'blocked_review_key', 'blocked_review_sha256') if key in value}
+                ingestion._audit(conn,self.actor,'document_item_deferred','parsed_question_item',value['item_id'],audit)
                 conn.commit()
                 return result
             except Exception:
@@ -537,6 +626,9 @@ class Pipeline:
         self.state['paper']['partial']=True
         if initial_stage == 'attach_answers':
             self.state['stage'] = 'confirm_paper'
+        if initial_stage == 'watchdog_content':
+            self.state['sample'] = [entry for entry in self.state['sample'] if entry != item_id]
+            self.state.get('reviewed_answers', {}).pop(item_id, None)
         self.state.get('reviewed_paper',{}).pop(item_id,None)
         self.save()
         return result
@@ -615,9 +707,17 @@ class Pipeline:
             row = self.conn.execute("select disposition,document_json from parsed_question_items where id=? and parse_task_id=? and school_id=?",(item_id,self.state['paper_task'],self.actor['school_id'])).fetchone()
             if row is None or row['disposition'] != 'deferred' or canonical_sha256(json.loads(row['document_json'])) != entry['document_sha256']:
                 raise Halt('deferred_item_changed')
+            review_key = entry.get('blocked_review_key')
+            if review_key:
+                reviews = [*self.state.get('rejected_reviews', []), self.state.get('reviews', {})]
+                if not any(review_key in review and canonical_sha256(review[review_key]) == entry['blocked_review_sha256']
+                           for review in reviews):
+                    raise Halt('deferred_content_watchdog_evidence_changed')
         omissions = self.state.get('child_omissions', {})
         by_id = {item['id']: item for item in items}
         for item_id, entry in omissions.items():
+            if item_id in deferred:
+                continue
             item = by_id.get(item_id)
             receipt = self.state.get('agent_visual_paper_receipts', {}).get(item_id, {})
             action = self.state.get('actions', {}).get('paper-'+item_id, {})
@@ -678,9 +778,20 @@ class Pipeline:
                         continue
                 raise Halt('blocking_conversion_issue')
         assigned = active_blocks | deferred_blocks
+        preamble_reviews = self.state.get('preamble_figure_reviews', {})
+        if preamble_reviews:
+            by_block_id = {block['id']: block for block in layout['blocks']}
+            if preamble_reviews.keys() - by_block_id.keys():
+                raise Halt('preamble_visual_receipt_evidence_mismatch')
+            for block_id, review in preamble_reviews.items():
+                receipt = review['receipt']
+                expected = self.preamble_figure_binding(task, by_block_id[block_id], layout['blocks'][0],
+                                                        assigned, receipt['page'])
+                if receipt.get('block_id') != block_id or any(receipt.get(key) != value for key, value in expected.items()):
+                    raise Halt('preamble_visual_receipt_evidence_mismatch')
         # Source figures must not silently disappear from all candidates.
         for block in layout['blocks']:
-            if block.get('asset_ids') and block['id'] not in assigned:
+            if block.get('asset_ids') and block['id'] not in assigned and block['id'] not in preamble_reviews:
                 title_context = block.get('markdown', '') + (layout['blocks'][1].get('markdown', '') if len(layout['blocks']) > 1 else '')
                 is_first_title = (block is layout['blocks'][0] and block.get('source_locator', {}).get('paragraph_index') == 1
                                   and bool(re.search(r'202[2-5].{0,30}(?:考试|物理)',title_context)))
@@ -1517,9 +1628,11 @@ class Pipeline:
                 'sample': self.state['sample'], 'partial': self.state['paper'].get('partial', False),
                 'omitted_subquestions': [{'number': by_id[item_id]['document']['number'], **entry}
                     for item_id, omission in self.state.get('child_omissions', {}).items()
-                    for entry in omission.get('reasons', [])],
+                    for entry in omission.get('reasons', []) if item_id in by_id],
                 'scope': 'question_bank_only', 'deferred_items': [{'number':v['number'],'reason':v['reason']} for v in self.state.get('deferred_items',{}).values()], 'visual_receipts': len(self.state.get('visual_receipts', {})),
                 'watchdog_independence': 'separate_stateless_request; same provider unless explicitly configured'}
+            if 'preamble_figure_reviews' in self.state:
+                self.state['report']['preamble_figure_reviews'] = self.state['preamble_figure_reviews']
             atomic_json(self.directory/'report.json', self.state['report'])
         elif stage == 'complete':
             return stage
@@ -1618,6 +1731,7 @@ def main():
     p = sub.add_parser('defer-item'); p.add_argument('--run', required=True); p.add_argument('--item-id', required=True); p.add_argument('--reason', required=True)
     p = sub.add_parser('visual-receipt'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-paper-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
+    p = sub.add_parser('agent-preamble-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-paper-correction'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-answer-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-answer-correction'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
@@ -1672,6 +1786,9 @@ def main():
                 if args.command == 'agent-paper-review':
                     receipt = json.loads(Path(args.receipt).read_text())
                     print(json.dumps(pipeline.accept_agent_paper_review(receipt), ensure_ascii=False)); return
+                if args.command == 'agent-preamble-review':
+                    receipt = json.loads(Path(args.receipt).read_text())
+                    print(json.dumps(pipeline.accept_agent_preamble_review(receipt), ensure_ascii=False)); return
                 if args.command == 'agent-paper-correction':
                     receipt = json.loads(Path(args.receipt).read_text())
                     print(json.dumps(pipeline.accept_agent_paper_correction(receipt), ensure_ascii=False)); return

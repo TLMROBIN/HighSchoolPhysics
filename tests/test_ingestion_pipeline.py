@@ -49,6 +49,11 @@ class PipelineTests(unittest.TestCase):
         self.initial_count = c.execute('select count(*) from questions').fetchone()[0]
         self.initial_papers = c.execute('select count(*) from papers').fetchone()[0]
         self.knowledge = c.execute("select id from knowledge_nodes where enabled=1 limit 1").fetchone()[0]
+        admin_id = c.execute("select id from users where role='admin' limit 1").fetchone()[0]
+        PhysicsRepository(c).save_provider_config(
+            actor_id=admin_id, provider_kind='mineru_api', provider_name='MinerU fixture',
+            model_name='vlm', api_endpoint='https://mineru.net', secret='test-only-mineru-token',
+            enabled=True, daily_call_limit=5)
         c.close()
         files = {}
         for role in ('paper','answers'):
@@ -296,6 +301,52 @@ class PipelineTests(unittest.TestCase):
             p.tick()
         self.assertEqual(p.conn.execute('select count(*) from questions').fetchone()[0],self.initial_count)
 
+    def test_deferral_during_content_watchdog_preserves_passes_and_blocked_evidence(self):
+        self.advance('watchdog_content')
+        self.assertEqual(self.tick(), 'watchdog_content')
+
+        def reject(*args, **kwargs):
+            return {'verdict': 'blocked', 'reason': '印刷答案的关键条件无法从原卷题设确定。'}
+
+        p = workflow.Pipeline(self.run, reviewer=reject)
+        first, second = p.items()
+        reason = '原卷缺少支持选项的关键条件，保留印刷答案等待复核。'
+        with self.assertRaisesRegex(workflow.Halt, 'content_deferral_requires_blocked_watchdog_item'):
+            p.defer_item(second['id'], reason)
+        with self.assertRaisesRegex(workflow.Halt, 'watchdog_quality_failure') as failure:
+            p.tick()
+        p.halt(str(failure.exception))
+        with self.assertRaisesRegex(workflow.Halt, 'watchdog_stop'):
+            p.defer_item(second['id'], reason)
+        p.close()
+
+        with patch('sys.argv', ['pipeline', 'resume', '--run', str(self.run), '--reason', reason]):
+            with patch('builtins.print'):
+                workflow.main()
+        p = workflow.Pipeline(self.run)
+        blocked_key = 'watchdog_content-'+second['id']
+        blocked = p.state['rejected_reviews'][-1][blocked_key]
+        self.assertEqual(p.defer_item(second['id'], reason)['status'], 'deferred')
+        self.assertEqual(p.defer_item(second['id'], reason)['status'], 'deferred')
+        self.assertEqual(p.state['sample'], [first['id']])
+        self.assertEqual(p.state['watchdog_content_done'], [first['id']])
+        self.assertNotIn(second['id'], p.state['reviewed_answers'])
+        self.assertEqual(p.state['deferred_items'][second['id']]['blocked_review_sha256'],
+                         workflow.canonical_sha256(blocked))
+        with patch.dict(blocked, {'fingerprint': 'changed'}):
+            with self.assertRaisesRegex(workflow.Halt, 'deferred_content_watchdog_evidence_changed'):
+                p.validate_inventory()
+        row = p.conn.execute('select document_json from parsed_question_items where id=?', (second['id'],)).fetchone()
+        self.assertEqual(json.loads(row['document_json']), second['document'])
+        p.close()
+
+        self.advance('complete')
+        p = workflow.Pipeline(self.run); self.addCleanup(p.close)
+        self.assertEqual(p.state['watchdog_tags_done'], [first['id']])
+        self.assertEqual(p.state['report']['deferred_items'], [{'number': '2', 'reason': reason}])
+        self.assertEqual(p.conn.execute('select count(*) from questions').fetchone()[0], self.initial_count+1)
+        self.assertFalse(workflow.monitor(self.run)['stopped'])
+
     def test_replays_exact_save_after_crash_between_db_commit_and_state_save(self):
         self.advance('review_paper')
         p = workflow.Pipeline(self.run,reviewer=good_review)
@@ -373,6 +424,91 @@ class PipelineTests(unittest.TestCase):
             z.writestr('word/_rels/document.xml.rels','<Relationships><Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>')
             z.writestr('word/media/image1.png',changed)
         self.assertFalse(p.blank_original_preamble_asset({'conversion_id':'conversion'},'asset'))
+
+    def test_preamble_review_binds_decorations_and_preserves_orphan_figure_validation(self):
+        from PIL import Image
+
+        source = self.root/'paper.docx'
+        with zipfile.ZipFile(source, 'w') as archive:
+            archive.writestr('[Content_Types].xml', '<Types/>')
+            archive.writestr('word/document.xml', '<w:document xmlns:w="%s"><w:body/></w:document>'
+                             % workflow.W[1:-1])
+        self.paper['files']['paper'] = {'path': str(source), 'sha256': workflow.digest_file(source)}
+        self.run = self.root/'preamble-run'
+        workflow.create_run(self.run, self.db, self.actor, self.paper)
+
+        def preamble_converter(source_path, original_name, store, school_id, *args, **kwargs):
+            result = converter(source_path, original_name, store, school_id, *args, **kwargs)
+            image = io.BytesIO()
+            Image.new('RGB', (12, 10), (20, 90, 160)).save(image, format='PNG')
+            locator = {'kind': 'word', 'part': 'word/document.xml', 'paragraph_index': 1}
+            asset = store.store_asset(school_id, image.getvalue(), locator)
+            block = {'id': 'cover', 'type': 'paragraph', 'page': 1, 'column': 0, 'order': 0,
+                     'bbox': [0, 0, 1, 1],
+                     'markdown': '![校徽](asset:%s)2027届高三物理限时训练（9）' % asset['id'],
+                     'asset_ids': [asset['id']], 'source_locator': locator, 'issues': []}
+            for existing in result['document']['blocks']:
+                existing['order'] = 1 if existing['id'] == 'b0' else 3
+            result['document']['blocks'][1]['page'] = 2
+            result['document']['pages'].append(dict(result['document']['pages'][0], page=2))
+            result['document']['blocks'].insert(0, block)
+            result['document']['blocks'].insert(2, dict(block, id='repeated-title', order=2, page=2,
+                source_locator=dict(locator, paragraph_index=3)))
+            result['document']['assets'] = [{k: asset[k] for k in
+                ('id', 'sha256', 'mime_type', 'byte_size', 'width_px', 'height_px')}]
+            result['assets'] = [asset]
+            return result
+
+        p = workflow.Pipeline(self.run, reviewer=good_review)
+        self.addCleanup(p.close)
+        self.assertEqual(p.tick(), 'wait_paper')
+        document_worker.run_once(self.db, converter=preamble_converter)
+        self.assertEqual(p.tick(), 'review_paper')
+        with self.assertRaisesRegex(workflow.Halt, 'unassigned_source_figure: cover'):
+            p.tick()
+        layout, manifest = p.layout(p.state['paper_task'])
+        cover = layout['blocks'][0]
+        task = document_ingestion.get_task(p.conn, p.actor, p.state['paper_task'])
+        receipt = p.preamble_figure_binding(task, cover, cover, set(), 1)
+        receipt.update(reviewer='视觉审核者', page=1, page_image_sha256='a'*64,
+                       note='已核对原卷预览第一页，卷首蓝色校徽位于标题，第一道题及其图示另起段落。')
+        before = p.items()
+        for bad in (dict(receipt, assets={}), dict(receipt, page=2),
+                    dict(receipt, preview_sha256='b'*64), dict(receipt, block_id='b0')):
+            with self.assertRaises(workflow.Halt):
+                p.accept_agent_preamble_review(bad)
+        audit = p.accept_agent_preamble_review(receipt)
+        self.assertEqual(p.accept_agent_preamble_review(receipt), audit)
+        with self.assertRaisesRegex(workflow.Halt, 'unassigned_source_figure: repeated-title'):
+            p.validate_inventory()
+        repeat = next(block for block in layout['blocks'] if block['id'] == 'repeated-title')
+        binding = p.preamble_figure_binding(task, repeat, cover, set(), 2)
+        repeated_audit = p.accept_agent_preamble_review(dict(receipt, **binding, page=2))
+        self.assertEqual(p.validate_inventory(), before)
+        with self.assertRaisesRegex(workflow.Halt, 'visual_receipt_changed'):
+            p.accept_agent_preamble_review(dict(receipt, reviewer='另一人'))
+        with self.assertRaisesRegex(workflow.Halt, 'preamble_figure_scope_invalid'):
+            p.preamble_figure_binding(task, cover, cover, {'cover'}, 1)
+
+        orphan = copy.deepcopy(cover)
+        orphan['id'] = 'orphan-question-figure'
+        orphan['markdown'] = '![题图](asset:%s)第2题' % cover['asset_ids'][0]
+        layout['blocks'].append(orphan)
+        with patch.object(p, 'layout', return_value=(layout, manifest)):
+            with self.assertRaisesRegex(workflow.Halt, 'unassigned_source_figure: orphan-question-figure'):
+                p.validate_inventory()
+            with self.assertRaisesRegex(workflow.Halt, 'preamble_figure_scope_invalid'):
+                p.accept_agent_preamble_review(dict(receipt, block_id=orphan['id'], page=2))
+            self.assertEqual(binding['assets'], receipt['assets'])
+            with self.assertRaisesRegex(workflow.Halt, 'preamble_figure_scope_invalid'):
+                p.preamble_figure_binding(task, dict(repeat, asset_ids=['other']), cover, set(), 2)
+            cover['markdown'] += '改动'
+            with self.assertRaisesRegex(workflow.Halt, 'preamble_visual_receipt_evidence_mismatch'):
+                p.validate_inventory()
+        self.assertEqual(p.tick(), 'review_paper')
+        self.advance('complete')
+        report = json.loads((self.run/'report.json').read_text())
+        self.assertEqual(report['preamble_figure_reviews'], {'cover': audit, 'repeated-title': repeated_audit})
 
     def test_first_stop_reason_is_preserved_across_watchdog_and_runner(self):
         p = workflow.Pipeline(self.run); self.addCleanup(p.close)

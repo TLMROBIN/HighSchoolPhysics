@@ -103,6 +103,19 @@ python3 -m highschoolphysics.ingestion_pipeline visual-receipt \
 
 回执哈希不匹配会拒绝；正文再变动会使已核验记录失效。
 
+DOCX 原卷首段的未归属插图若经目检确认均为校徽、空白占位等装饰，可在 `review_paper` 阶段使用
+`agent-preamble-review --run <任务目录> --receipt <回执JSON>`。先保留原 STOP 证据并记录核实结论，再用
+`resume` 恢复，在运行下一次 tick 前提交回执。回执包含 `reviewer`、逐张说明用途的 `note`、
+`page: 1`、第一页图的 `page_image_sha256`、`paper_sha256`、`preview_sha256`、`conversion_id`、
+`block_id`、转换块的规范 JSON 哈希 `block_sha256` 及该块所有插图 ID 到 SHA-256 的映射 `assets`。
+回执由流水线绑定当前原卷、转换和预览，留存在状态及最终报告。后面若有文字完全相同的重复标题，
+且其中每张图都是首段已核查的同一资产，也须对该处卷题单独目检并用实际页码和页图哈希提交回执。
+实际题图、公式证据和转换告警继续走各自的审核门禁，逐题视觉、内容和标签 watchdog 照常运行。
+
+内容 watchdog 如已明确指出某道题缺少判定依据，且原件复核后仍无法补齐，可保留 STOP 及失败回执，
+记录原因并执行 `resume`，再用 `defer-item` 暂缓整题。操作绑定失败回执及当前题文版本。
+该题不入库，其他题继续走原有内容和标签门禁，已通过的抽查回执仍有效。
+
 ## 标签纠错回执
 
 标签 watchdog 发现明确错配时，不得直接编辑 run 的 `state.json` 或覆盖模型候选。先核对题目与学校启用的知识点目录，再通过版本锁定的纠错回执更新待采纳提案；该操作保留模型原始候选、失败 watchdog 结果和前后标签，并强制重新运行独立标签 watchdog。只有 watchdog 通过后，流水线才能采纳。
