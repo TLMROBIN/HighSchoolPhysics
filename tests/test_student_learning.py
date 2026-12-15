@@ -759,7 +759,8 @@ class StudentLearningTests(unittest.TestCase):
         self.assertTrue(res['progress_message'])
         self.assertEqual(before, [tuple(r) for r in self.c.execute('select id,initial_answer,outcome from student_responses')])
         # Single non-grouped subjective wrong also supports paper_checked self-report.
-        single = student_learning.wrongs(self.repo, self.user)[0]
+        single = next(w for w in student_learning.wrongs(self.repo, self.user)
+                      if w['assessment_id'] != g['anchor']['assessment_id'])
         self.c.execute('update question_version_snapshots set grading_rule_json=? where id=?', (json.dumps({'type': 'solution'}), single['snapshot']['id']))
         self.c.execute('delete from learning_views where student_id=? and question_id=?', (self.user['id'], single['question_id']))
         self.c.commit()
