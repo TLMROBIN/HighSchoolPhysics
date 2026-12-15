@@ -37,6 +37,56 @@ class AdaptiveTests(unittest.TestCase):
         s=self.start();s=self.event(s,'probe',answer=0);s=self.event(s,'probe',answer=1)
         return self.event(s,'locate',reason='not_recalled')
 
+    def test_student_report_records_frozen_diagnostic_prompt_without_recording_an_answer(self):
+        from html import unescape
+        import re
+        from highschoolphysics import learning, question_reports
+
+        def visible():
+            payload = {**self.p, 'protocol_version': 3}
+            return learning.api(self.repo, self.user, 'diagnosis-state', payload)['state']
+
+        self.start()
+        first = visible()
+        before = {
+            table: [tuple(row) for row in self.c.execute('select * from ' + table)]
+            for table in ('diagnostic_events', 'diagnostic_sessions', 'student_responses', 'redo_attempts')
+        }
+        def report(item, repeat=False):
+            ticket = unescape(re.search(r'data-question-report="([^"]+)"', item['report_button'])[1])
+            payload = {'ticket':ticket, 'category':'formula'}
+            self.assertEqual({'ok': True}, question_reports.submit(self.c, self.user, payload))
+            if repeat:
+                self.assertEqual({'ok': True}, question_reports.submit(self.c, self.user, payload))
+                with self.assertRaises(PermissionDenied):
+                    question_reports.submit(self.c, self.other, payload)
+            return json.loads(ticket.partition('.')[2])[-1]
+
+        display = report(first['step'], repeat=True)
+        self.assertEqual({'prompt', 'options', 'trial_id'}, set(display))
+        self.assertEqual(first, visible())
+        for table, rows in before.items():
+            self.assertEqual(rows, [tuple(row) for row in self.c.execute('select * from ' + table)])
+
+        s = self.event(first, 'finish')
+        self.assertEqual(self.content['practice']['prompt'], report(visible()['exercise'])['prompt'])
+        self.event(s, 'practice', answer=0)
+        self.assertNotIn('report_button', visible()['verification'])
+        row = self.c.execute("select id,result_json from diagnostic_events where action='practice'").fetchone()
+        result = json.loads(row['result_json'])
+        result['at'] = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+        self.c.execute('update diagnostic_events set result_json=? where id=?', (json.dumps(result), row['id']))
+        self.c.commit()
+        self.assertEqual(self.content['verify']['prompt'], report(visible()['verification'])['prompt'])
+        reports = list(self.c.execute('select * from student_question_reports order by id'))
+        self.assertEqual(3, len(reports))
+        self.assertEqual({self.w['snapshot']['id']}, {row['snapshot_id'] for row in reports})
+        self.assertEqual({'a:0', 'practice', 'verify'}, {row['child_key'] for row in reports})
+        teacher = dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone())
+        page = question_reports.staff_page(self.repo, teacher)
+        self.assertIn(self.content['verify']['prompt'], page)
+        self.assertIn('exams?id=assess-week-1#exam-question-', page)
+
     def test_adjacent_causes_have_different_branches_and_evidence(self):
         s=self.block_model();self.assertEqual('foundation',s['step']['node']);self.assertNotIn('correct',json.dumps(s))
         s=self.event(s,'probe',answer=1);self.assertEqual('completed',s['status']);self.assertEqual('knowledge_gap',s['summary']['category']);self.assertFalse(s['exercise']['answered'])

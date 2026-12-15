@@ -108,6 +108,7 @@ def _review_entry(stage, probe, ev, *, reveal_answer, allow_reveal=False):
         'node': ev.get('node') or ev.get('action'),
         'stage': stage,
         'prompt': probe['prompt'],
+        'options': probe['options'],
         'selected_text': _option_text(probe, ev.get('answer')),
         'passed': passed,
         'revealed': bool(reveal_answer),

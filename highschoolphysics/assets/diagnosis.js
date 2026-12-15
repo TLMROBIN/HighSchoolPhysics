@@ -29,7 +29,7 @@
     }
     function adaptiveForm(kind,q,title){
       const btnText=kind==='practice'?'提交小练习':kind==='verify'?'提交再检查':'提交并检查';
-      return `<form data-adaptive-answer="${kind}"><fieldset><legend>${esc(title)}</legend><p>${esc(q.prompt)}</p>${q.options.map((o,i)=>`<label class="diagnosis-option"><input type="radio" name="answer" value="${i}" required><span>${esc(o)}</span></label>`).join('')}<label class="diagnosis-option"><input type="radio" name="answer" value="-1" required><span>还说不清 / 不知道怎么选</span></label></fieldset><button>${btnText}</button></form>`;
+      return `<form data-adaptive-answer="${kind}"><fieldset><legend>${esc(title)}</legend><p>${esc(q.prompt)}</p>${q.options.map((o,i)=>`<label class="diagnosis-option"><input type="radio" name="answer" value="${i}" required><span>${esc(o)}</span></label>`).join('')}<label class="diagnosis-option"><input type="radio" name="answer" value="-1" required><span>还说不清 / 不知道怎么选</span></label></fieldset><button>${btnText}</button>${q.report_button||''}</form>`;
     }
     function renderFeedbackCard(fb,{prefix='刚完成的检查',allowReveal=true}={}){
       if(!fb)return '';
@@ -47,7 +47,7 @@
         detail+='<p class="diagnosis-note">为了准确找出卡点，先不直接剧透答案——下面会顺着这个卡点继续排查，定位完成后立即展示完整解析。</p>';
         detail+=`<button type="button" class="secondary" data-diagnosis-reveal="${esc(fb.node)}">我想先看这一步的答案与解析</button>`;
       }
-      return `<div class="diagnosis-feedback ${cls}">${head}${prompt}${chosen}${detail}</div>`;
+      return `<div class="diagnosis-feedback ${cls}">${head}${prompt}${chosen}${detail}${fb.report_button||''}</div>`;
     }
     function renderExerciseResult(title,item,{hideDetail=false}={}){
       const cls=item.passed===true?'is-pass':item.passed===false?'is-fail':'is-unsure';
@@ -61,7 +61,7 @@
         if(item.passed!==true&&item.reference_text)bodyHtml+=`<p class="diagnosis-fb-meta">参考答案：<strong>${esc(item.reference_text)}</strong></p>`;
         if(item.feedback)bodyHtml+=`<p class="diagnosis-fb-exp">科学依据：${esc(item.feedback)}</p>`;
       }
-      return `<div class="diagnosis-feedback ${cls}">${bodyHtml}</div>`;
+      return `<div class="diagnosis-feedback ${cls}">${bodyHtml}${item.report_button||''}</div>`;
     }
     function renderAdaptive(){
       let html=`<p class="diagnosis-progress">${state.mode==='quick'?'粗略诊断':'精细诊断'} · 已完成 ${state.checked_count} 个检查</p>`;
@@ -110,10 +110,10 @@
       let html=`<p class="diagnosis-progress">${state.mode==='quick'?'粗略诊断':'精细诊断'} · ${progress} · 最初情况：${esc((modern?reports:legacy)[state.self_report]||'待排查')}</p>`;
       if(!modern)html+='<p class="diagnosis-note">这是此前保存的检查记录，继续完成不会改写原记录。</p>';
       if(state.reflection){
-        if(state.step)html+=`<p>刚才检查：${esc(state.step.prompt)}</p>`;
+        if(state.step)html+=`<p>刚才检查：${esc(state.step.prompt)}</p>${state.step.report_button||''}`;
         html+=`<form data-diagnosis-locate><fieldset><legend>${esc(state.reflection.prompt)}</legend>${state.reflection.options.map(o=>`<label class="diagnosis-option"><input type="radio" name="reason" value="${esc(o.value)}" required><span>${esc(o.label)}</span></label>`).join('')}</fieldset><button>记录并继续定位</button></form><p class="diagnosis-note">你的回顾是一条线索，系统还会结合刚才的检查与提示反应。</p><button class="secondary" data-diagnosis-event="finish">结束诊断，继续重做</button>`;
       }else if(state.step){
-        const s=state.step;html+=`<h4>${esc(s.stage)}</h4><p>${esc(s.prompt)}</p>`;
+        const s=state.step;html+=`<h4>${esc(s.stage)}</h4><p>${esc(s.prompt)}</p>${s.report_button||''}`;
         const canAnswer=modern?s.can_answer:!s.answered;
         if(s.hint)html+=`<p class="diagnosis-hint">${s.hint_level===1?'线索提醒':'进一步说明'}：${esc(s.hint)}</p>`;
         if(canAnswer)html+=`<form data-diagnosis-answer><fieldset><legend>${s.answered?'收到提醒后，再试着选一次':'先不看提示，选择你认为合适的一项'}</legend>${s.options.map((o,i)=>`<label class="diagnosis-option"><input type="radio" name="answer" value="${i}" required><span>${esc(o)}</span></label>`).join('')}${modern?'<label class="diagnosis-option"><input type="radio" name="answer" value="-1" required><span>还说不清 / 不知道怎么选</span></label>':''}</fieldset><button>${s.answered?'再检查一次':'检查这一步'}</button></form>`;

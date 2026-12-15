@@ -3615,10 +3615,12 @@ class PhysicsRepository:
             params.extend(node_ids)
         rows = self.conn.execute(
             """
-            select wq.*, q.stem, q.options_json, q.analysis, q.question_type,
+            select wq.*, q.stem, q.options_json, q.analysis, q.question_type, q.version as current_question_version,
+                   r.snapshot_id,
                    a.title as assessment_title, c.name as class_name,
                    mm.level as mastery_level, mm.note as mastery_note
             from wrong_questions wq
+            join student_responses r on r.id = wq.response_id
             join questions q on q.id = wq.question_id
             join assessment_sessions a on a.id = wq.assessment_id
             join class_groups c on c.id = a.class_id

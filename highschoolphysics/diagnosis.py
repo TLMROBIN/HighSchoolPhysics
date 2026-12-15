@@ -170,7 +170,7 @@ def state(c,s):
         index=indices[cursor];step=card['steps'][index]
         attempts=[e for e in events if e['step']==index and e['action']=='answer']
         hints=[e for e in events if e['step']==index and e['action']=='hint']
-        result['step']={'stage':STAGES[step['stage']],'prompt':step['prompt'],'options':step['options'],
+        result['step']={'step_index':index,'stage':STAGES[step['stage']],'prompt':step['prompt'],'options':step['options'],
                         'hint_level':len(hints),'hint':step['hints'][len(hints)-1] if hints else '',
                         'can_hint':len(hints)<len(step['hints']),'answered':bool(attempts)}
         if attempts:
@@ -266,10 +266,44 @@ def _reconcile_watermark(c):
     return (q_row[0], q_row[1], s_count, r_count, t_count)
 
 
-def api(repo,user,action,p):
+def api(repo,user,action,p,*,include_report_buttons=False):
     if not isinstance(p,dict): raise InvalidRequest('请求格式无效')
     if action=='diagnosis-start' and p.get('note'):raise InvalidRequest('诊断只需点选，不接收手写说明')
     c=repo.conn;g,w,data=owned_target(repo,user,p);fp=fingerprint(data)
+    result = _api(repo, user, action, p, g, w, data, fp)
+    if include_report_buttons and result.get('state'):
+        _attach_report_buttons(c, user, w, result['state'])
+    return result
+
+
+def _attach_report_buttons(conn, user, wrong, state):
+    from .question_reports import button
+
+    snapshot = wrong.get('snapshot') or {}
+    binding = wrong.get('_content') or {}
+    version = wrong.get('question_version') if wrong['personal'] else snapshot['question_version']
+    revision = wrong.get('revision_id') if wrong['personal'] else binding.get('revision_id')
+    prompts = [(state.get('step'), '检查', 'step'), (state.get('exercise'), '针对性小练习', 'practice'),
+               (state.get('verification'), '独立再检查', 'verify'), (state.get('last_feedback'), '检查', 'step')]
+    prompts.extend((item, '检查', 'step') for item in state.get('reviews', ()))
+    for item, label, kind in prompts:
+        if not item or 'prompt' not in item:
+            continue
+        key = item.get('node') or kind
+        if 'step_index' in item:
+            key += ':' + str(item['step_index'])
+        item['report_button'] = button(
+            conn, user, 'diagnosis', wrong['question_id'], version, revision=revision,
+            context=state['session_id'], snapshot=snapshot.get('id', ''),
+            assessment=snapshot.get('assessment_id', ''),
+            child=key, label=item.get('stage') or label,
+            diagnostic_display={'prompt': item['prompt'], 'options': item['options'],
+                                'trial_id': wrong.get('trial_id', '')},
+        )
+
+
+def _api(repo, user, action, p, g, w, data, fp):
+    c = repo.conn
     card=c.execute('select * from diagnostic_cards where school_id=? and question_id=? and fingerprint=?',(user['school_id'],w['question_id'],fp)).fetchone()
     if not card:
         enqueue(repo,w['question_id'],data)
