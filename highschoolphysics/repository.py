@@ -2116,7 +2116,7 @@ class PhysicsRepository:
             raise ValueError("Question not found: %s" % question_id)
         if question['school_id'] != actor['school_id']:
             raise PermissionDenied('不可跨学校标注题目')
-        from .question_bank import content
+        from .question_bank import content, require_published_for_tagging
         binding = content(self.conn, question_id, question['school_id'])
         if binding:
             question['content_document'] = binding['document']
@@ -2125,12 +2125,10 @@ class PhysicsRepository:
         knowledge_nodes = [t for t in self.knowledge_nodes() if t['school_id'] == actor['school_id']]
         ability_tags = [t for t in self.ability_tags() if t['school_id'] == actor['school_id']]
         literacy_tags = [t for t in self.literacy_tags() if t['school_id'] == actor['school_id']]
-        provider = self.conn.execute(
-            """select * from provider_configs where school_id=? and provider_kind='llm' and enabled=1
-               order by updated_at desc,created_at desc limit 1""",
-            (question["school_id"],),
-        ).fetchone()
+        from .providers import model_provider
+        provider = model_provider(self.conn, question['school_id'], 'question_tagging')
         if provider is not None:
+            require_published_for_tagging(self.conn,question)
             cache_key = candidate_cache_key(question, ontology_id, PROMPT_VERSION, provider["model_name"] or "")
             existing = self.conn.execute(
                 "select * from question_tag_candidates where question_id=? and cache_key=?",
@@ -2201,6 +2199,14 @@ class PhysicsRepository:
         )
 
     def _generate_model_candidate(self, actor_id, question, ontology_id, knowledge_nodes, ability_tags, literacy_tags, provider):
+        from .providers import model_provider
+        from .question_bank import require_published_for_tagging
+        require_published_for_tagging(self.conn, question)
+        if self.get_question(question['id'])['version'] != question['version']:
+            raise LLMProviderError('question_version_changed', '题文版本已更新，请按当前版本重新生成正式标签')
+        provider = model_provider(self.conn, question['school_id'], 'question_tagging', config_id=provider['id'])
+        if provider is None:
+            raise LLMProviderError('model_purpose_denied', '大模型配置不允许生成题库标签')
         try:
             api_key = self._provider_secret_store().decrypt(provider["secret_ciphertext"])
         except Exception as exc:

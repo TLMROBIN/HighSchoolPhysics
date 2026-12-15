@@ -564,11 +564,17 @@ def process_tag_job(job, db_path=DEFAULT_DB_PATH):
     conn = connect(db_path)
     try:
         repo = PhysicsRepository(conn)
-        if job['source'].startswith('bank:'):
-            from .question_bank import tag_revision
-            expected = json.loads(job.get('result_json') or '{}').get('expected', {})
-            question = repo.get_question(job['question_id'])
-            if not question or question['version'] != job['question_version']:
+        from .question_bank import require_published_for_tagging, tag_revision
+        expected = json.loads(job.get('result_json') or '{}').get('expected', {})
+        question = repo.get_question(job['question_id'])
+        bank_job = job['source'].startswith('bank:')
+        if not bank_job and job['source'] != 'document_import':
+            raise LLMProviderError('model_purpose_denied','未知正式标签任务来源')
+        if not question or question['school_id'] != job['school_id'] or question['version'] != job['question_version']:
+            result = {'question_id':job['question_id'], 'status':'stale', 'expected':expected}
+        elif bank_job:
+            require_published_for_tagging(conn, question)
+            if tag_revision(conn, job['question_id']) != expected.get('tag_revision'):
                 result = {'question_id':job['question_id'], 'status':'stale', 'expected':expected}
             else:
                 candidate = repo.generate_llm_candidates(job['requested_by'], job['question_id'], force=True)
@@ -578,6 +584,7 @@ def process_tag_job(job, db_path=DEFAULT_DB_PATH):
                 stale = question['version'] != job['question_version'] or tag_revision(conn, job['question_id']) != expected.get('tag_revision')
                 result = {'question_id':job['question_id'], 'status':'stale' if stale else 'suggested', 'candidate_id':candidate['id'], 'expected':expected}
         else:
+            require_published_for_tagging(conn, question)
             result = repo.auto_tag_question(job["requested_by"], job["question_id"])
         state = "completed"
         error_code = ""
@@ -585,7 +592,8 @@ def process_tag_job(job, db_path=DEFAULT_DB_PATH):
     except LLMProviderError as exc:
         result = {"question_id": job["question_id"], "status": "failed", "reason": exc.code, 'expected': json.loads(job.get('result_json') or '{}').get('expected', {})}
         error_code = exc.code
-        if job["attempt"] < TAG_JOB_MAX_ATTEMPTS:
+        retryable = exc.code in {'network_error','http_408','http_429','http_500','http_502','http_503','http_504'}
+        if retryable and job["attempt"] < TAG_JOB_MAX_ATTEMPTS:
             state = "queued"
             result_json = json.dumps(result, ensure_ascii=False, sort_keys=True)
             delay = 15 * (2 ** max(0, job["attempt"] - 1))

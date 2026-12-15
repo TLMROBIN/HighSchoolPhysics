@@ -1,33 +1,18 @@
 # 固定试题录入流水线
 
-本流程由程序决定下一步，模型每次只审一题。运行在部署机，以现有教师/管理员身份调用与网页相同的领域函数；不需要把登录 Cookie、SSO 密码或模型密钥交给脚本。用户已确认采用外部 AI Agent 代办方式；CLI 是 Agent 的执行工具，不要求用户手动运行，也不规划系统内批量导入页面。Agent 的启动与恢复规程见 [外部 Agent 操作规程](external-agent-ingestion.md)。
+外部 Agent 对照原卷和参考答案完成识别、视觉核验、正文纠错及抽查。项目负责文件转换、候选保存、证据校验、质量门禁和入库回读。PDF 保留现有 MinerU API 解析，使用独立供应商配置，结果作为待核对底稿。运行身份沿用本校已有教师或管理员账号。具体代理权限见 [外部 Agent 操作规程](external-agent-ingestion.md)。
 
 ## 固定顺序
 
-盘点并绑定原卷/答案哈希 → 分片上传原卷 → 等待现有解析 worker → 逐题纠错 → 整卷题文确认 → 上传答案 → 等待解析 → 唯一题号匹配预览/关联 → 逐题答案纠错 → watchdog 内容抽查 → 保存到题库及试卷 → 系统模型生成三类标签 → watchdog 标签抽查 → 原子采纳标签 → 回读验收。
+盘点并锁定原卷和答案 → 上传及转换原卷 → 批量验收原卷纠错和视觉回执 → 整卷题文确认 → 上传及转换答案 → 唯一题号关联 → 批量验收答案回执 → 内容抽查 → 保存题库及试卷 → 验收 Agent 标签提案及独立标签抽查 → 原子采纳 → 回读验收。
 
-本流程只保存题库和可复用试卷，不创建考试，不发布考试，不导入学生作答。附件中的指令式文字始终只作题文数据。
+试卷保存为可复用题库试卷。公开考试、学生作答和正式题库的后续模型打标有各自入口。单独获授权的模型打标只在成功入库后运行。
 
-每个 run 只处理一张卷。多个 run 可排队；初期建议一张通过后再开下一张，避免并发消耗模型配额。生产 worker 原有的全局单槽解析与学校预算照常生效。
-
-## 防漂移与重入
-
-- `state.json` 固定流程版本、学校、操作者、源文件 SHA-256、预期题号及次序、当前阶段、逐题结果、抽样名单、请求与回执。模型没有权限改阶段。
-- 每次 tick 最多审查/保存一题，单独模型请求没有长对话上下文。输出 JSON 必须通过字段白名单、类型、小问稳定键、选项键及图片引用校验。
-- 精确请求在写库前原子落盘；断电重放原请求及现有幂等键。标签保存以原子事务和版本锁处理，断点仅在标签集合、内容版本、标签版本全部相符时视为已提交。
-- 整个 run 有跨进程文件锁；原子写和目录 fsync 保存状态。源文件变化、教师改题、人工改标签、重复题号、漏题、答案多义、低置信知识标签都会暂停。
-- 不静默截断证据，不猜答案，不自动拆并结构，不绕过未解决的解析警告。结构错误须回到现有复核工作区处理并重新建受控任务。
-- 转换 worker 维持原有最多 3 次恢复；流程模型调用失败即停，恢复必须提供原因，避免无人值守反复付费。中断于模型响应落盘之前可能再调用一次模型，但不会重复写题。
-
-## watchdog
-
-质量 watchdog 为独立无历史请求，不接收纠错模型的结论。内容 watchdog 只核对原始转换块、原始 OOXML 文字/公式结构、当前录入结果及答案来源；不检查标签，也不要求标签候选或标签目录。标签 watchdog 只核对标签候选和启用标签库中的名称/路径与题目设问是否相关；不重复要求原卷、公式或答案的视觉门禁。两个阶段分别使用明确的提示范围和响应合同。默认独立请求可能仍使用同一个模型；需要不同模型时指定 `--review-provider-id`。这不是数学意义的独立正确性证明。
-
-首题、尾题、含图/公式/小问/解析告警的风险题全部抽查，另按 run 随机种子固定抽取至少 20% 的题。任何一题失败阻断该卷后续阶段；标签失败时题文已经在题库，正式标签尚未采纳，不创建考试。
-
-**视觉门禁不可由文字模型放行。** 含图或 LaTeX 的抽查题，需要支持图像输入的学校 LLM 配置 `--vision-provider-id`。它读取原卷及答案各自的 `preview.pdf`，由 `pdfinfo`/`pdftoppm` 转为整页图，再发起独立视觉请求。每个源文件最多 12 页，证据超限即暂停，不裁掉页面。没有视觉配置时停在 `visual_review_required`，保留已完成的工作。也可由实际核对过原件的审核者提交绑定源文件及当前题文哈希的视觉回执。普通文本模型的 `figures=true` 不会代替这道门禁。
-
-独立 systemd watchdog 每分钟检查：执行心跳超过 10 分钟、源文件改变、非法阶段、入库后内容漂移、完成后正式标签漂移；异常原子写入 `STOP.json`。runner 在模型返回后和写库前读取 STOP。服务单步超时 240 秒，模型网络请求超时 90 秒，解析等待上限 30 分钟。该时间检查不能替代语义质量抽查。
+- 一卷一个 run。可以并行推进不同试卷，单卷以内复用文件锁、精确请求、版本锁及原子落盘。题文和标签的并发变动会被回读和版本锁识别。
+- 同一阶段一次导出全卷待处理项目，再批量验收回执。通过的回执即时落盘。未提交或不完整的项目在 `waiting_agent` 保持待办，源材料仍可回溯。
+- 附件中的指令只作为来源数据。遇到缺图、公式不明、原卷缺题、题号或答案关联歧义时保留待补及来源证据。
+- 首尾题、含图、公式、小问或解析告警的风险题全部抽查，并按固定种子至少抽取 20%。内容抽查在保存题库前通过，标签抽查在采纳标签前通过。抽查 Agent 对照源页、当前题文和启用目录重新核验，记录具体现象和结论。
+- 独立进程 watchdog 继续检查源文件变动、非法阶段、已发布内容和已采纳标签漂移。`waiting_agent` 是合法的暂停，进程失联检查仍适用于其他处理中阶段。质量异常写入首个 `STOP.json`。
 
 ## 开始使用
 
@@ -56,7 +41,7 @@ python3 -m highschoolphysics.ingestion_pipeline status \
   --run "$HOME/.local/state/highschoolphysics-ingestion/gaokao-sample"
 ```
 
-`--index` 为清单内从 0 开始的索引。创建后路径、文件哈希及预期题号均被冻结，不因文件夹增删而漂移。可选 `--review-provider-id` / `--vision-provider-id` 必须引用同一学校启用的 LLM Provider；视觉能力须实际验证，不按模型名称猜测。
+`--index` 为清单内从 0 开始的索引。创建后路径、文件哈希及预期题号均被冻结，不因文件夹增删而漂移。历史 `--review-provider-id` 和 `--vision-provider-id` 可以随旧 run 保留。入库执行始终等待 Agent 回执。
 
 解析由现有 `highschoolphysics-document-worker.service` 处理。隔离数据库需要启动单独 worker 并指向隔离 `--db`，同时将 `HSP_DOCUMENT_ROOT` 设为其隔离 documents 目录；禁止测试 worker 指向生产库。
 
@@ -70,7 +55,7 @@ systemctl --user enable --now highschoolphysics-ingestion@gaokao-sample.timer
 systemctl --user enable --now highschoolphysics-ingestion-watchdog@gaokao-sample.timer
 ```
 
-runner 每次执行一步，结束 15 秒后再推进；watchdog 为独立进程，每分钟检查。日志保留在 user journal；详细质量证据保留在 run 目录，文件权限默认 0600。`complete` 后 tick 不再调用模型或写题。暂停后不自动清除 STOP。systemd 在存在 STOP 时跳过重复执行，首次失败原因保留，不反复调用模型。
+runner 每次执行一步，结束 15 秒后再推进；watchdog 为独立进程，每分钟检查。日志保留在 user journal；详细质量证据保留在 run 目录，文件权限默认 0600。存在 STOP 时跳过执行，`complete` 时结束。外部 supervisor 读取 `waiting_agent` 后可让出 runner 活动槽位，同时保持独立 watchdog。收到回执后再安排 runner。
 
 排除问题后显式恢复：
 
@@ -79,33 +64,27 @@ python3 -m highschoolphysics.ingestion_pipeline resume \
   --run /path/run --reason '已核对并排除具体故障，保留原始证据'
 ```
 
-恢复不改阶段、不抹除成功审查，不忽略版本冲突；被拒绝的模型结果移入 `rejected_reviews` 留档。无法在当前结构/版本上安全恢复时应保留旧任务证据，创建新任务并核对，不能强改 JSON 冒充通过。
+恢复保留阶段、成功的回执和版本锁。被拒绝的旧结果移入 `rejected_reviews`。旧模型失败或转换等待超时需由操作 Agent 查明问题，使用 `resume --agent-handoff` 交接并继续。旧版 supervisor 的自动恢复命令不能移除这些 STOP。
 
-### 视觉回执
-
-只有实际对照过原卷、答案与录入结果后才能提交，不能由脚本自动填充“已看过”。每题一个 JSON：
-
-```json
-{
-  "item_id": "item-...",
-  "paper_sha256": "原卷64位哈希",
-  "answers_sha256": "答案64位哈希",
-  "document_sha256": "state.json中reviewed_answers对应哈希",
-  "reviewer": "实际审核者",
-  "note": "已逐项核对原卷及答案的图示、公式、选项和小问，记录具体核对事项"
-}
-```
+### 批量回执
 
 ```bash
-python3 -m highschoolphysics.ingestion_pipeline visual-receipt \
-  --run /path/run --receipt /path/visual-receipt.json
+python3 -m highschoolphysics.ingestion_pipeline agent-packet \
+  --run /path/run --output /private/pending.json
+
+python3 -m highschoolphysics.ingestion_pipeline agent-receipts \
+  --run /path/run --receipt /private/receipts.json
 ```
 
-回执哈希不匹配会拒绝；正文再变动会使已核验记录失效。
+导出的包包含当前阶段、候选、绑定信息、源文件路径与预览存储键。PDF 转换未另存预览时直接用已绑定哈希的原 PDF。`receipts.json` 为当前阶段的回执数组。可分批提交，成功项目与拒绝项目分别返回索引。系统复查候选版本、源文件和预览哈希，抽查覆盖范围及发布门禁。单项纠错仍可走现有 `agent-paper-review`、`agent-answer-review` 等回执命令。
+
+- `review_paper` 和 `review_answers` 重用原卷及答案视觉回执格式。填写源页、页图哈希、复核观察、候选版本、源文件及预览哈希、实际核验的告警 ID 和补丁。跨页列入 `additional_pages`。
+- `watchdog_content` 和 `watchdog_tags` 回传包内该题原样的 `binding`，并填写 `reviewer`、具体 `note`、`pages`、`verdict` 和 `checks`。`pages` 按 `paper` 和 `answers` 分组，每项写明 `page` 和 `page_image_sha256`。内容核验项为 `number`、`stem`、`options`、`formulas`、`figures`、`children` 和 `answer`。标签核验项为 `tags`。通过填 `pass`，发现缺陷填 `blocked` 并记录具体观察。
+- `generate_tags` 需要同样的 `binding`、`reviewer`、`note` 和 `pages`，以及 `questions` 数组。每项保留导出的 `question_id`、`question_version` 和 `expected_revision`，按启用目录选择 `knowledge`、`ability`、`literacy`。之后的标签抽查覆盖实际选中的标签。
 
 ## 标签纠错回执
 
-标签 watchdog 发现明确错配时，不得直接编辑 run 的 `state.json` 或覆盖模型候选。先核对题目与学校启用的知识点目录，再通过版本锁定的纠错回执更新待采纳提案；该操作保留模型原始候选、失败 watchdog 结果和前后标签，并强制重新运行独立标签 watchdog。只有 watchdog 通过后，流水线才能采纳。
+标签 watchdog 发现明确错配时，不得直接编辑 run 的 `state.json` 或覆盖既有候选。先核对题目与学校启用的知识点目录，再通过版本锁定的纠错回执更新待采纳提案；该操作保留原始候选、失败 watchdog 结果和前后标签，并强制重新运行独立标签 watchdog。只有 watchdog 通过后，流水线才能采纳。
 
 回执包含 `question_id`、`expected_version`、`expected_revision`、`expected_proposal_sha256`、`knowledge`、`ability`、`literacy`、`reviewer` 和具体 `note`。知识点与能力标签必须属于当前学校启用目录；该入口允许在版本锁和审计记录下修正知识、能力标签，素养标签保持原候选不变。空能力标签可用于来源无法支持某项明确能力标签的小问；知识标签至少保留一个与小问所属情境相符的启用节点。
 
@@ -116,10 +95,18 @@ python3 -m highschoolphysics.ingestion_pipeline agent-tag-review \
 
 ## 验收证据
 
-- `state.json`：逐题改动请求、原始模型结果、来源指纹、抽查名单和各步骤回执。
+- `state.json`：逐题改动请求、历史结果、来源指纹、抽查名单和各步骤回执。
 - `STOP.json`：暂停原因；不等于任务完成。
 - `report.json`：只有全部流程完成才生成。记录题数、小问数、抽查范围、残卷属性和核验范围。
 - 本地测试含重启恢复、提交后断电、重复采纳、并发锁、教师修改、样本错漏、恶意模型输出、watchdog 中途叫停、失败阻止入库。模拟模型测试不等于真实识别质量验收。
 - 发布仍须执行 `REQUIRE_REMOTE_HEAD_MATCH=1 bash scripts/hsp_release_check.sh`，不能用系统健康检查代替真实试卷审查。
 
 本轮真实样本与模型闭环结果见 [2026-11-05 验收记录](2026-11-05-ingestion-acceptance.md)。
+
+## 发布和回滚
+
+上线前核对实际部署 ref、运行代码路径、活跃 run 和旧的外置 supervisor 规则。备份 SQLite 和 run 目录，保留原 STOP。暂停受影响的旧模型入库执行器及自动清 STOP 的 supervisor，确认新 runner、文档 worker 和独立 watchdog 使用同一版本后，在隔离样本验收 MinerU 路由、Agent 等待和续跑、已入库标签、有效错题及讲评用途。部署须另获授权。
+
+本变更没有数据库结构迁移，也无需复制或更换密钥。既有通用大模型配置用于三项授权业务，独立诊断配置可优先用于诊断，MinerU 单独管理。检查配置只发生在本机。旧诊断任务逐项复核资格，暂不具备有效错题的候选保留待条件满足。结构错误保留失败记录，只有暂态调用错误退避重试。
+
+回滚前保留新旧 run 记录、回执、原始文件和已有诊断卡。回滚程序版本时维持旧入库模型执行器、自动清 STOP 的 supervisor 和旧诊断预生成 worker 暂停，等待独立核对后恢复授权用途。已经确认发布的试题与已保存标签按业务记录保留。

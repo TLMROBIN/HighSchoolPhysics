@@ -63,6 +63,31 @@ def content(conn, qid, school_id):
     return None
 
 
+def require_published_for_tagging(conn, question):
+    """Native bank questions are already saved; imported bindings need a publication receipt."""
+    incomplete_binding = conn.execute(
+        """select 1 from question_content_bindings b
+           join question_content_groups g on g.id=b.group_id
+           where b.question_id=? and g.source_item_id is not null
+             and not exists (
+                 select 1 from import_item_publications p
+                 join parsed_question_items i on i.id=p.parsed_item_id
+                 join json_each(p.question_ids_json) ids on ids.value=b.question_id
+                 where p.parsed_item_id=g.source_item_id and p.group_id=g.id
+                   and i.review_status='saved'
+             )""", (question['id'],),
+    ).fetchone()
+    legacy_published = not question.get('parser_task_id') or conn.execute(
+        """select 1 from parsed_question_items i where i.saved_question_id=? and i.review_status='saved'
+           union all
+           select 1 from question_content_bindings b where b.question_id=? limit 1""",
+        (question['id'],question['id']),
+    ).fetchone()
+    if incomplete_binding or not legacy_published:
+        from .llm import LLMProviderError
+        raise LLMProviderError('question_not_published', '试题尚未完成题库入库，不能生成正式标签')
+
+
 def tags_by_question(conn, question_ids):
     ids = list(dict.fromkeys(qid for qid in question_ids if qid))
     result = {qid: [] for qid in ids}
@@ -345,6 +370,7 @@ def queue_tags(repo, user, payload):
         job_ids = []
         skipped = []
         for q in questions:
+            require_published_for_tagging(c, q)
             if payload.get('only_missing',True) and repo.tags_for_question(q['id']):
                 skipped.append(q['id']); continue
             source = 'bank:'+uuid.uuid4().hex

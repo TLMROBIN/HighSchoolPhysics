@@ -1,7 +1,8 @@
 """Versioned, optional thinking checks; never grades an original response."""
 import hashlib
+import errno
+import socket
 import json
-import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -13,7 +14,6 @@ from .errors import InvalidRequest, PermissionDenied, StateConflict
 STAGES = {'condition':'条件理解', 'model':'模型与规律', 'plan':'解题步骤', 'execution':'列式与检验'}
 PROMPT_VERSION = 'wrong-diagnosis-v4'
 _STAGE_ALIASES = {'knowledge':'model', 'formula':'execution', 'calculation':'execution', 'check':'execution'}
-_RECONCILED_WATERMARKS = {}
 
 def dumps(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
@@ -106,7 +106,7 @@ def store_card(repo,qid,data,card,source):
     c=repo.conn;q=repo.get_question(qid);fp=fingerprint(data);card=validate_card(card)
     c.execute('insert or ignore into diagnostic_cards values(?,?,?,?,?,?,?,?)',
               ('dc-'+uuid.uuid4().hex,q['school_id'],qid,fp,dumps(data),dumps(card),source,now()))
-    c.execute("update diagnostic_jobs set status='completed',error_code='',updated_at=? where school_id=? and question_id=? and fingerprint=?",(now(),q['school_id'],qid,fp))
+    c.execute("update diagnostic_jobs set status='completed',error_code='',lease_token=null,lease_until=null,updated_at=? where school_id=? and question_id=? and fingerprint=?",(now(),q['school_id'],qid,fp))
     card_id=c.execute('select id from diagnostic_cards where school_id=? and question_id=? and fingerprint=?',(q['school_id'],qid,fp)).fetchone()[0]
     if source.startswith('model:'):
         from .learning_graph import prepare_candidate
@@ -116,20 +116,41 @@ def store_card(repo,qid,data,card,source):
 def enqueue(repo,qid,data):
     q=repo.get_question(qid);fp=fingerprint(data);c=repo.conn
     if c.execute('select 1 from diagnostic_cards where school_id=? and question_id=? and fingerprint=?',(q['school_id'],qid,fp)).fetchone(): return
-    configured=c.execute("select 1 from provider_configs where school_id=? and provider_kind='diagnosis' and enabled=1",(q['school_id'],)).fetchone()
-    c.execute('insert or ignore into diagnostic_jobs(id,school_id,question_id,fingerprint,input_json,status,updated_at) values(?,?,?,?,?,?,?)',
+    configured=provider(c,q['school_id'])
+    c.execute("insert or ignore into diagnostic_jobs(id,school_id,question_id,fingerprint,input_json,status,updated_at,error_code) values(?,?,?,?,?,?,?,'student_requested')",
               ('dj-'+uuid.uuid4().hex,q['school_id'],qid,fp,dumps(data),'queued' if configured else 'waiting_config',now()))
 
 
-def reconcile(repo):
-    for q in repo.conn.execute('select id from questions').fetchall(): enqueue(repo,q['id'],question_input(repo,q['id']))
-    # Historical versions remain valid learning targets after a question is edited.
-    for s in repo.conn.execute('select * from question_version_snapshots').fetchall():
-        enqueue(repo,s['question_id'],question_input(repo,s['question_id'],snapshot=dict(s)))
-    if repo.conn.execute("select 1 from sqlite_master where name='student_bank_trials'").fetchone():
-        for t in repo.conn.execute('select distinct question_id,document_json,child_key from student_bank_trials').fetchall():
-            enqueue(repo,t['question_id'],question_input(repo,t['question_id'],trial=dict(t)))
-    repo.conn.commit()
+def eligible_input(repo, school_id, qid, fp, wrong_id=None):
+    """Reconstruct only from current, effective wrong-book evidence."""
+    c = repo.conn
+    for snapshot in c.execute("""select distinct s.* from wrong_questions w
+            join assessment_sessions a on a.id=w.assessment_id and a.school_id=w.school_id
+            join student_responses r on r.id=w.response_id and r.student_id=w.student_id
+                and r.assessment_id=a.id and r.question_id=w.question_id and r.school_id=w.school_id
+            join question_version_snapshots s on s.id=r.snapshot_id and s.assessment_id=a.id
+                and s.question_id=w.question_id
+            join users u on u.id=w.student_id and u.school_id=w.school_id and u.status='active'
+            where w.school_id=? and w.question_id=? and w.is_active=1
+              and a.grading_status='published' and r.outcome in ('wrong','blank')
+              and coalesce(r.review_status,'')<>'pending'
+              and (? is null or w.id=?)
+              and not exists(select 1 from student_deleted_wrongs d where d.wrong_id=w.id and d.student_id=w.student_id)
+            """, (school_id, qid, wrong_id, wrong_id)):
+        data = question_input(repo, qid, snapshot=dict(snapshot))
+        if fingerprint(data) == fp:
+            return data
+    for trial in c.execute("""select distinct t.document_json,t.child_key from student_personal_wrongs w
+            join student_bank_trials t on t.id=w.trial_id and t.student_id=w.student_id
+            join users u on u.id=w.student_id and u.school_id=t.school_id and u.status='active'
+            where t.school_id=? and t.question_id=? and t.outcome in ('wrong','blank')
+              and t.submitted_at is not null and (? is null or w.id=?)
+              and not exists(select 1 from student_deleted_wrongs d where d.wrong_id=w.id and d.student_id=w.student_id)
+            """, (school_id, qid, wrong_id, wrong_id)):
+        data = question_input(repo, qid, trial=dict(trial))
+        if fingerprint(data) == fp:
+            return data
+    return None
 
 
 def owned_target(repo,user,p):
@@ -176,10 +197,6 @@ def state(c,s):
         if attempts:
             result['feedback']={**json.loads(attempts[-1]['result_json']), 'explanation':step['explanation']}
     return result
-
-def _norm_ts(value):
-    return str(value or '').replace(' ', 'T')[:19]
-
 
 def _coerce_int_correct(item):
     if isinstance(item, dict) and isinstance(item.get('correct'), str) and item['correct'].strip().lstrip('-').isdigit():
@@ -258,14 +275,6 @@ def _normalize_generated_card(raw_card):
     return raw_card
 
 
-def _reconcile_watermark(c):
-    q_row = c.execute("select count(*), coalesce(sum(version), 0) from questions").fetchone()
-    s_count = c.execute('select count(*) from question_version_snapshots').fetchone()[0]
-    r_count = c.execute('select count(*) from question_content_revisions').fetchone()[0] if c.execute("select 1 from sqlite_master where name='question_content_revisions'").fetchone() else 0
-    t_count = c.execute('select count(*) from student_bank_trials').fetchone()[0] if c.execute("select 1 from sqlite_master where name='student_bank_trials'").fetchone() else 0
-    return (q_row[0], q_row[1], s_count, r_count, t_count)
-
-
 def api(repo,user,action,p,*,include_report_buttons=False):
     if not isinstance(p,dict): raise InvalidRequest('请求格式无效')
     if action=='diagnosis-start' and p.get('note'):raise InvalidRequest('诊断只需点选，不接收手写说明')
@@ -306,13 +315,13 @@ def _api(repo, user, action, p, g, w, data, fp):
     c = repo.conn
     card=c.execute('select * from diagnostic_cards where school_id=? and question_id=? and fingerprint=?',(user['school_id'],w['question_id'],fp)).fetchone()
     if not card:
+        if eligible_input(repo,user['school_id'],w['question_id'],fp,w['id']) is None:
+            return {'available':False,'job_status':'waiting_wrong','message':'当前作答尚无可生成诊断的有效错题记录。可以先查看原解析。'}
         enqueue(repo,w['question_id'],data)
-        job=c.execute('select id,status,error_code,updated_at from diagnostic_jobs where school_id=? and question_id=? and fingerprint=?',(user['school_id'],w['question_id'],fp)).fetchone()
         cfg=provider(c,user['school_id'])
-        if job and job['status']=='failed' and cfg and _norm_ts(cfg['updated_at'])>_norm_ts(job['updated_at']):
-            c.execute("update diagnostic_jobs set status='queued',attempts=0,error_code='student_requested',updated_at=? where id=?",(now(),job['id']))
-        elif job and job['status']=='queued' and job['error_code']!='student_requested':
-            c.execute("update diagnostic_jobs set error_code='student_requested',updated_at=? where id=?",(now(),job['id']))
+        c.execute("""update diagnostic_jobs set status=?,error_code='student_requested',updated_at=?
+            where school_id=? and question_id=? and fingerprint=? and status in ('waiting_wrong','waiting_config')""",
+            ('queued' if cfg else 'waiting_config',now(),user['school_id'],w['question_id'],fp))
         c.commit()
         job=c.execute('select status from diagnostic_jobs where school_id=? and question_id=? and fingerprint=?',(user['school_id'],w['question_id'],fp)).fetchone()
         job_status=job['status'] if job else 'queued'
@@ -320,7 +329,7 @@ def _api(repo, user, action, p, g, w, data, fp):
             return {'available':False,'job_status':'waiting_config','message':'学校尚未配置错题诊断模型，当前暂不可用；可以先正常重做或查看解析。'}
         if job_status=='failed':
             return {'available':False,'job_status':'failed','message':'本题的诊断卡暂时未能生成，已记录待后台排查；可以先正常重做或查看解析。'}
-        return {'available':False,'job_status':job_status,'message':'本题的诊断正在准备（预计十几秒），页面会自动刷新；也可以先正常重做或查看解析。'}
+        return {'available':False,'job_status':job_status,'message':'本题诊断正在准备，页面会自动刷新。你也可以先重做或查看解析。'}
     s=c.execute('select * from diagnostic_sessions where student_id=? and wrong_id=? and question_id=? and fingerprint=?',(user['id'],g['id'],w['question_id'],fp)).fetchone()
     from .diagnosis_adaptive import content_for, api as adaptive_api
     adaptive=content_for(c,card)
@@ -423,7 +432,8 @@ def panel(wrong_id,members,extra_html=''):
     return '<details class="diagnosis-panel" data-diagnosis-wrong="%s"><summary>选择进行错题诊断（可选）</summary><p>粗略诊断：少量检查，先找线索。精细诊断：在受阻处追问前置理解与应用。全程点选，随时可以收起。</p><label>诊断范围<select data-diagnosis-target>%s</select></label><div data-diagnosis-body aria-live="polite"></div>%s</details>'%(escape(wrong_id,quote=True),options,extra_html)
 
 def provider(c,school):
-    return c.execute("select * from provider_configs where school_id=? and provider_kind='diagnosis' and enabled=1 order by updated_at desc limit 1",(school,)).fetchone()
+    from .providers import model_provider
+    return model_provider(c, school, 'diagnosis')
 
 def save_config(repo,user,p):
     repo._require_admin_actor(user['id'])
@@ -434,21 +444,23 @@ def save_config(repo,user,p):
     parts=urlsplit(endpoint)
     if parts.username or parts.password or parts.query or parts.fragment or len(endpoint)>500 or not model or len(model)>200: raise InvalidRequest('请填写有效的 Base URL 和模型名称')
     old=provider(repo.conn,user['school_id'])
-    if not secret and old:secret=repo._provider_secret_store().decrypt(old['secret_ciphertext'])
+    if not secret and old and old['provider_kind']=='diagnosis':secret=repo._provider_secret_store().decrypt(old['secret_ciphertext'])
     if not secret:raise InvalidRequest('首次配置需要填写 API Key')
     cfg=repo.save_provider_config(user['id'],'diagnosis','错题诊断',model,secret,endpoint,True)
     repo.conn.execute("update provider_configs set enabled=0 where school_id=? and provider_kind='diagnosis' and id<>?",(user['school_id'],cfg['id']))
-    repo.conn.execute("update diagnostic_jobs set status='queued',attempts=0,error_code='' where school_id=? and status in ('waiting_config','failed')",(user['school_id'],));repo.conn.commit()
-    reconcile(repo)
-    return {'message':'诊断模型已保存，后台将自动处理缺少诊断卡的题目。'}
+    repo.conn.commit()
+    return {'message':'诊断模型已保存。有效错题可按需生成诊断卡。'}
+
 
 def admin_panel(repo,user):
     cfg=provider(repo.conn,user['school_id']);counts={r[0]:r[1] for r in repo.conn.execute('select status,count(*) from diagnostic_jobs where school_id=? group by status',(user['school_id'],))}
     total=repo.conn.execute('select count(distinct question_id) from diagnostic_cards where school_id=?',(user['school_id'],)).fetchone()[0]
+    if cfg and cfg['provider_kind'] != 'diagnosis':
+        cfg = None
     esc=lambda x:escape(str(x or ''),quote=True)
     failure_hint=''
     if counts.get('failed',0)>0:
-        last_err=repo.conn.execute("select detail_json from provider_usage_events where school_id=? and provider_kind='diagnosis' and outcome='failed' order by created_at desc limit 1",(user['school_id'],)).fetchone()
+        last_err=repo.conn.execute("select detail_json from provider_usage_events where school_id=? and request_type='diagnosis' and outcome='failed' order by created_at desc limit 1",(user['school_id'],)).fetchone()
         if last_err:
             try:
                 msg=json.loads(last_err['detail_json'] or '{}').get('message','')
@@ -456,11 +468,23 @@ def admin_panel(repo,user):
                     failure_hint='（最近失败原因：%s）'%esc(msg)
             except Exception:
                 pass
-    return '''<section class="provider-config-section" id="diagnosis-config"><h3>错题思维诊断模型</h3><p>所有学生默认可用。已有诊断卡覆盖 %s 个小问；待配置 %s，排队 %s，失败 %s%s。新导入题目自动预处理，诊断模型与标签模型分别配置。</p><form data-admin-form="diagnosis-config" class="provider-config-form"><label>Base URL<input name="baseurl" value="%s" placeholder="https://api.example.com/v1" required></label><label>API Key<input name="apikey" type="password" autocomplete="new-password" placeholder="%s"></label><label>模型名称<input name="model" value="%s" required></label><button>保存并启动预处理</button></form><form data-admin-form="diagnosis-test"><button>实际生成测试诊断卡</button></form><p>密钥加密保存；生成只发送题目内容，不发送学生答卷与身份。失败不会影响学生正常重做。</p></section>'''%(total,counts.get('waiting_config',0),counts.get('queued',0)+counts.get('running',0),counts.get('failed',0),failure_hint,esc(cfg['api_endpoint'] if cfg else ''),'已保存；留空保留' if cfg else '首次配置必填',esc(cfg['model_name'] if cfg else ''))
+    return '''<section class="provider-config-section" id="diagnosis-config"><h3>错题思维诊断模型</h3><p>所有学生默认可用。已有诊断卡覆盖 %s 个小问；待配置 %s，排队 %s，失败 %s%s。有效错题按需生成诊断卡。未单独配置诊断模型时使用已启用的大模型 API。</p><form data-admin-form="diagnosis-config" class="provider-config-form"><label>Base URL<input name="baseurl" value="%s" placeholder="https://api.example.com/v1" required></label><label>API Key<input name="apikey" type="password" autocomplete="new-password" placeholder="%s"></label><label>模型名称<input name="model" value="%s" required></label><button>保存诊断配置</button></form><form data-admin-form="diagnosis-test"><button>检查本机配置</button></form><p>密钥加密保存；生成只发送题目内容，不发送学生答卷与身份。失败不会影响学生正常重做。</p></section>'''%(total,counts.get('waiting_config',0),counts.get('queued',0)+counts.get('running',0),counts.get('failed',0),failure_hint,esc(cfg['api_endpoint'] if cfg else ''),'已保存；留空保留' if cfg else '首次配置必填',esc(cfg['model_name'] if cfg else ''))
 
 
-def generate(repo,cfg,data):
+def generate(repo,cfg,job):
     from .llm import _chat_completions_endpoint,_response_json,LLMProviderError
+    from .providers import model_provider
+    cfg = model_provider(repo.conn, job['school_id'], 'diagnosis', config_id=cfg['id'])
+    if cfg is None:
+        raise LLMProviderError('model_purpose_denied', '大模型配置不允许生成错题诊断')
+    claimed=repo.conn.execute("""select 1 from diagnostic_jobs where id=? and school_id=? and question_id=?
+        and fingerprint=? and status='running' and lease_token=? and lease_until>?""",
+        (job['id'],job['school_id'],job['question_id'],job['fingerprint'],job['lease_token'],now())).fetchone()
+    if not claimed:
+        raise LLMProviderError('diagnosis_job_required', '缺少有效的诊断任务租约')
+    data = eligible_input(repo, job['school_id'], job['question_id'], job['fingerprint'])
+    if data is None:
+        raise LLMProviderError('diagnosis_wrong_ineligible', '当前版本缺少有效错题')
     prompt=(
         '你是高中物理教师，为错题初次自我诊断生成 JSON 诊断卡。只输出一个严格合法的 JSON 对象，必须同时包含 "title"、"steps" 和 "adaptive" 三个顶层字段，结构如下：'
         '{"title":"主题","steps":[{"stage":"condition|model|plan|execution之一","prompt":"可用选择完成的思维动作检查","options":["选项"],"correct":0,"explanation":"科学依据","hints":["弱提示","强提示"]}],'
@@ -478,7 +502,11 @@ def generate(repo,cfg,data):
         body['thinking']={'type':'disabled'}
     secret=repo._provider_secret_store().decrypt(cfg['secret_ciphertext'])
     budget=repo.provider_budget_status(cfg['created_by'],cfg['id'],input_units=len(dumps(data)),output_units=7500)
-    if not budget.get('allowed',True):raise LLMProviderError('budget_exceeded','模型调用预算不足')
+    audit = {'job_id':job['id'], 'attempt':job['attempts'], 'trigger':'wrong_book'}
+    if not budget.get('allowed',True):
+        repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,
+            outcome='blocked',error_category='budget_exceeded',detail=audit)
+        raise LLMProviderError('budget_exceeded','模型调用预算不足')
     req=request.Request(_chat_completions_endpoint(cfg['api_endpoint']),data=dumps(body).encode(),headers={'Authorization':'Bearer '+secret,'Content-Type':'application/json'},method='POST')
     try:
         with request.urlopen(req,timeout=120) as response:
@@ -488,7 +516,7 @@ def generate(repo,cfg,data):
         if 'adaptive' not in card or any(any(k not in a for k in ('foundation','practice','verify')) for a in card['adaptive']['actions']):raise InvalidRequest('模型未提供逐动作分支诊断内容')
     except Exception as exc:
         # Use only local messages: upstream bodies may contain credentials or data.
-        code='diagnosis_provider_failed'
+        code='diagnosis_invalid_output'
         message='诊断调用或内容校验失败，请检查服务与模型'
         from urllib.error import HTTPError, URLError
         if isinstance(exc, HTTPError):
@@ -497,28 +525,34 @@ def generate(repo,cfg,data):
                       404:'模型或 API 地址不存在',429:'调用过于频繁或账户额度不足',
                       503:'当前模型不可用，请核对服务商的可用模型 ID 或稍后重试'}
             message='诊断模型服务返回 HTTP %s：%s' % (exc.code,messages.get(exc.code,'服务商拒绝请求或服务异常，请核对地址、模型和账户状态'))
-        elif isinstance(exc, (TimeoutError, URLError)):
-            code='diagnosis_network_error'
-            message='连接诊断模型服务失败或超时，请稍后重试'
-        detail={'message':message}
-        if isinstance(exc, (InvalidRequest, LLMProviderError)):
-            detail['reason']=str(exc)
+        elif isinstance(exc, (OSError, URLError)):
+            cause=exc.reason if isinstance(exc,URLError) else exc
+            retryable=(isinstance(cause,(TimeoutError,ConnectionError))
+                       or getattr(cause,'errno',None) in {errno.EAGAIN,errno.ETIMEDOUT,errno.ENETUNREACH,socket.EAI_AGAIN})
+            code='diagnosis_network_error' if retryable else 'diagnosis_connection_failed'
+            message='连接诊断模型服务失败或超时，请检查模型地址及连接'
+        detail={**audit, 'message':message}
         repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,outcome='failed',error_category=code,detail=detail)
         raise LLMProviderError(code,message) from exc
-    usage=output.get('usage',{})
-    repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,outcome='success',input_units=usage.get('prompt_tokens',0),output_units=usage.get('completion_tokens',0),detail={'message':'诊断结构校验通过'})
+    usage=output.get('usage')
+    usage=usage if isinstance(usage,dict) else {}
+    repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,outcome='success',input_units=usage.get('prompt_tokens',0),output_units=usage.get('completion_tokens',0),detail={**audit,'message':'诊断结构校验通过'})
     return card
 
 
 def test_config(repo,user):
-    from .llm import LLMProviderError
-    repo._require_admin_actor(user['id']);cfg=provider(repo.conn,user['school_id'])
-    if not cfg:raise InvalidRequest('请先保存诊断模型配置')
+    repo._require_admin_actor(user['id'])
+    cfg=provider(repo.conn,user['school_id'])
+    if not cfg:
+        raise InvalidRequest('请先保存大模型或诊断模型配置')
+    from .llm import _chat_completions_endpoint
     try:
-        generate(repo,cfg,{'stem':'质量 m 的物体在水平面上匀速直线运动。讨论合力与各个力的关系。'})
-    except LLMProviderError as exc:
-        raise InvalidRequest(str(exc)) from exc
-    return {'message':'已实际调用模型并获得符合诊断结构的检查卡。'}
+        _chat_completions_endpoint(cfg['api_endpoint'])
+        if not cfg['model_name'] or not repo._provider_secret_store().decrypt(cfg['secret_ciphertext']):
+            raise ValueError('incomplete')
+    except Exception as exc:
+        raise InvalidRequest('请检查模型名称、服务地址及 API Key') from exc
+    return {'message':'模型地址、名称和密钥已通过本机检查。'}
 
 
 def run_once(db_path):
@@ -528,40 +562,67 @@ def run_once(db_path):
     try:
         if not c.execute("select 1 from sqlite_master where type='table' and name='diagnostic_jobs'").fetchone():
             initialize_database(c)
+        from .learning import enabled
+        if not enabled(c):
+            return None
         repo=PhysicsRepository(c)
-        watermark=_reconcile_watermark(c)
-        db_key=None if str(db_path)==':memory:' else os.path.abspath(str(db_path))
-        if db_key is None or _RECONCILED_WATERMARKS.get(db_key)!=watermark:
-            reconcile(repo)
-            if db_key is not None:
-                _RECONCILED_WATERMARKS[db_key]=_reconcile_watermark(c)
         c.execute('begin immediate')
-        c.execute("update diagnostic_jobs set status=case when attempts>=3 then 'failed' else 'queued' end,error_code='lease_expired',lease_token=null where status='running' and lease_until<?",(now(),))
-        c.execute("update diagnostic_jobs set status='queued' where status='waiting_config' and school_id in (select school_id from provider_configs where provider_kind='diagnosis' and enabled=1)")
-        has_wrong_active='is_active' in {r[1] for r in c.execute('pragma table_info(wrong_questions)').fetchall()}
-        wrong_priority="case when exists(select 1 from wrong_questions w where w.school_id=j.school_id and w.question_id=j.question_id and w.is_active=1) then 0 else 1 end," if has_wrong_active else ""
-        job=c.execute(f"""select j.* from diagnostic_jobs j
-            where j.status='queued'
-              and exists(select 1 from provider_configs p where p.school_id=j.school_id and p.provider_kind='diagnosis' and p.enabled=1)
-            order by
-              case when j.error_code='student_requested' then 0 else 1 end,
-              {wrong_priority}
-              j.updated_at
-            limit 1""").fetchone()
-        if not job:c.commit();return None
+        c.execute("""update diagnostic_jobs set status='failed',error_code='lease_expired',
+            lease_token=null,lease_until=null where status='running' and lease_until<?""",(now(),))
+        # Skip schools without credentials and process old queued rows in bounded batches.
+        rows = c.execute("""select * from diagnostic_jobs j
+            where j.status in ('queued','waiting_config') and j.attempts<3
+              and (j.lease_until is null or j.lease_until<=?)
+              and not exists(select 1 from diagnostic_cards c where c.school_id=j.school_id
+                  and c.question_id=j.question_id and c.fingerprint=j.fingerprint)
+              and exists(select 1 from provider_configs p where p.school_id=j.school_id
+                  and p.provider_kind in ('diagnosis','llm') and p.enabled=1)
+            order by (j.error_code='student_requested') desc,j.updated_at,j.id limit 100""",(now(),)).fetchall()
+        for row in rows:
+            job=dict(row)
+            try:
+                data=eligible_input(repo,job['school_id'],job['question_id'],job['fingerprint'])
+            except (InvalidRequest, ValueError, KeyError):
+                data=None
+            if data is not None:
+                break
+            c.execute("""update diagnostic_jobs set status='waiting_wrong',error_code='diagnosis_wrong_ineligible',
+                lease_until=null,lease_token=null where id=?""",(job['id'],))
+        else:
+            c.commit()
+            return None
+        cfg=provider(c,job['school_id'])
         token=uuid.uuid4().hex
-        c.execute("update diagnostic_jobs set status='running',attempts=attempts+1,lease_until=?,lease_token=?,updated_at=? where id=?",((datetime.now(timezone.utc)+timedelta(seconds=240)).isoformat(),token,now(),job['id']));c.commit()
+        job['attempts']+=1
+        job['lease_token']=token
+        c.execute("""update diagnostic_jobs set status='running',attempts=?,lease_until=?,lease_token=?,updated_at=?
+            where id=?""",(job['attempts'],(datetime.now(timezone.utc)+timedelta(seconds=240)).isoformat(),token,now(),job['id']))
+        c.commit()
         try:
-            cfg=provider(c,job['school_id']);data=json.loads(job['input_json']);card=generate(repo,cfg,data)
+            card=generate(repo,cfg,job)
             c.execute('begin immediate')
             claimed=c.execute("select 1 from diagnostic_jobs where id=? and status='running' and lease_token=?",(job['id'],token)).fetchone()
-            if claimed:store_card(repo,job['question_id'],data,card,'model:'+cfg['model_name'])
+            if claimed:
+                store_card(repo,job['question_id'],data,card,'model:'+cfg['model_name'])
             c.commit()
         except Exception as exc:
-            c.rollback();err_code=getattr(exc,'code','') or 'generation_failed'
-            c.execute("update diagnostic_jobs set status=case when attempts>=3 then 'failed' else 'queued' end,error_code=?,updated_at=? where id=? and lease_token=?",(err_code,now(),job['id'],token));c.commit()
+            c.rollback()
+            code=getattr(exc,'code','generation_failed')
+            transient=code in {'diagnosis_network_error','diagnosis_http_408','diagnosis_http_429',
+                               'diagnosis_http_500','diagnosis_http_502','diagnosis_http_503','diagnosis_http_504'}
+            status='failed'
+            retry_at=None
+            if transient and job['attempts']<3:
+                status='queued'
+                retry_at=(datetime.now(timezone.utc)+timedelta(seconds=30*2**(job['attempts']-1))).isoformat()
+            elif code=='diagnosis_wrong_ineligible':
+                status='waiting_wrong'
+            c.execute("""update diagnostic_jobs set status=?,error_code=?,updated_at=?,lease_until=?,lease_token=null
+                where id=? and lease_token=?""",(status,code,now(),retry_at,job['id'],token))
+            c.commit()
         return {'diagnostic_job_id':job['id']}
-    finally:c.close()
+    finally:
+        c.close()
 
 
 def backfill(repo,path=None):
@@ -574,7 +635,7 @@ def backfill(repo,path=None):
         # The reviewed card is tied to the exact reviewed content, never to ID alone.
         if fingerprint(current)!=item['fingerprint']:skipped+=1;continue
         store_card(repo,q['id'],current,item['card'],'assistant-reviewed');added+=1
-    repo.conn.commit();reconcile(repo)
+    repo.conn.commit()
     return {'covered':added,'skipped':skipped}
 
 

@@ -2995,7 +2995,7 @@ def render_admin_app(user, dashboard):
         <div class="provider-ops-grid provider-ops-split">
           <section class="provider-config-section">
             <h3>大模型 API</h3>
-            <p class="explain">管理 Endpoint、模型名、密钥和 token 单价预算。配置并启用 OpenAI 兼容 API 后，新导入题目会自动生成并保存三类标签；未配置时只提供规则候选，不会把规则结果伪装成模型标签。</p>
+            <p class="explain">管理 Endpoint、模型名、密钥和 token 单价预算。OpenAI 兼容 API 可用于入库完成后的正式标签、有效错题诊断和考试讲评。单独配置诊断模型时优先使用诊断配置。检查配置只在本机验证。</p>
             <form data-admin-form="llm-provider-config" class="provider-config-form">
               <label>Provider 名称<input name="provider_name" value="OpenAI Compatible" required></label>
               <label>模型名称<input name="model_name" value="gpt-4.1-mini" required></label>

@@ -46,6 +46,12 @@ class PipelineTests(unittest.TestCase):
         self.root = Path(self.tmp.name); self.db = self.root/'app.sqlite3'; self.run = self.root/'run'
         c = connect(self.db); initialize_database(c); seed_demo_data(c)
         self.actor = 'user-teacher-li'
+        repo=PhysicsRepository(c)
+        admin=c.execute("select id from users where role='admin'").fetchone()[0]
+        self.mineru=repo.save_provider_config(admin,'mineru_api','MinerU recording','pipeline','synthetic-token',
+                                              'https://mineru.example.invalid',True)
+        self.model=repo.save_provider_config(admin,'llm','Shared recording','test-model','synthetic-key',
+                                             'https://llm.example.invalid/v1',True)
         self.initial_count = c.execute('select count(*) from questions').fetchone()[0]
         self.initial_papers = c.execute('select count(*) from papers').fetchone()[0]
         self.knowledge = c.execute("select id from knowledge_nodes where enabled=1 limit 1").fetchone()[0]
@@ -57,15 +63,43 @@ class PipelineTests(unittest.TestCase):
         self.paper = {'title': '固定流程测试', 'files': files, 'issues': [], 'expected_numbers':['1','2'], 'partial':False}
         workflow.create_run(self.run, self.db, self.actor, self.paper)
 
-    def candidate(self, actor, qid, force=False):
-        return {'id':'test-'+qid, 'model_version':'test-llm', 'knowledge_tags':[{'id':self.knowledge,'confidence':0.9}], 'ability_tags':[], 'literacy_tags':[]}
+    def tag_proposal_receipt(self, entry):
+        receipt=self.audit_receipt(entry)
+        receipt['questions']=[{**q,'knowledge':[self.knowledge],'ability':[],'literacy':[]}
+                              for q in entry['packet']['questions']]
+        return receipt
+
+    def audit_receipt(self, entry):
+        return {'binding':entry['binding'],'reviewer':'fixture Agent',
+                'note':'在已固定的原卷与解析页逐项复核了题文和当前核验项目。仅为自动测试夹具。',
+                'pages':{role:[{'page':1,'page_image_sha256':'a'*64}] for role in entry['binding']['sources']},
+                'verdict':'pass','checks':{k:True for k in ('number','stem','options','formulas','figures',
+                                                          'children','answer','tags')}}
+
+    def source_receipt(self, stage, entry):
+        packet=entry['packet']
+        binding=entry['binding']
+        role='paper' if stage=='review_paper' else 'answers'
+        result=good_review(None,None,role,packet)
+        issues=[i['id'] for i in packet['issues'] if i['issue'].get('state')!='resolved'
+                and i['issue'].get('severity') in ('review','blocking')
+                and (role=='answers' or 'answer' not in i['issue'].get('code',''))]
+        return {'item_id':binding['item_id'],'review_revision':binding['review_revision'],
+                'document_sha256':binding['document_sha256'],'page':1,'page_image_sha256':'a'*64,
+                'reviewer':'fixture Agent','note':'按原卷及解析页核对原题号、选项、题意及标准答案，本记录是测试夹具。',
+                'paper_sha256':binding['sources']['paper']['source_sha256'],
+                'preview_sha256':binding['sources'][role]['preview_sha256'],
+                'resolved_issue_ids':issues,'patches':result['patches'],
+                **({'answers_sha256':binding['sources']['answers']['source_sha256']} if role=='answers' else {})}
 
     def tick(self, reviewer=good_review):
         with workflow.locked(self.run):
             p = workflow.Pipeline(self.run, reviewer=reviewer)
             try:
-                with patch.object(PhysicsRepository, 'generate_llm_candidates', side_effect=self.candidate):
-                    stage = p.tick()
+                if reviewer and p.state['stage']=='generate_tags':
+                    for entry in p.agent_packet()['items']:
+                        p.accept_agent_tag_proposal(self.tag_proposal_receipt(entry))
+                stage = p.tick()
             finally:
                 p.close()
         if stage in ('wait_paper','wait_answers'):
@@ -78,6 +112,113 @@ class PipelineTests(unittest.TestCase):
             if stage == goal:
                 return
         self.fail('did not reach '+goal)
+
+    def test_external_agent_batches_and_legacy_provider_cannot_call_model(self):
+        from highschoolphysics import ingestion_model
+        from highschoolphysics.llm import LLMProviderError
+        from unittest.mock import Mock
+        legacy=workflow.Pipeline(self.run); self.addCleanup(legacy.close)
+        legacy.state.update(review_provider_id=self.model['id'],vision_provider_id=self.model['id'],
+                            inflight={'key':'legacy','at':0})
+        legacy.save()
+        def pdf_adapter(*args, **kwargs):
+            result=converter(*args, **kwargs)
+            result.pop('preview_pdf')
+            return result
+        recorded=Mock(side_effect=pdf_adapter)
+        with patch('urllib.request.urlopen',side_effect=AssertionError('unexpected model call')) as network, \
+                patch.object(PhysicsRepository,'generate_llm_candidates',side_effect=AssertionError('formal tag API')):
+            with self.assertRaisesRegex(LLMProviderError,'外部 Agent'):
+                ingestion_model.review(legacy.repo,legacy.actor,'paper',{},self.model['id'])
+            for _ in range(25):
+                p=workflow.Pipeline(self.run)
+                try:
+                    stage=p.tick()
+                    if stage in ('wait_paper','wait_answers'):
+                        document_worker.run_once(self.db,converter=recorded)
+                    if stage=='complete':
+                        break
+                    if not p.state.get('waiting_agent'):
+                        continue
+                    p.state['updated_at']=time.time()-800
+                    workflow.atomic_json(p.path,p.state)
+                    self.assertFalse(workflow.monitor(self.run)['stopped'])
+                    packet_path=self.root/'agent-packet.json'
+                    with patch('sys.argv',['ingestion_pipeline','agent-packet','--run',str(self.run),
+                                            '--output',str(packet_path)]), patch('sys.stdout',new_callable=io.StringIO):
+                        self.assertIsNone(workflow.main())
+                    batch=json.loads(packet_path.read_text())
+                    self.assertTrue(all(preview['preview_key'] is None for preview in batch['previews'].values()))
+                    if stage=='review_paper':
+                        self.assertEqual(2,len(batch['items']))
+                        self.assertEqual(self.initial_count,p.conn.execute('select count(*) from questions').fetchone()[0])
+                    handler={'review_paper':p.accept_agent_paper_review,'review_answers':p.accept_agent_answer_review,
+                             'watchdog_content':p.accept_agent_audit,'generate_tags':p.accept_agent_tag_proposal,
+                             'watchdog_tags':p.accept_agent_audit}[stage]
+                    receipts=[]
+                    for entry in batch['items']:
+                        if stage.startswith('review_'):
+                            receipt=self.source_receipt(stage,entry)
+                        elif stage=='generate_tags':
+                            receipt=self.tag_proposal_receipt(entry)
+                        else:
+                            receipt=self.audit_receipt(entry)
+                            bad=copy.deepcopy(receipt)
+                            bad['binding']['review_revision']+=1
+                            with self.assertRaisesRegex(workflow.Halt,'binding_changed'):
+                                handler(bad)
+                        receipts.append(receipt)
+                    receipt_path=self.root/'agent-receipts.json'
+                    workflow.atomic_json(receipt_path,receipts)
+                    with patch('sys.argv',['ingestion_pipeline','agent-receipts','--run',str(self.run),
+                                            '--receipt',str(receipt_path)]), patch('sys.stdout',new_callable=io.StringIO) as out:
+                        self.assertEqual(0,workflow.main(),out.getvalue())
+                    self.assertEqual(len(receipts),len(json.loads(out.getvalue())['accepted']))
+                finally:
+                    p.close()
+            self.assertEqual('complete',stage)
+            network.assert_not_called()
+        self.assertEqual(2,recorded.call_count)
+        for call in recorded.call_args_list:
+            self.assertEqual(self.mineru['id'],call.kwargs['api_config']['provider_config_id'])
+            self.assertEqual('https://mineru.example.invalid',call.kwargs['api_config']['api_endpoint'])
+        self.assertEqual(0,legacy.conn.execute("select count(*) from provider_usage_events where provider_kind='llm'").fetchone()[0])
+
+    def test_legacy_sample_must_receive_agent_audit_before_new_publication(self):
+        self.advance('publish')
+        p=workflow.Pipeline(self.run);self.addCleanup(p.close)
+        self.assertTrue(p.state['watchdog_content_done'])
+        self.assertEqual('watchdog_content',p.tick())
+        self.assertEqual(p.state['sample'],p.state['waiting_agent']['item_ids'])
+        self.assertEqual(self.initial_count,p.conn.execute('select count(*) from questions').fetchone()[0])
+        for entry in p.agent_packet()['items']:
+            p.accept_agent_audit(self.audit_receipt(entry))
+        self.assertEqual('publish',p.tick())
+        self.assertEqual('generate_tags',p.tick())
+
+    def test_legacy_supervisor_resume_cannot_clear_provider_stop(self):
+        p=workflow.Pipeline(self.run);self.addCleanup(p.close)
+        p.halt('LLMProviderError:budget_blocked')
+        args=['ingestion_pipeline','resume','--run',str(self.run),'--reason','resume legacy model stop']
+        with patch('sys.argv',args), patch('sys.stdout',new_callable=io.StringIO) as out:
+            self.assertEqual(2,workflow.main())
+            self.assertIn('explicit_agent_handoff_required',out.getvalue())
+        self.assertEqual('LLMProviderError:budget_blocked',json.loads((self.run/'STOP.json').read_text())['reason'])
+        with patch('sys.argv',args+['--agent-handoff']), patch('sys.stdout',new_callable=io.StringIO):
+            self.assertIsNone(workflow.main())
+        self.assertFalse((self.run/'STOP.json').exists())
+
+    def test_formal_model_tags_require_saved_publication_receipt(self):
+        self.advance('generate_tags')
+        p=workflow.Pipeline(self.run);self.addCleanup(p.close)
+        item=p.items()[0]
+        question_id=item['published_question_ids'][0]
+        p.conn.execute('delete from import_item_publications where parsed_item_id=?',(item['id'],))
+        with patch.object(PhysicsRepository,'_generate_model_candidate',side_effect=AssertionError('unexpected model call')):
+            from highschoolphysics.llm import LLMProviderError
+            with self.assertRaisesRegex(LLMProviderError,'尚未完成题库入库'):
+                p.repo.generate_llm_candidates(self.actor,question_id)
+        p.conn.rollback()
 
     def test_end_to_end_and_restart_every_step(self):
         self.advance('complete')

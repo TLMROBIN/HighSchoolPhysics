@@ -106,13 +106,44 @@ class ExamWorkflowTests(unittest.TestCase):
             z.writestr('xl/worksheets/sheet1.xml', '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c r="A1" t="inlineStr"><is><t>学生姓名</t></is></c><c r="B1" t="inlineStr"><is><t>题号</t></is></c><c r="C1" t="inlineStr"><is><t>学生答案</t></is></c><c r="D1" t="inlineStr"><is><t>得分</t></is></c></row><row><c r="A2" t="inlineStr"><is><t>张三</t></is></c><c r="B2"><v>1</v></c><c r="D2"><v>3</v></c></row></sheetData></worksheet>')
         self.assertIn('张三,1,,3', read_file(dict(file_name='a.xlsx', file_data=base64.b64encode(archive.getvalue()).decode())))
 
+    def test_shared_provider_cannot_process_new_or_legacy_answer_card_jobs(self):
+        image = b'\x89PNG\r\n\x1a\nfixture'
+        upload = dict(assessment_id=self.a, request_key='scan-policy',
+                      files=[dict(name='card.png', data=base64.b64encode(image).decode())])
+        self.repo.save_provider_config(self.admin['id'],'llm','Shared test','vision','private-unit-test-key',
+                                       'https://llm.example.invalid/v1',True)
+        with patch.object(response_scans, '_vision', side_effect=AssertionError('unexpected vision')) as vision:
+            with self.assertRaisesRegex(InvalidRequest,'未授权答题卡识别'):
+                learning.api(self.repo,self.admin,'scan-upload',upload)
+            with tempfile.TemporaryDirectory() as directory:
+                db=Path(directory)/'test.sqlite'
+                target=connect(db)
+                self.c.backup(target)
+                target.execute("""insert into response_scan_jobs(id,school_id,assessment_id,created_by,request_key,
+                    payload_hash,status,files_json,created_at) values(?,?,?,?,?,?,'queued',?,CURRENT_TIMESTAMP)""",
+                    ('legacy-scan',self.admin['school_id'],self.a,self.admin['id'],'old-scan','sha',json.dumps(upload['files'])))
+                target.commit()
+                try:
+                    self.assertEqual('failed',response_scans.run_once(db)['status'])
+                    self.assertIn('未授权答题卡识别',target.execute("select error from response_scan_jobs").fetchone()[0])
+                    self.assertEqual(0,target.execute("select count(*) from provider_usage_events").fetchone()[0])
+                finally:
+                    target.close()
+            vision.assert_not_called()
+
     def test_scan_worker_preview_confirmation_and_student_media_boundary(self):
-        self.repo.save_provider_config(actor_id=self.admin['id'], provider_kind='llm', provider_name='fixture',
+        fake_cfg = self.repo.save_provider_config(actor_id=self.admin['id'], provider_kind='llm', provider_name='fixture',
               model_name='vision', secret='private-unit-test-key', api_endpoint='https://llm.example.test/v1', enabled=True, daily_call_limit=10)
         snapshot = self.c.execute('select id from question_version_snapshots where assessment_id=?', (self.a,)).fetchone()[0]
         # A synthetic PNG signature is sufficient here because page conversion is independently exercised.
         image = b'\x89PNG\r\n\x1a\nfixture'
         upload = dict(assessment_id=self.a, request_key='scan-test', files=[dict(name='card.png', data=base64.b64encode(image).decode())])
+        # Exercise the existing preview path with an injected provider. The policy
+        # test above covers what happens with an actual shared-config binding.
+        fake_provider=self.c.execute('select * from provider_configs where id=?',(fake_cfg['id'],)).fetchone()
+        provider_patch=patch.object(response_scans,'model_provider',return_value=fake_provider)
+        provider_patch.start()
+        self.addCleanup(provider_patch.stop)
         job = learning.api(self.repo, self.admin, 'scan-upload', upload)
         self.assertEqual(job['job_id'], learning.api(self.repo, self.admin, 'scan-upload', upload)['job_id'])
         with tempfile.TemporaryDirectory() as directory:
