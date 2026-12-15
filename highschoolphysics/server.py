@@ -3580,7 +3580,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 self._require_same_origin()
                 if self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
                     raise InvalidRequest('请使用 application/json')
-                payload = self._read_payload(max_bytes=8192)
+                payload = self._read_payload(max_bytes=32 * 1024)
                 self._send_json(question_reports.submit(conn, user, payload))
                 return
             payload = self._read_payload(max_bytes=30 * 1024 * 1024 if path in ('/api/learning/scan-upload', '/api/learning/answers-file') else 2 * 1024 * 1024)

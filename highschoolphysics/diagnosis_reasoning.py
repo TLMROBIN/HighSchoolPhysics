@@ -126,7 +126,7 @@ def state(c,s):
         out['reflection']=dict(prompt='回想最初做这题时，关于刚才这一步，更接近你的情况是？',options=[dict(value=k,label=REASONS[k][0]) for k in REFLECTIONS[st['stage']]])
     hint_total=sum(e['action']=='hint' for e in evs)
     ready_retry=answered and passed is not True and hints and result(attempts[-1]).get('hint_level',0)<len(hints)
-    out['step']=dict(stage=STAGES[st['stage']],prompt=st['prompt'],options=st['options'],answered=answered,passed=passed,hint_level=len(hints),hint=st['hints'][len(hints)-1] if hints else '',can_hint=answered and passed is not True and not need_recall and hint_total<2 and len(hints)<min(2,len(st['hints'])),can_answer=not answered or bool(ready_retry),can_next=answered and not need_recall)
+    out['step']=dict(step_index=index,stage=STAGES[st['stage']],prompt=st['prompt'],options=st['options'],answered=answered,passed=passed,hint_level=len(hints),hint=st['hints'][len(hints)-1] if hints else '',can_hint=answered and passed is not True and not need_recall and hint_total<2 and len(hints)<min(2,len(st['hints'])),can_answer=not answered or bool(ready_retry),can_next=answered and not need_recall)
     if answered:
         out['feedback']=dict(passed=passed,assisted=bool(hints),explanation=st['explanation'] if passed is True and not need_recall else '',message='这一步目前还没定位清楚。' if passed is None else '这一步已通过。' if passed else '这一步未通过。先辨清卡点，再选择是否需要提醒。')
     return out

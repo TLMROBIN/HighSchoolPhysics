@@ -22,6 +22,7 @@ SOURCES = {
     'exam_wrong': '错题本（测评）',
     'legacy_wrong': '错题本（旧版）',
     'study_sheet': '错题学习单',
+    'diagnosis': '错题诊断',
 }
 TRIAL_SOURCES = {'trial', 'personal_wrong'}
 SNAPSHOT_SOURCES = {'assessment', 'exam_wrong', 'study_sheet'}
@@ -53,8 +54,12 @@ def migrate(conn):
             category text not null,
             detail text not null,
             fingerprint text not null unique,
+            diagnostic_display_json text not null default '',
             created_at text not null default current_timestamp
         )""")
+        columns = {row['name'] for row in conn.execute('pragma table_info(student_question_reports)')}
+        if 'diagnostic_display_json' not in columns:
+            conn.execute("alter table student_question_reports add column diagnostic_display_json text not null default ''")
         conn.execute("""create index if not exists student_question_reports_school
                         on student_question_reports(school_id,id desc)""")
 
@@ -75,11 +80,14 @@ def revision_units(conn, school_id, revision):
 
 
 def button(conn, user, source, question_id, version, *, revision='', child='', label='',
-           context='', snapshot='', assessment='', visible_question_id=''):
+           context='', snapshot='', assessment='', visible_question_id='', diagnostic_display=None):
     if user['role'] != 'student':
         return ''
-    body = json.dumps([source, question_id, version, revision or '', child or '', label or '',
-                       context or '', snapshot or '', assessment or '', visible_question_id or question_id], separators=(',', ':'))
+    values = [source, question_id, version, revision or '', child or '', label or '',
+              context or '', snapshot or '', assessment or '', visible_question_id or question_id]
+    if diagnostic_display is not None:
+        values.append(diagnostic_display)
+    body = json.dumps(values, separators=(',', ':'), ensure_ascii=diagnostic_display is None)
     token = _signature(conn, user, body) + '.' + body
     return ('<button type="button" class="secondary question-report-button" '
             'data-question-report="%s" aria-label="%s">题目报错</button>') % (
@@ -116,6 +124,25 @@ def _authorize(conn, user, source, qid, context, snapshot, assessment, visible_q
         raise PermissionDenied('当前无法访问这道题')
 
 
+def _authorize_diagnostic(conn, user, qid, context, snapshot, assessment, display):
+    from .repository import PhysicsRepository
+    from .student_learning import group_for
+
+    session = conn.execute("""select wrong_id from diagnostic_sessions
+        where id=? and school_id=? and student_id=? and question_id=?""",
+        (context, user['school_id'], user['id'], qid)).fetchone()
+    if not session:
+        raise PermissionDenied('当前无法访问这道诊断题')
+    group = group_for(PhysicsRepository(conn), user, session['wrong_id'])
+    wrong = next((w for w in group['members'] if w['question_id'] == qid), None)
+    if wrong and wrong['personal'] and wrong['trial_id'] == display['trial_id']:
+        _authorize(conn, user, 'personal_wrong', qid, wrong['trial_id'], '', '', qid)
+    elif wrong and not wrong['personal'] and wrong['snapshot']['id'] == snapshot:
+        _authorize(conn, user, 'exam_wrong', qid, wrong['id'], snapshot, assessment, qid)
+    else:
+        raise PermissionDenied('当前无法访问这道诊断题')
+
+
 def submit(conn, user, payload):
     if user['role'] != 'student' or user.get('status', 'active') != 'active':
         raise PermissionDenied('仅学生可提交题目报错')
@@ -137,22 +164,30 @@ def submit(conn, user, payload):
     signature, separator, body = token.partition('.')
     if not separator or not hmac.compare_digest(signature.encode(errors='surrogatepass'), _signature(conn, user, body).encode()):
         raise PermissionDenied('报错入口已失效，请刷新题目后重试')
-    source, qid, version, revision, child, label, context, snapshot, assessment, visible_question_id = json.loads(body)
+    source, qid, version, revision, child, label, context, snapshot, assessment, visible_question_id, *extra = json.loads(body)
+    display = extra[0] if extra else None
     # Omit the label and transient wrong-card anchor from the idempotency key.
     # A revision correction or a different frozen trial remains distinct.
-    fingerprint = hashlib.sha256(json.dumps([
+    identity = [
         user['id'], user['school_id'], source, qid, version, revision, child,
         context if source in TRIAL_SOURCES else '', snapshot, category, detail,
-    ], ensure_ascii=False).encode()).hexdigest()
+    ]
+    if display is not None:
+        identity.extend((context, display))
+    fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
     with conn:
         conn.execute('begin immediate')
-        _authorize(conn, user, source, qid, context, snapshot, assessment, visible_question_id)
+        if source == 'diagnosis':
+            _authorize_diagnostic(conn, user, qid, context, snapshot, assessment, display)
+        else:
+            _authorize(conn, user, source, qid, context, snapshot, assessment, visible_question_id)
         conn.execute("""insert into student_question_reports
             (school_id,student_id,question_id,source,context_id,assessment_id,snapshot_id,
-             question_version,revision_id,child_key,question_label,category,detail,fingerprint)
-            values(?,?,?,?,?,?,?,?,?,?,?,?,?,?) on conflict(fingerprint) do nothing""",
+             question_version,revision_id,child_key,question_label,category,detail,fingerprint,diagnostic_display_json)
+            values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) on conflict(fingerprint) do nothing""",
                      (user['school_id'], user['id'], qid, source, context, assessment, snapshot,
-                      version, revision, child, label, category, detail, fingerprint))
+                      version, revision, child, label, category, detail, fingerprint,
+                      json.dumps(display, ensure_ascii=False) if display is not None else ''))
     return {'ok': True}
 
 
@@ -184,14 +219,21 @@ def staff_page(repo, user, before=None, question_id='', base_path=''):
         else:
             url = '/question-bank/reports?question_id=' + quote(row['question_id'])
             title = '查看当前题库题目'
+        display = json.loads(row['diagnostic_display_json']) if row['diagnostic_display_json'] else {}
+        diagnostic = ''
+        if display:
+            diagnostic = '<details><summary>查看学生当时看到的诊断题面</summary><p>%s</p><ol>%s</ol></details>' % (
+                esc(display['prompt']), ''.join('<li>%s</li>' % esc(option) for option in display['options']))
         body.append('<article><h2>%s · %s</h2><p>%s %s</p><p><a href="%s">%s</a> · %s</p>'
-                    '<p>题目 <code>%s</code> · 版本 %s%s%s%s</p></article>' % (
+                    '<p>题目 <code>%s</code> · 版本 %s%s%s%s</p>%s</article>' % (
                         esc(REASONS[row['category']]), esc(SOURCES[row['source']]),
                         esc(row['question_label']), esc(row['detail']), esc(url), esc(title), esc(row['created_at']),
                         esc(row['question_id']), esc(row['question_version'] if row['question_version'] is not None else '见内容修订'),
                         ' · 内容修订 <code>%s</code>' % esc(row['revision_id']) if row['revision_id'] else '',
                         ' · 快照 <code>%s</code>' % esc(row['snapshot_id']) if row['snapshot_id'] else '',
-                        ' · 冻结试做 <code>%s</code>' % esc(row['context_id']) if row['source'] in TRIAL_SOURCES else ''))
+                        ' · 冻结试做 <code>%s</code>' % esc(display.get('trial_id') or row['context_id'])
+                        if display.get('trial_id') or row['source'] in TRIAL_SOURCES else '',
+                        diagnostic))
     if len(rows) > 50:
         body.append('<p><a href="/question-bank/reports?before=%d">更早的报错</a></p>' % rows[49]['id'])
     return ''.join(body) + '</section>'

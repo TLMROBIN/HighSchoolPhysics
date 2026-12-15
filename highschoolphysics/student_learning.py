@@ -1783,7 +1783,7 @@ def page(repo,user,params,base_path=''):
     if value('review') and not wid:out.append('<p>当前关注范围内暂无待复习题目，可进入题库试做。</p>')
     if wk_catalog is not None:
         out.append(weak_catalog_script(wk_catalog))
-    out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261210-feedback-v1"><script src="assets/diagnosis.js?v=20261210-feedback-v1" defer></script>')
+    out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261210-feedback-v1"><script src="assets/diagnosis.js?v=20261215-question-reports-v2" defer></script>')
     out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261210-feedback-v1"><script src="assets/student-learning.js?v=20261210-feedback-v1" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()
