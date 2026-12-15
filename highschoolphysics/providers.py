@@ -125,3 +125,27 @@ def budget_status(
             "reason": "monthly_budget_exceeded",
         }
     return {"allowed": True, "reason": "ok"}
+
+
+# Existing llm rows grant these purposes only. A dedicated legacy diagnosis
+# row retains precedence so enabling the shared config does not replace it.
+_MODEL_PURPOSE_KINDS = {
+    'question_tagging': ('llm',),
+    'exam_review': ('llm',),
+    'diagnosis': ('diagnosis', 'llm'),
+}
+
+
+def model_provider(conn, school_id, purpose, *, config_id=None):
+    kinds = _MODEL_PURPOSE_KINDS.get(purpose)
+    if not kinds:
+        return None
+    marks = ','.join('?' for _ in kinds)
+    config_filter = 'and id=?' if config_id is not None else ''
+    params = (school_id, *kinds, *((config_id,) if config_id is not None else ()), kinds[0])
+    return conn.execute(
+        f"""select * from provider_configs where school_id=? and provider_kind in ({marks})
+            and enabled=1 {config_filter}
+            order by (provider_kind=?) desc, updated_at desc, created_at desc, id limit 1""",
+        params,
+    ).fetchone()

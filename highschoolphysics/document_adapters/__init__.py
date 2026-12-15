@@ -57,6 +57,8 @@ def convert_document(
             output["preview_pdf"] = None
             output["preview_converter"] = "unavailable"
         return output
+    if suffix in (".pdf", ".doc") and not api_config:
+        raise AdapterError("provider_not_ready", "MinerU API is not configured")
     if suffix == ".pdf":
         return convert_pdf(
             source_path,
@@ -90,7 +92,7 @@ def convert_document(
             cancel_event=cancel_event,
             api_config=api_config,
         )
-        output["adapter_name"] = "libreoffice+mineru"
+        output["adapter_name"] = "libreoffice+" + output["adapter_name"]
         output["adapter_version"] = rendered["converter"] + "+" + output["adapter_version"]
         output["preview_pdf"] = rendered["pdf_path"].read_bytes()
         output["preview_converter"] = rendered["converter"]

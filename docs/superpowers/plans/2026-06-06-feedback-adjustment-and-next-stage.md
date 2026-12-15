@@ -1,5 +1,7 @@
 # Feedback Adjustment And Next Stage Plan
 
+> 本文保留原阶段记录。当前 MinerU 安装、配置和运行方式以 [整卷导入与 MinerU API](../../../README.md#整卷导入与-mineru-api) 为准。
+
 ## Current-Stage Adjustments Completed
 
 - Teacher-side LLM candidate review now includes an explanation: LLM candidates are provisional knowledge/ability tag suggestions for a question, and teacher confirmation is required before tags become official.

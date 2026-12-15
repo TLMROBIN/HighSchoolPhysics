@@ -43,6 +43,7 @@ SAFE_FAILURES = {
     "mineru_api_rejected": "MinerU rejected the cloud parsing request. Check the token and account quota.",
     "mineru_api_upload_failed": "The document could not be uploaded to MinerU.",
     "mineru_api_parse_failed": "MinerU could not parse this document.",
+    "mineru_cloud_consent_required": "此任务原使用本地解析。确认允许将文件发送到 MinerU 云端后可重试。",
     "provider_not_ready": "MinerU API is not configured or its saved credential cannot be opened.",
     "provider_daily_limit": "The configured daily MinerU file limit has been reached.",
     "invalid_adapter_output": "The conversion tool returned output that did not match the verified schema.",
@@ -63,14 +64,16 @@ def _later(seconds):
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def recover_expired_tasks(db_path=DEFAULT_DB_PATH):
+def recover_expired_tasks(db_path=DEFAULT_DB_PATH, *, task_id=None):
     conn = connect(db_path)
     try:
         now = _now()
         conn.execute("begin immediate")
         rows = conn.execute(
-            "select id,attempts,generation,lease_token,import_batch_id from document_parse_tasks where status='running' and input_document_id is not null and coalesce(lease_until,'')<?",
-            (now,),
+            """select id,attempts,generation,lease_token,import_batch_id from document_parse_tasks
+               where status='running' and input_document_id is not null and coalesce(lease_until,'')<?
+                 and (? is null or id=?)""",
+            (now, task_id, task_id),
         ).fetchall()
         if not rows:
             conn.rollback()
@@ -100,7 +103,7 @@ def recover_expired_tasks(db_path=DEFAULT_DB_PATH):
         conn.close()
 
 
-def claim_next_task(db_path=DEFAULT_DB_PATH):
+def claim_next_task(db_path=DEFAULT_DB_PATH, *, task_id=None):
     conn = connect(db_path)
     try:
         conn.execute("begin immediate")
@@ -114,8 +117,9 @@ def claim_next_task(db_path=DEFAULT_DB_PATH):
             """select id,school_id,input_document_id,original_paper_id,import_batch_id,created_by,generation,attempts,parser_mode
                from document_parse_tasks where status='queued' and input_document_id is not null
                  and coalesce(cancel_requested,0)=0 and coalesce(available_at,'')<=?
+                 and (? is null or id=?)
                order by created_at,id limit 1""",
-            (_now(),),
+            (_now(), task_id, task_id),
         ).fetchone()
         if row is None:
             conn.rollback()
@@ -346,7 +350,9 @@ def process_task(task, db_path=DEFAULT_DB_PATH, document_root=None, converter=No
             "timeout_seconds": MAX_CONVERSION_SECONDS,
             "cancel_event": heartbeat.cancelled,
         }
-        if task.get("parser_mode") == "mineru_api":
+        if Path(original_name).suffix.lower() in (".pdf", ".doc"):
+            if task.get("parser_mode") != "mineru_api":
+                raise AdapterError("mineru_cloud_consent_required", "Cloud upload was not approved for this historical task")
             converter_options["api_config"] = _mineru_api_config(
                 db_path, task["school_id"], task_id
             )
@@ -564,11 +570,17 @@ def process_tag_job(job, db_path=DEFAULT_DB_PATH):
     conn = connect(db_path)
     try:
         repo = PhysicsRepository(conn)
-        if job['source'].startswith('bank:'):
-            from .question_bank import tag_revision
-            expected = json.loads(job.get('result_json') or '{}').get('expected', {})
-            question = repo.get_question(job['question_id'])
-            if not question or question['version'] != job['question_version']:
+        from .question_bank import require_published_for_tagging, tag_revision
+        expected = json.loads(job.get('result_json') or '{}').get('expected', {})
+        question = repo.get_question(job['question_id'])
+        bank_job = job['source'].startswith('bank:')
+        if not bank_job and job['source'] != 'document_import':
+            raise LLMProviderError('model_purpose_denied','未知正式标签任务来源')
+        if not question or question['school_id'] != job['school_id'] or question['version'] != job['question_version']:
+            result = {'question_id':job['question_id'], 'status':'stale', 'expected':expected}
+        elif bank_job:
+            require_published_for_tagging(conn, question)
+            if tag_revision(conn, job['question_id']) != expected.get('tag_revision'):
                 result = {'question_id':job['question_id'], 'status':'stale', 'expected':expected}
             else:
                 candidate = repo.generate_llm_candidates(job['requested_by'], job['question_id'], force=True)
@@ -578,6 +590,7 @@ def process_tag_job(job, db_path=DEFAULT_DB_PATH):
                 stale = question['version'] != job['question_version'] or tag_revision(conn, job['question_id']) != expected.get('tag_revision')
                 result = {'question_id':job['question_id'], 'status':'stale' if stale else 'suggested', 'candidate_id':candidate['id'], 'expected':expected}
         else:
+            require_published_for_tagging(conn, question)
             result = repo.auto_tag_question(job["requested_by"], job["question_id"])
         state = "completed"
         error_code = ""
@@ -585,7 +598,8 @@ def process_tag_job(job, db_path=DEFAULT_DB_PATH):
     except LLMProviderError as exc:
         result = {"question_id": job["question_id"], "status": "failed", "reason": exc.code, 'expected': json.loads(job.get('result_json') or '{}').get('expected', {})}
         error_code = exc.code
-        if job["attempt"] < TAG_JOB_MAX_ATTEMPTS:
+        retryable = exc.code in {'network_error','http_408','http_429','http_500','http_502','http_503','http_504'}
+        if retryable and job["attempt"] < TAG_JOB_MAX_ATTEMPTS:
             state = "queued"
             result_json = json.dumps(result, ensure_ascii=False, sort_keys=True)
             delay = 15 * (2 ** max(0, job["attempt"] - 1))

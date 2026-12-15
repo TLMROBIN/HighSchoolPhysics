@@ -123,7 +123,7 @@
     && record.sha256 === digest
     && record.role === role
     && (record.paper_id || null) === (paperId || null)
-    && (record.parser_mode || "mineru_local") === parserMode
+    && (record.parser_mode === parserMode || !record.parser_mode || record.parser_mode === "mineru_local")
     && (record.import_mode || "questions") === importMode
   );
   const rememberUpload = (record) => {
@@ -151,9 +151,7 @@
       paperLabel.hidden = roleInput.value !== "answers";
       document.getElementById("document-import-mode-label").hidden = roleInput.value === "answers";
       paperInput.required = roleInput.value === "answers";
-      parserModeInput.disabled = roleInput.value === "answers";
     });
-    const parserModeInput = document.getElementById("document-parser-mode");
     const status = document.getElementById("document-upload-progress");
     uploadForm.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -168,7 +166,7 @@
         setText(status, "正在计算文件校验值…");
         const digest = await fileHash(file);
         const role = roleInput.value;
-        const parserMode = role === "answers" || /\.docx$/i.test(file.name) ? "mineru_local" : (parserModeInput ? parserModeInput.value : "mineru_local");
+        const parserMode = /\.docx$/i.test(file.name) ? "docx_native" : "mineru_api";
         const paperId = role === "answers" ? (paperInput.value || null) : null;
         const importMode = role === "answers" ? "questions" : document.getElementById("document-import-mode").value;
         const resumed = findResumeRecord(file, digest, role, paperId, parserMode, importMode);
@@ -216,7 +214,7 @@
           transferred += 1;
           setText(status, `上传中：${transferred} / ${upload.total_parts} 个分片`);
         }
-        setText(status, parserMode === "mineru_api" ? "文件已上传，正在排入 MinerU 云端解析队列…" : "文件已上传，正在排入本地 MinerU 转换队列…");
+        setText(status, parserMode === "mineru_api" ? "文件已上传，正在排入 MinerU 云端解析队列…" : "文件已上传，正在排入 DOCX 转换队列…");
         const completed = await request(`/api/documents/uploads/${encodeURIComponent(upload.upload_id)}/complete`, { request_key: `complete-${upload.upload_id}` });
         forgetUpload(requestKey);
         window.location.href = url(`/documents/review?task_id=${encodeURIComponent(completed.task_id)}`);
@@ -322,6 +320,25 @@
       window.setTimeout(pollAnswer, 5000);
     };
     window.setTimeout(pollAnswer, 5000);
+  }
+  const retryButton = document.querySelector("[data-document-retry]");
+  if (retryButton) {
+    const retryKey = randomKey();
+    retryButton.addEventListener("click", async () => {
+      const allowCloud = retryButton.dataset.cloud === "true";
+      if (allowCloud && !window.confirm("允许将 PDF 原件或旧 DOC 的转换版发送到 MinerU 官方 API？")) return;
+      retryButton.disabled = true;
+      try {
+        await request(`/api/documents/tasks/${encodeURIComponent(retryButton.dataset.documentRetry)}/retry`, {
+          request_key: retryKey,
+          allow_cloud: allowCloud,
+        });
+        window.location.reload();
+      } catch (error) {
+        setText(document.querySelector("[data-document-retry-status]"), error.message || "重试失败。");
+        retryButton.disabled = false;
+      }
+    });
   }
   const review = document.querySelector("[data-document-review]");
   if (!review) return;
@@ -432,6 +449,7 @@
           title: file.name.replace(/\.[^.]+$/, ""),
           role: "answers",
           original_paper_id: review.querySelector("[data-answer-attachment]").dataset.paperId,
+          parser_mode: /\.docx$/i.test(file.name) ? "docx_native" : "mineru_api",
           request_key: randomKey(),
         });
         const received = new Set(upload.received_parts || []);

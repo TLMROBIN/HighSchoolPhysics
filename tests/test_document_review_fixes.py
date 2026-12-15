@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tests.http_support import LivePhysicsServer
+from tests.http_support import LivePhysicsServer, configure_test_mineru
 from highschoolphysics.db import connect
 from highschoolphysics import learning
 from highschoolphysics.document_worker import run_once
@@ -28,6 +28,7 @@ class DocumentReviewFixTests(unittest.TestCase):
         self.addCleanup(self.context.__exit__, None, None, None)
         conn = connect(self.server.db_path)
         learning.migrate(conn)
+        configure_test_mineru(conn)
         conn.close()
         _, self.cookie, _ = self.server.login("teacher_li", "teacher123")
         source = b"%PDF-1.7\nreview fixture"

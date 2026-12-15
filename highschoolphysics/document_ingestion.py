@@ -94,6 +94,15 @@ def _validate_request_key(value):
     return value
 
 
+def _has_mineru_provider(conn, school_id):
+    return conn.execute(
+        """select 1 from provider_configs
+           where school_id=? and provider_kind='mineru_api' and enabled=1
+             and secret_ciphertext<>'' and api_endpoint<>'' limit 1""",
+        (school_id,),
+    ).fetchone() is not None
+
+
 def create_upload(conn, actor, payload, db_path=None, document_root=None):
     _require_teacher(actor)
     try:
@@ -119,21 +128,13 @@ def create_upload(conn, actor, payload, db_path=None, document_root=None):
     tagging_policy = payload.get('tagging_policy', 'automatic')
     if tagging_policy not in ('automatic','question_bank'):
         raise IngestionError('invalid_tagging_policy', 'Invalid tagging policy')
-    parser_mode = payload.get("parser_mode", "mineru_local")
-    if parser_mode not in ("mineru_api", "mineru_local"):
-        raise IngestionError("invalid_parser_mode", "The PDF recognition mode is invalid")
-    if Path(name).suffix.lower() == ".docx":
-        parser_mode = "mineru_local"
-    if parser_mode == "mineru_api":
-        provider = conn.execute(
-            """select id from provider_configs
-               where school_id=? and provider_kind='mineru_api' and enabled=1
-                 and secret_ciphertext<>'' and api_endpoint<>''
-               order by updated_at desc,created_at desc limit 1""",
-            (actor["school_id"],),
-        ).fetchone()
-        if provider is None:
-            raise IngestionError("mineru_api_not_ready", "请先在管理员设置中保存并启用 MinerU API 配置", 409)
+    suffix = Path(name).suffix.lower()
+    requested_mode = payload.get("parser_mode")
+    if requested_mode not in (None, "docx_native", "mineru_api", "mineru_local"):
+        raise IngestionError("invalid_parser_mode", "The document recognition mode is invalid")
+    parser_mode = "docx_native" if suffix == ".docx" else "mineru_api"
+    if requested_mode == "docx_native" and parser_mode != "docx_native":
+        raise IngestionError("invalid_parser_mode", "PDF 和旧 DOC 仅支持 MinerU 云端 API")
     title = str(payload.get("title") or Path(name).stem).strip()[:240]
     if not title:
         raise IngestionError("invalid_title", "A paper title is required")
@@ -158,23 +159,32 @@ def create_upload(conn, actor, payload, db_path=None, document_root=None):
         "import_mode": import_mode,
         "tagging_policy": tagging_policy,
     }
-    request_hash = hashlib.sha256(canonical_json({
-        "name": name,
-        "size": size,
-        "sha256": digest,
-        "metadata": metadata,
-    }).encode("utf-8")).hexdigest()
+    request_details = {"name": name, "size": size, "sha256": digest, "metadata": metadata}
+    request_hash = hashlib.sha256(canonical_json(request_details).encode("utf-8")).hexdigest()
+    # Old clients used mineru_local in the upload fingerprint, including for DOCX.
+    legacy_details = {**request_details, "metadata": {**metadata, "parser_mode": "mineru_local"}}
+    legacy_hash = hashlib.sha256(canonical_json(legacy_details).encode("utf-8")).hexdigest()
     conn.execute("begin immediate")
     existing = conn.execute(
         "select * from document_uploads where school_id=? and actor_id=? and request_key=?",
         (actor["school_id"], actor["id"], request_key),
     ).fetchone()
     if existing is not None:
-        if existing["request_hash"] != request_hash:
+        accepted_hashes = (request_hash, legacy_hash)
+        if parser_mode == "mineru_api" and requested_mode == "mineru_local":
+            accepted_hashes = (legacy_hash,)
+        if existing["request_hash"] not in accepted_hashes:
             conn.rollback()
             raise IngestionError("idempotency_conflict", "This request_key was already used for different file details", 409)
         conn.rollback()
         return _upload_summary(conn, existing)
+    if parser_mode == "mineru_api":
+        if requested_mode not in (None, "mineru_api"):
+            conn.rollback()
+            raise IngestionError("invalid_parser_mode", "PDF 和旧 DOC 仅支持 MinerU 云端 API")
+        if not _has_mineru_provider(conn, actor["school_id"]):
+            conn.rollback()
+            raise IngestionError("mineru_api_not_ready", "请先在管理员设置中保存并启用 MinerU API 配置", 409)
     pending = conn.execute(
         "select count(*) from document_uploads where school_id=? and actor_id=? and state in ('uploading','assembling') and expires_at>?",
         (actor["school_id"], actor["id"], _now()),
@@ -475,7 +485,8 @@ def complete_upload(conn, actor, upload_id, db_path=None, document_root=None):
                 "1.0.0",
                 original_paper_id,
                 batch_id,
-                metadata.get("parser_mode", "mineru_local"),
+                "docx_native" if Path(row["original_name"]).suffix.lower() == ".docx"
+                else metadata.get("parser_mode", "mineru_local"),
                 document_id,
                 _now(),
                 _now(),
@@ -1916,30 +1927,49 @@ def delete_task(conn, actor, task_id, document_root=None):
     return {"task_id": task_id, "deleted": True, "cleanup_errors": cleanup_errors}
 
 
-def retry_task(conn, actor, task_id, request_key):
+def retry_task(conn, actor, task_id, request_key, *, allow_cloud=False):
     _task_for_actor(conn, actor, task_id, allow_admin=False)
     request_key = _validate_request_key(request_key)
-    request_hash = hashlib.sha256(canonical_json({"task_id": task_id}).encode("utf-8")).hexdigest()
+    request_details = {"task_id": task_id}
+    if allow_cloud:
+        request_details["allow_cloud"] = True
+    request_hash = hashlib.sha256(canonical_json(request_details).encode("utf-8")).hexdigest()
     conn.execute("begin immediate")
-    cached = _operation_result(conn, actor, "retry_task", request_key, request_hash)
+    try:
+        cached = _operation_result(conn, actor, "retry_task", request_key, request_hash)
+    except IngestionError:
+        conn.rollback()
+        raise
     if cached is not None:
         conn.rollback()
         return cached
-    fresh = conn.execute("select status,conversion_id from document_parse_tasks where id=?", (task_id,)).fetchone()
+    fresh = conn.execute("select status,conversion_id,parser_mode,file_name from document_parse_tasks where id=?", (task_id,)).fetchone()
     if fresh is None or fresh["status"] not in ("failed", "cancelled") or fresh["conversion_id"]:
         conn.rollback()
         if fresh is not None and fresh["conversion_id"]:
             raise StateConflict("This task already produced a conversion; create a new task to reconvert it")
         raise StateConflict("This task changed before it could be retried")
+    parser_mode = fresh["parser_mode"]
+    if Path(fresh["file_name"]).suffix.lower() in (".pdf", ".doc"):
+        if parser_mode != "mineru_api" and not allow_cloud:
+            conn.rollback()
+            raise IngestionError("mineru_cloud_consent_required", "此任务原使用本地解析。请确认允许将文件发送到 MinerU 云端后再重试", 409)
+        if not _has_mineru_provider(conn, actor["school_id"]):
+            conn.rollback()
+            raise IngestionError("mineru_api_not_ready", "请先在管理员设置中保存并启用 MinerU API 配置", 409)
+        parser_mode = "mineru_api"
     conn.execute(
-        "update document_parse_tasks set status='queued',phase='queued',generation=generation+1,attempts=0,cancel_requested=0,error_code='',failure_reason='',available_at=?,updated_at=? where id=?",
-        (_now(), _now(), task_id),
+        """update document_parse_tasks set status='queued',phase='queued',generation=generation+1,
+           attempts=0,cancel_requested=0,error_code='',failure_reason='',available_at=?,updated_at=?,
+           parser_mode=? where id=?""",
+        (_now(), _now(), parser_mode, task_id),
     )
     result = {"task_id": task_id, "status": "queued"}
     conn.execute(
         "insert into content_operation_keys(school_id,actor_id,operation,request_key,request_hash,result_json) values(?,?,?,?,?,?)",
         (actor["school_id"], actor["id"], "retry_task", request_key, request_hash, json.dumps(result)),
     )
-    _audit(conn, actor, "document_task_retried", "document_parse_task", task_id, {})
+    _audit(conn, actor, "document_task_retried", "document_parse_task", task_id,
+           {"previous_parser_mode": fresh["parser_mode"], "parser_mode": parser_mode})
     conn.commit()
     return result

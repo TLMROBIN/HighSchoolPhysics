@@ -1,5 +1,7 @@
 # HighSchoolPhysics Project Completion Roadmap Design
 
+> 本文保留原阶段记录。当前 MinerU 安装、配置和运行方式以 [整卷导入与 MinerU API](../../../README.md#整卷导入与-mineru-api) 为准。
+
 ## Context
 
 The current repository contains the runnable MVP and completed Phase 2A admin ontology management. The June 10 review identified real authorization, publication-boundary, regrading, error-handling, and workflow gaps. Those findings must be resolved before more classes, papers, questions, and student records amplify the blast radius.

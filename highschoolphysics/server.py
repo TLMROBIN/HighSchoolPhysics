@@ -38,7 +38,7 @@ from .exporting import build_wrong_book_html
 from .exam_import import import_bundle, get_asset, stage_chunk, staged_bundle
 from .exam_views import render_exams, image_html
 from .repository import PhysicsRepository, dumps, loads
-from . import learning, learning_views, question_bank
+from . import learning, learning_views, question_bank, question_reports
 from .security import hash_password
 from .sso import OidcExchangeError, exchange_oidc_code_for_claims
 from .public_assets import read_public_asset
@@ -53,7 +53,7 @@ from .question_export import (
 from .question_content import visible_question_asset_ids
 
 
-ASSET_VERSION = "20261209-campus-sso-v1"
+ASSET_VERSION = "20261215-question-reports-v1"
 QUESTION_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
@@ -121,6 +121,7 @@ def render_layout(title, user, body, active="", question_math=False):
     {user_text}
   </header>
   <main>{body}</main>
+  {report_dialog}
   <script src="/assets/app.js?v={asset_version}"></script>
   {math_scripts}
   {document_scripts}
@@ -134,6 +135,7 @@ def render_layout(title, user, body, active="", question_math=False):
         toolbox_html=toolbox_html,
         user_text=user_text,
         body=body,
+        report_dialog=question_reports.dialog_html() if user and user["role"] == "student" else "",
         bank_styles='<link rel="stylesheet" href="/assets/question-bank.css?v=20261202-tag-jump-v1">' if 'data-question-bank' in body else '',
         bank_scripts='<script defer src="/assets/question-bank.js?v=20261202-tag-jump-v1"></script>' if 'data-question-bank' in body else '',
         review_styles='<link rel="stylesheet" href="/assets/exam-review.css?v=20261015-v2-r1">' if 'data-exam-review' in body else '',
@@ -783,7 +785,7 @@ def _redo_status_label(value):
     }.get(value, value or "等待重做")
 
 
-def _render_wrong_cards(wrongs, id_prefix, student_id=""):
+def _render_wrong_cards(wrongs, id_prefix, student_id="", *, conn=None, user=None):
     cards = []
     for wrong in wrongs:
         options = ""
@@ -947,6 +949,7 @@ def _render_wrong_cards(wrongs, id_prefix, student_id=""):
           {difficulty}
           {media_content}
           {options}
+          {report}
           {answer_review}
           {tag_content}
           {redo_score_context}
@@ -966,6 +969,10 @@ def _render_wrong_cards(wrongs, id_prefix, student_id=""):
                 difficulty=badge(wrong.get("difficulty_stats", {"label":"未分级", "response_count":0})),
                 media_content=media_content,
                 options=options,
+                report=question_reports.button(
+                    conn, user, 'legacy_wrong', wrong['question_id'], wrong['current_question_version'],
+                    context=wrong['id'], snapshot=wrong['snapshot_id'], assessment=wrong['assessment_id'],
+                ) if conn is not None and user and wrong.get('snapshot_id') else '',
                 answer_review=answer_review,
                 tag_content=tag_content,
                 redo_score_context=redo_score_context,
@@ -1068,16 +1075,20 @@ def _student_next_step(dashboard, focus_node):
     }
 
 
-def render_student_app(user, dashboard):
+def render_student_app(user, dashboard, conn=None):
     wrong_cards = _render_wrong_cards(
         dashboard["wrong_questions"],
         "wrong",
         student_id=user["id"],
+        conn=conn,
+        user=user,
     )
     redo_cards = _render_wrong_cards(
         dashboard["redo_queue"],
         "redo",
         student_id=user["id"],
+        conn=conn,
+        user=user,
     )
     graph_nodes = dashboard["knowledge_tree"]
     focus_node_id = _student_focus_node_id(dashboard)
@@ -2151,7 +2162,7 @@ def render_teacher_app(user, dashboard):
           <h3>原卷解析</h3>
           <label>原卷标题<input name="paper_title" value="新导入原卷" required></label>
           <label>文件名<input name="document_name" value="sample.txt" required></label>
-          <label>解析模式<select name="parser_mode"><option value="deterministic_text">内置文本解析</option><option value="markitdown">MarkItDown</option><option value="mineru_local">MinerU 本地</option><option value="mineru_api">MinerU API</option></select></label>
+          <label>解析模式<select name="parser_mode"><option value="deterministic_text">内置文本解析</option><option value="markitdown">MarkItDown</option></select></label>
           <label>来源学校<input name="source_school" value="校内命题"></label>
           <label>发布方<input name="source_publisher" value="高二物理备课组"></label>
           <label>考试类型<input name="exam_type" value="weekly_quiz"></label>
@@ -2984,7 +2995,7 @@ def render_admin_app(user, dashboard):
         <div class="provider-ops-grid provider-ops-split">
           <section class="provider-config-section">
             <h3>大模型 API</h3>
-            <p class="explain">管理 Endpoint、模型名、密钥和 token 单价预算。配置并启用 OpenAI 兼容 API 后，新导入题目会自动生成并保存三类标签；未配置时只提供规则候选，不会把规则结果伪装成模型标签。</p>
+            <p class="explain">管理 Endpoint、模型名、密钥和 token 单价预算。OpenAI 兼容 API 可用于入库完成后的正式标签、有效错题诊断和考试讲评。单独配置诊断模型时优先使用诊断配置。检查配置只在本机验证。</p>
             <form data-admin-form="llm-provider-config" class="provider-config-form">
               <label>Provider 名称<input name="provider_name" value="OpenAI Compatible" required></label>
               <label>模型名称<input name="model_name" value="gpt-4.1-mini" required></label>
@@ -3188,6 +3199,16 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     self._redirect("http://10.50.159.62/platform/")
             elif user and user["must_change_password"]:
                 self._redirect("/change-password")
+            elif path == '/question-bank/reports':
+                if not user:
+                    self._redirect('/login')
+                else:
+                    params = parse_qs(parsed.query)
+                    body = question_reports.staff_page(
+                        PhysicsRepository(conn), user, (params.get('before') or [None])[0],
+                        (params.get('question_id') or [''])[0], self._base_path(),
+                    )
+                    self._send_html(render_layout('学生题目报错', user, body, 'teacher', question_math=True), no_store=True)
             elif path in ('/question-bank','/question-bank/agent-guide'):
                 if not user:
                     self._redirect('/login')
@@ -3326,7 +3347,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     if learning.enabled(conn):
                         self._send_html(render_layout("我的学习", user, learning_views.student(repo, user, parse_qs(parsed.query), self._base_path()), "app", question_math=True))
                     else:
-                        self._send_html(render_student_app(user, repo.student_dashboard(user["id"])))
+                        self._send_html(render_student_app(user, repo.student_dashboard(user["id"]), conn))
                 else:
                     self._redirect(self._home_for(user))
             elif path == "/teacher":
@@ -3555,6 +3576,13 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 )
             if path.startswith(('/api/learning/diagnosis-', '/api/learning/graph-', '/api/learning/review-')) or (path.startswith('/api/learning/') and self.headers.get('Origin')):
                 self._require_same_origin()
+            if path == '/api/student/question-reports':
+                self._require_same_origin()
+                if self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                    raise InvalidRequest('请使用 application/json')
+                payload = self._read_payload(max_bytes=32 * 1024)
+                self._send_json(question_reports.submit(conn, user, payload))
+                return
             payload = self._read_payload(max_bytes=30 * 1024 * 1024 if path in ('/api/learning/scan-upload', '/api/learning/answers-file') else 2 * 1024 * 1024)
             auth = AuthService(conn)
             if path.startswith("/api/learning/"):
@@ -4637,7 +4665,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             return "/teacher"
         return "/admin"
 
-    def _send_html(self, content, status=HTTPStatus.OK):
+    def _send_html(self, content, status=HTTPStatus.OK, *, no_store=False):
         base_path = self._base_path()
         if base_path:
             content = re.sub(r"<body(?=[ >])", '<body data-base-path="%s"' % html.escape(base_path, quote=True), content, count=1, flags=re.IGNORECASE)
@@ -4662,6 +4690,8 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         encoded = content.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        if no_store:
+            self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
@@ -5188,7 +5218,10 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 elif operation == "delete":
                     result = document_ingestion.delete_task(conn, user, task_id, root)
                 elif operation == "retry":
-                    result = document_ingestion.retry_task(conn, user, task_id, payload.get("request_key"))
+                    result = document_ingestion.retry_task(
+                        conn, user, task_id, payload.get("request_key"),
+                        allow_cloud=payload.get("allow_cloud") is True,
+                    )
                 elif operation == "reorder":
                     from .document_restructure import reorder_candidates
                     result = reorder_candidates(conn, user, task_id, payload)

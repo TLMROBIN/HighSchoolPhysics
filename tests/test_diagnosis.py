@@ -32,6 +32,17 @@ class DiagnosisTests(unittest.TestCase):
     def start(self,mode='quick',report='unsure'):return self.api('start',mode=mode,self_report=report)['state']
     def event(self,s,event,key=None,**p):return self.api('event',session_id=s['session_id'],cursor=s['cursor'],event=event,request_key=key or event+str(s['cursor']),**p)['state']
 
+    def leased_job(self):
+        from datetime import datetime, timedelta, timezone
+        fp=diagnosis.fingerprint(self.data)
+        self.c.execute("""insert into diagnostic_jobs(id,school_id,question_id,fingerprint,input_json,status,
+                attempts,lease_until,lease_token,updated_at) values(?,?,?,?,?,'running',1,?,'test',?)
+                on conflict(school_id,question_id,fingerprint) do update set status='running',attempts=1,
+                lease_until=excluded.lease_until,lease_token='test'""",
+                ('test-job',self.user['school_id'],self.w['question_id'],fp,'{}',
+                 (datetime.now(timezone.utc)+timedelta(minutes=4)).isoformat(),diagnosis.now()))
+        return dict(self.c.execute("select * from diagnostic_jobs where id='test-job'").fetchone())
+
     def test_quick_deep_no_original_changes_or_premature_answer(self):
         before=[tuple(r) for r in self.c.execute('select * from student_responses')]
         s=self.start();self.assertEqual(2,s['total']);self.assertNotIn('correct',json.dumps(s));self.assertNotIn('explanation',s['step'])
@@ -73,7 +84,7 @@ class DiagnosisTests(unittest.TestCase):
             result=self.api('state');self.assertFalse(result['available'])
         self.assertEqual('waiting_config',self.c.execute('select status from diagnostic_jobs').fetchone()[0])
 
-    def test_admin_three_fields_preserve_secret_model_change_and_real_test(self):
+    def test_admin_three_fields_preserve_secret_and_check_locally(self):
         payload=dict(baseurl='https://api.example.com/v1',model='model-a',apikey='secret-test-value')
         diagnosis.save_config(self.repo,self.admin,payload)
         cfg=diagnosis.provider(self.c,self.admin['school_id']);self.assertNotEqual(payload['apikey'],cfg['secret_ciphertext'])
@@ -81,30 +92,28 @@ class DiagnosisTests(unittest.TestCase):
         cfg=diagnosis.provider(self.c,self.admin['school_id']);self.assertEqual('secret-test-value',self.repo._provider_secret_store().decrypt(cfg['secret_ciphertext']))
         self.assertEqual(1,self.c.execute("select count(*) from provider_configs where provider_kind='diagnosis' and enabled=1").fetchone()[0])
         html=render_admin_app(self.admin,self.repo.admin_dashboard(self.admin['id']));self.assertIn('name="baseurl"',html);self.assertNotIn('secret-test-value',html)
-        from tests.test_diagnosis_adaptive import sample
-        response=unittest.mock.MagicMock();response.__enter__.return_value.read.return_value=json.dumps({'choices':[{'message':{'content':json.dumps(dict(card(),adaptive=sample()))}}],'usage':{'prompt_tokens':10,'completion_tokens':20}}).encode()
-        with patch.object(diagnosis.request,'urlopen',return_value=response) as call:
-            diagnosis.test_config(self.repo,self.admin)
-            req=call.call_args[0][0];self.assertEqual('https://api.example.com/v1/chat/completions',req.full_url)
-            sent=json.loads(req.data);self.assertNotIn('student',sent['messages'][1]['content']);self.assertEqual('model-b',sent['model'])
-        self.assertEqual('success',self.c.execute('select outcome from provider_usage_events').fetchone()[0])
+        with patch.object(diagnosis.request,'urlopen',side_effect=AssertionError('network')) as call:
+            self.assertIn('本机检查',diagnosis.test_config(self.repo,self.admin)['message'])
+            call.assert_not_called()
+        self.assertEqual(0,self.c.execute('select count(*) from provider_usage_events').fetchone()[0])
 
     def test_invalid_model_output_and_failure_hide_provider_error(self):
         bad=copy.deepcopy(card());bad['steps'][0]['correct']=True
         with self.assertRaises(InvalidRequest):diagnosis.validate_card(bad)
         diagnosis.save_config(self.repo,self.admin,dict(baseurl='https://api.example.com/v1',model='x',apikey='secret-test'))
         with patch.object(diagnosis.request,'urlopen',side_effect=RuntimeError('Authorization: secret-test')):
-            with self.assertRaisesRegex(Exception,'诊断调用或内容校验失败'):diagnosis.test_config(self.repo,self.admin)
+            with self.assertRaisesRegex(Exception,'诊断调用或内容校验失败'):
+                diagnosis.generate(self.repo,diagnosis.provider(self.c,self.admin['school_id']),self.leased_job())
         usage=self.c.execute('select detail_json from provider_usage_events').fetchone()[0];self.assertNotIn('secret-test',usage)
 
-    def test_admin_model_unavailable_is_actionable_domain_error(self):
+    def test_model_http_error_is_classified_and_sanitized(self):
         from io import BytesIO
         from urllib.error import HTTPError
         diagnosis.save_config(self.repo,self.admin,dict(baseurl='https://api.example.com/v1',model='x',apikey='secret-test'))
         failure=HTTPError('https://api.example.com/v1/chat/completions',503,'secret-test',{},BytesIO(b'secret-test'))
         with patch.object(diagnosis.request,'urlopen',side_effect=failure):
-            with self.assertRaisesRegex(InvalidRequest,'HTTP 503.*当前模型不可用') as caught:
-                diagnosis.test_config(self.repo,self.admin)
+            with self.assertRaisesRegex(Exception,'HTTP 503.*当前模型不可用') as caught:
+                diagnosis.generate(self.repo,diagnosis.provider(self.c,self.admin['school_id']),self.leased_job())
         self.assertNotIn('secret-test',str(caught.exception))
         usage=self.c.execute('select error_category,detail_json from provider_usage_events').fetchone()
         self.assertEqual('diagnosis_http_503',usage[0]);self.assertNotIn('secret-test',usage[1])
@@ -117,20 +126,50 @@ class DiagnosisTests(unittest.TestCase):
             p=Path(root)/'cards.json';p.write_text(json.dumps([item]));result=diagnosis.backfill(self.repo,p)
         self.assertEqual(0,result['covered']);self.assertEqual(1,result['skipped'])
 
-    def test_worker_waits_for_config_and_claims_retry_bounds(self):
+    def test_worker_legacy_jobs_shared_config_and_bounded_transient_backoff(self):
+        from highschoolphysics.llm import LLMProviderError
         with tempfile.TemporaryDirectory() as root:
-            path=str(Path(root)/'db.sqlite');c=connect(path);initialize_database(c);seed_demo_data(c);r=PhysicsRepository(c)
-            diagnosis.reconcile(r);self.assertIsNone(diagnosis.run_once(path))
-            user=dict(c.execute("select * from users where role='admin' limit 1").fetchone());diagnosis.save_config(r,user,dict(baseurl='https://api.example.com/v1',model='x',apikey='secret-test'))
-            with patch.object(diagnosis,'generate',return_value=card()):self.assertIsNotNone(diagnosis.run_once(path))
-            self.assertEqual(1,c.execute('select count(*) from diagnostic_cards').fetchone()[0])
-            with patch.object(diagnosis,'generate',side_effect=RuntimeError('fail')):
-                for _ in range(12):diagnosis.run_once(path)
-            self.assertFalse(c.execute('select 1 from diagnostic_jobs where attempts>3').fetchone());c.close()
+            path=Path(root)/'db.sqlite'
+            c=connect(path);self.addCleanup(c.close);initialize_database(c);seed_demo_data(c)
+            repo=PhysicsRepository(c)
+            repo.resolve_review_item('user-teacher-li','resp-1001-q2','C','核对')
+            repo.grade_assessment('user-teacher-li','assess-week-1',publish=True)
+            learning.migrate(c)
+            wrong=student_learning.wrongs(repo,self.user)[0]
+            eligible=diagnosis.question_input(repo,wrong['question_id'],snapshot=wrong['snapshot'])
+            diagnosis.enqueue(repo,wrong['question_id'],eligible)
+            diagnosis.enqueue(repo,wrong['question_id'],{'legacy':'wrong fingerprint'})
+            c.commit()
+            self.assertIsNone(diagnosis.run_once(path))
+            repo.save_provider_config(self.admin['id'],'llm','Shared','shared-model','test-secret',
+                                      'https://api.example.invalid/v1',True)
+            self.assertEqual('llm',diagnosis.provider(c,self.user['school_id'])['provider_kind'])
+            # Invalid JSON/shape is terminal, even when the student checks again or config is saved.
+            bad=LLMProviderError('diagnosis_invalid_output','invalid')
+            with patch.object(diagnosis,'generate',side_effect=bad) as call:
+                self.assertIsNotNone(diagnosis.run_once(path))
+                self.assertIsNone(diagnosis.run_once(path))
+                self.assertEqual(1,call.call_count)
+            statuses={r['error_code']:r for r in c.execute('select * from diagnostic_jobs')}
+            self.assertEqual('waiting_wrong',statuses['diagnosis_wrong_ineligible']['status'])
+            self.assertEqual(0,statuses['diagnosis_wrong_ineligible']['attempts'])
+            self.assertEqual(1,statuses['diagnosis_invalid_output']['attempts'])
+            c.execute("update diagnostic_jobs set status='queued',attempts=0 where error_code='diagnosis_invalid_output'")
+            c.commit()
+            with patch.object(diagnosis,'generate',side_effect=LLMProviderError('diagnosis_http_503','temporary')) as call:
+                for attempt in (1,2,3):
+                    self.assertIsNotNone(diagnosis.run_once(path))
+                    row=c.execute('select * from diagnostic_jobs where fingerprint=?',(diagnosis.fingerprint(eligible),)).fetchone()
+                    self.assertEqual(attempt,row['attempts'])
+                    self.assertIsNone(diagnosis.run_once(path))
+                    c.execute("update diagnostic_jobs set lease_until='2000-01-01' where id=?",(row['id'],));c.commit()
+                self.assertEqual('failed',row['status'])
+                self.assertEqual(3,call.call_count)
 
     def test_generate_disables_deepseek_thinking_and_normalizes_aliases(self):
         from tests.test_diagnosis_adaptive import sample
-        diagnosis.save_config(self.repo,self.admin,dict(baseurl='https://api.example.com/v1',model='deepseek-v4-flash',apikey='secret-test'))
+        self.repo.save_provider_config(self.admin['id'],'llm','Shared test','deepseek-v4-flash','secret-test',
+                                       'https://api.example.invalid/v1',True)
         cfg=diagnosis.provider(self.c,self.admin['school_id'])
         raw_card=copy.deepcopy(card())
         raw_card['steps'][0]['stage']='check'
@@ -143,15 +182,17 @@ class DiagnosisTests(unittest.TestCase):
         response=unittest.mock.MagicMock()
         response.__enter__.return_value.read.return_value=json.dumps({'choices':[{'message':{'content':json.dumps(raw_card)}}],'usage':{'prompt_tokens':10,'completion_tokens':20}}).encode()
         with patch.object(diagnosis.request,'urlopen',return_value=response) as call:
-            cleaned=diagnosis.generate(self.repo,cfg,{'stem':'test'})
+            cleaned=diagnosis.generate(self.repo,cfg,self.leased_job())
         sent=json.loads(call.call_args[0][0].data)
+        self.assertEqual(self.data,json.loads(sent['messages'][1]['content']))
+        self.assertNotIn(self.user['id'],sent['messages'][1]['content'])
         self.assertEqual({'type':'disabled'},sent['thinking'])
         self.assertEqual({'type':'json_object'},sent['response_format'])
         self.assertEqual('execution',cleaned['steps'][0]['stage'])
         self.assertEqual('calculation',cleaned['adaptive']['actions'][0]['kind'])
         self.assertEqual([],cleaned['adaptive']['actions'][0]['prerequisites'])
 
-    def test_unavailable_state_reports_job_status_and_requeues_after_config_update(self):
+    def test_unavailable_state_does_not_requeue_terminal_failure(self):
         with patch.object(diagnosis,'question_input',return_value={'stem':'new revision'}):
             r_wait=self.api('state')
             self.assertFalse(r_wait['available'])
@@ -172,35 +213,29 @@ class DiagnosisTests(unittest.TestCase):
             self.assertIn('未能生成',r_failed['message'])
             self.c.execute("update provider_configs set updated_at='2099-01-01 00:00:00' where id=(select id from provider_configs where provider_kind='diagnosis' and enabled=1)")
             self.c.commit()
-            r_requeued=self.api('state')
-            self.assertEqual('queued',r_requeued['job_status'])
+            self.assertEqual('failed',self.api('state')['job_status'])
 
-    def test_worker_prioritizes_student_requested_and_skips_redundant_reconcile(self):
-        with tempfile.TemporaryDirectory() as root:
-            path=str(Path(root)/'db.sqlite');c=connect(path);initialize_database(c);seed_demo_data(c);r=PhysicsRepository(c)
-            r.resolve_review_item('user-teacher-li','resp-1001-q2','C','核对')
-            r.grade_assessment('user-teacher-li','assess-week-1',publish=True)
-            user=dict(c.execute("select * from users where role='admin' limit 1").fetchone())
-            diagnosis.save_config(r,user,dict(baseurl='https://api.example.com/v1',model='deepseek-v4-flash',apikey='secret-test'))
-            other_q=c.execute("select id from questions where id<>'q-newton-2' limit 1").fetchone()[0]
-            c.execute("update diagnostic_jobs set updated_at='2020-01-01T00:00:00+00:00'")
-            c.execute("update diagnostic_jobs set error_code='student_requested',updated_at='2099-01-01T00:00:00+00:00' where question_id=?",(other_q,))
-            c.commit()
-            from highschoolphysics.llm import LLMProviderError
-            with patch.object(diagnosis,'generate',side_effect=LLMProviderError('diagnosis_http_403','forbidden')):
-                res=diagnosis.run_once(path)
-            job=c.execute('select question_id,error_code from diagnostic_jobs where id=?',(res['diagnostic_job_id'],)).fetchone()
-            self.assertEqual(other_q,job['question_id'])
-            self.assertEqual('diagnosis_http_403',job['error_code'])
-            with patch.object(diagnosis,'reconcile',side_effect=AssertionError('should not reconcile when watermark unchanged')):
-                with patch.object(diagnosis,'generate',return_value=card()):
-                    diagnosis.run_once(path)
-            c.close()
+    def test_personal_wrong_requires_submitted_frozen_version(self):
+        c=self.c
+        c.execute("""insert into student_bank_trials(id,school_id,student_id,question_id,question_version,
+            child_key,document_json,rule_json,tags_json,question_type,outcome,submitted_at,request_key)
+            values(?,?,?,?,1,'',?,'{}','[]','single','wrong',?,'synthetic-trial')""",
+            ('trial-local',self.user['school_id'],self.user['id'],self.w['question_id'],
+             json.dumps({'stem_md':'个人错题版本','kind':'single'}),diagnosis.now()))
+        c.execute("insert into student_personal_wrongs values('personal-local',?,'trial-local',?)",
+                  (self.user['id'],diagnosis.now()))
+        trial=dict(c.execute("select * from student_bank_trials where id='trial-local'").fetchone())
+        data=diagnosis.question_input(self.repo,self.w['question_id'],trial=trial)
+        args=(self.repo,self.user['school_id'],self.w['question_id'],diagnosis.fingerprint(data),'personal-local')
+        self.assertEqual(data,diagnosis.eligible_input(*args))
+        c.execute("update student_bank_trials set outcome='pending' where id='trial-local'")
+        self.assertIsNone(diagnosis.eligible_input(*args))
 
     def test_admin_panel_surfaces_latest_diagnosis_failure_without_secret(self):
         diagnosis.save_config(self.repo,self.admin,dict(baseurl='https://api.example.com/v1',model='deepseek-v4-flash',apikey='secret-test'))
         cfg=diagnosis.provider(self.c,self.admin['school_id'])
-        self.c.execute("update diagnostic_jobs set status='failed',attempts=3")
+        job=self.leased_job()
+        self.c.execute("update diagnostic_jobs set status='failed',attempts=3 where id=?",(job['id'],))
         self.repo.record_provider_usage(self.admin['id'],cfg['id'],'diagnosis',diagnosis.PROMPT_VERSION,outcome='failed',error_category='diagnosis_http_403',detail={'message':'诊断模型服务返回 HTTP 403：API Key 无权调用此模型'})
         self.c.commit()
         html=diagnosis.admin_panel(self.repo,self.admin)
@@ -224,7 +259,7 @@ class DiagnosisTests(unittest.TestCase):
         response=unittest.mock.MagicMock()
         response.__enter__.return_value.read.return_value=json.dumps({'choices':[{'message':{'content':raw_json}}],'usage':{'prompt_tokens':10,'completion_tokens':20}}).encode()
         with patch.object(diagnosis.request,'urlopen',return_value=response):
-            cleaned=diagnosis.generate(self.repo,cfg,{'stem':'test'})
+            cleaned=diagnosis.generate(self.repo,cfg,self.leased_job())
         self.assertIn(r'\mu',cleaned['steps'][0]['prompt'])
         self.assertEqual(raw_ad['actions'][0]['foundation'],cleaned['adaptive']['foundation'])
         self.assertEqual(raw_ad['actions'][0]['practice'],cleaned['adaptive']['practice'])

@@ -8,7 +8,7 @@ from .document_models import ASSET_URI_RE
 from .repository import loads
 from .exam_views import esc, image_html
 from .learning import LABELS, progress, snapshot
-from .question_content import render_snapshot_content, render_snapshot_options, render_snapshot_solution, snapshot_content
+from .question_content import render_snapshot_options, render_snapshot_solution, snapshot_content
 from .question_rendering import render_question
 from .question_difficulty import statistics, badge, badges
 from .fill_rules import UNITS, instructions, reference_answer
@@ -300,47 +300,66 @@ def tags(s, user=None):
             items.append('<span class="pill">%s：%s</span> ' % (labels[kind], esc(name)))
     return '<p>' + ''.join(items) + '</p>'
 def images(c,q): return ''.join(image_html(r[0]) for r in c.execute('select id from exam_assets where question_id=?',(q,)))
-def question_fragment(c, snapshot_row, user, base_path="", include_solution=False, include_options=True, whole_group=False, *, difficulty_stats=None, content=None):
-    if content is not None:
-        from .question_content import _snapshot_asset_url
-        rendered = render_question(
-            content["document"],
-            asset_url=_snapshot_asset_url(snapshot_row["id"], base_path, include_solution, whole_group),
-            include_solution=include_solution,
-            child_key=None if whole_group else content["child_key"] or None,
-            include_options=include_options,
-            compact_layout=True,
-        )
-    else:
-        rendered = render_snapshot_content(
-            c,
-            snapshot_row["id"],
-            user["school_id"],
-            base_path,
-            include_solution,
-            include_options,
-            whole_group,
-        )
-    units = [(snapshot_row['question_id'], '')]
-    if whole_group:
-        binding = content if content is not None else snapshot_content(c, snapshot_row['id'], user['school_id'])
-        if binding:
-            related = c.execute("""select s.question_id,coalesce(correction.child_key,b.child_key,'') child_key
+def question_fragment(c, snapshot_row, user, base_path="", include_solution=False, include_options=True, whole_group=False, *, difficulty_stats=None, content=None, report_source='', report_context=''):
+    from .question_content import _snapshot_asset_url
+    from .question_reports import button, revision_units
+
+    binding = content if content is not None else snapshot_content(c, snapshot_row['id'], user['school_id'])
+    members = [(snapshot_row, binding['child_key'] if binding else '')]
+    labels = {}
+    if binding:
+        labels = {part['key']: part.get('label', part['key']) for part in binding['document'].get('children', [])}
+        if whole_group:
+            related = c.execute("""select s.id,s.question_id,s.assessment_id,s.question_version,s.position,
+                       coalesce(correction.child_key,b.child_key,'') child_key
                 from question_version_snapshots s
                 left join snapshot_content_bindings b on b.snapshot_id=s.id
                 left join historical_content_corrections correction on correction.snapshot_id=s.id and correction.state='active'
                 where coalesce(correction.revision_id,b.revision_id)=? and s.assessment_id=? order by s.position""",
                 (binding['revision_id'], snapshot_row['assessment_id'])).fetchall()
-            labels = {child['key']: child.get('label', child['key']) for child in binding['document'].get('children', [])}
-            units = [(r['question_id'], labels.get(r['child_key'], '')) for r in related] or units
+            by_child = {r['child_key']: r for r in related}
+            by_child[binding['child_key']] = snapshot_row
+            members = [(r, key) for key, r in by_child.items()]
+    units = [(r['question_id'], labels.get(key, '')) for r, key in members]
     scoped_stats = difficulty_stats if (difficulty_stats is not None and all(qid in difficulty_stats for qid, _ in units)) else None
     difficulty = badges(c, units, stats=scoped_stats)
-    if rendered is not None:
-        return difficulty + rendered
+    reports = {}
+    if report_source and user['role'] == 'student':
+        for row, key in members:
+            reports[key] = button(
+                c, user, report_source, row['question_id'], row['question_version'],
+                revision=binding['revision_id'] if binding else '', child=key,
+                label=labels.get(key, '') or '作答序号 %s' % row['position'],
+                context=report_context, snapshot=row['id'], assessment=row['assessment_id'],
+            )
+        # A partial paper may show siblings via the parent document that have
+        # no separate snapshot in this assessment. Preserve the visible parent
+        # revision, using its anchor snapshot for assessment access and location.
+        if whole_group and binding and set(labels).difference(reports):
+            for unit in revision_units(c, user['school_id'], binding['revision_id']):
+                key = unit['child_key']
+                if key in labels and key not in reports:
+                    reports[key] = button(
+                        c, user, report_source, unit['question_id'], None,
+                        revision=binding['revision_id'], child=key, label=labels[key],
+                        context=report_context, snapshot=snapshot_row['id'],
+                        assessment=snapshot_row['assessment_id'],
+                        visible_question_id=snapshot_row['question_id'],
+                    )
+    if binding:
+        return difficulty + render_question(
+            binding["document"],
+            asset_url=_snapshot_asset_url(snapshot_row["id"], base_path, include_solution, whole_group),
+            include_solution=include_solution,
+            child_key=None if whole_group else binding["child_key"] or None,
+            include_options=include_options,
+            compact_layout=True,
+            report_buttons=reports,
+        )
     options=loads(snapshot_row['options_json'],{})
     if isinstance(options,list): options={chr(65+i):v for i,v in enumerate(options)}
     document=dict(number='',kind=snapshot_row['question_type'] if 'question_type' in snapshot_row.keys() else 'fill',stem_md=snapshot_row['stem'],children=[],options=[dict(key=k,markdown=v) for k,v in options.items()])
-    old = render_question(document,include_options=include_options,compact_layout=True) + '<div class="legacy-question-images">'+images(c,snapshot_row['question_id'])+'</div>'
+    old = render_question(document,include_options=include_options,compact_layout=True,report_buttons=reports) + '<div class="legacy-question-images">'+images(c,snapshot_row['question_id'])+'</div>'
     return difficulty + old
 
 
@@ -940,10 +959,15 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         body.append('<h3>作答情况导入</h3><div class="response-import-entries"><section class="response-import-entry"><h4>表格文件导入</h4><p>支持 CSV / XLSX。列名：学生姓名、题号、学生答案、得分；可增加满分、班级、结果。实验题和解答题可以只填得分。仅得分记录如需判定对错，请同时填写满分；没有满分时保留得分并待复核。重名学生请填写班级或学号。</p>')
         numbering='<label>题号对应方式<select name="numbering"><option value="position">作答序号（下方小问序号）</option><option value="paper">原卷题号与小问标签</option></select></label>'
         body.append(form('answers',hidden('assessment_id',aid)+hidden('source_type','answers')+hidden('source_name','教师表格导入')+numbering+'<label>选择表格文件<input type="file" class="answers-file" accept=".csv,.xlsx"></label><button type="button" data-response-template>下载 CSV 模板</button><label>表格内容<textarea name="csv" rows="6" placeholder="学生姓名,题号,学生答案,得分,满分,班级&#10;张三,1,A,,,"></textarea></label><button>预览表格</button><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>确认保存</button>'))
-        body.append('</section><section class="response-import-entry"><h4>答题卡扫描件导入</h4><p>上传 PDF、PNG 或 JPEG。系统调用 OCR 与视觉模型识别学生、提取答案并自动批改；匹配不唯一、模糊笔迹和无法确定的结果会提示复核。每批最多 30 个文件、100 页、20MB。</p>')
-        if not c.execute("select 1 from provider_configs where school_id=? and provider_kind='llm' and enabled=1",(user['school_id'],)).fetchone():
-            body.append('<p class="teacher-empty-note">当前尚未配置视觉模型，请管理员在系统管理中配置支持图像输入的大模型后使用。</p>')
-        body.append(form('scan-upload',hidden('assessment_id',aid)+'<label>选择答题卡扫描件<input type="file" class="response-scan-files" accept=".pdf,.png,.jpg,.jpeg" multiple required></label><button>识别与自动批改</button><div class="scan-progress" hidden><label class="scan-progress-label">等待后台识别</label><progress max="100" aria-label="答题卡识别进度"></progress><p class="scan-progress-count" aria-live="polite"></p></div><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>确认保存识别结果</button>'))
+        from .providers import model_provider
+        scan_enabled = model_provider(c,user['school_id'],'answer_card_vision') is not None
+        body.append('</section><section class="response-import-entry"><h4>答题卡扫描件导入</h4>')
+        if scan_enabled:
+            body.append('<p>上传 PDF、PNG 或 JPEG。识别后请核对学生身份与作答预览。每批最多 30 个文件、100 页、20MB。</p>')
+        else:
+            body.append('<p class="teacher-empty-note">当前配置未授权视觉模型识别答题卡。请通过表格导入外部识别结果。</p>')
+        upload_controls = '<div%s><label>选择答题卡扫描件<input type="file" class="response-scan-files" accept=".pdf,.png,.jpg,.jpeg" multiple required></label><button>识别与自动批改</button></div>' % ('' if scan_enabled else ' hidden')
+        body.append(form('scan-upload',hidden('assessment_id',aid)+upload_controls+'<div class="scan-progress" hidden><label class="scan-progress-label">等待后台识别</label><progress max="100" aria-label="答题卡识别进度"></progress><p class="scan-progress-count" aria-live="polite"></p></div><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>确认保存识别结果</button>'))
         body.append('</section></div>')
         body.append(_unmatched_answer_cards(c, aid))
         body.append(_student_answer_cards(c, aid))
@@ -1027,7 +1051,7 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         first_content=snapshot_content(c,first['id'],user['school_id'])
         document=first_content['document'] if first_content else {}
         question_number=(document or {}).get('number') or first['original_question_number'] or first['position']
-        group_preview=question_fragment(c,first,user,base_path,whole_group=True,difficulty_stats=difficulty_stats)
+        group_preview=question_fragment(c,first,user,base_path,whole_group=True,difficulty_stats=difficulty_stats,report_source='assessment')
         body.append('<article class="assessment-question-group"%s><details class="assessment-question-details"%s><summary><h3>测评题目 %02d · 原卷题号 第%s题 · %s个小问</h3><span>%s</span></summary>%s'%(
             '' if staff else ' id="student-exam-group-%s" hidden' % first['position'],
             " open" if staff and group_index == 0 else "", group_index + 1, esc(question_number), len(question_group),
@@ -1087,7 +1111,7 @@ def export_wrong_book(repo,user,aid,student_id=None,class_id=None,base_path=""):
     out=['<section class="panel learning"><h1>错题学习单</h1><p>首次作答与复习记录分开保存。请先尝试回想，再参考答案。</p>']
     for w in rows:
         s=snapshot(c,w)
-        content = question_fragment(c,s,user,base_path,include_solution=True,whole_group=True)
+        content = question_fragment(c,s,user,base_path,include_solution=True,whole_group=True,report_source='study_sheet',report_context=w['id'])
         out.append('<article><h2>%s</h2>%s%s%s%s<p>首次作答：%s</p><p>参考答案：%s</p></article>'%(esc(w['display_name']),question_part_context(c,s,user['school_id']),content,fill_question_context(s),tags(s, user),first_answer_label(c,w['response_id'],w['wrong_answer']),esc(reference_answer(loads(s['grading_rule_json'],{})))))
         if user['role']=='student':
             from .learning import now

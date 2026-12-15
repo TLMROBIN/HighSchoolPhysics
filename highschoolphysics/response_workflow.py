@@ -156,11 +156,12 @@ def assessment(repo, user, aid):
     return result
 
 
-def context_hash(conn, aid):
+def context_hash(conn, aid, *, include_roster_state=False):
+    roster_fields = ",u.class_id,u.status" if include_roster_state else ""
     return digest({
         "decision_rule_version": VERSION,
         "assessment": [dict(r) for r in conn.execute("select id,grading_status from assessment_sessions where id=?",(aid,))],
-        "participants": [dict(r) for r in conn.execute("""select p.student_id,p.status,u.username,u.display_name,u.student_no
+        "participants": [dict(r) for r in conn.execute(f"""select p.student_id,p.status,u.username,u.display_name,u.student_no{roster_fields}
                             from assessment_participants p join users u on u.id=p.student_id
                             where p.assessment_id=? order by p.student_id""",(aid,))],
         "snapshots": [dict(r) for r in conn.execute("select * from question_version_snapshots where assessment_id=? order by id",(aid,))],
@@ -199,7 +200,7 @@ def snapshot_decision(conn, s, school_id, answer):
     return result
 
 
-def _prepare(repo, user, p, trusted_scan=False):
+def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False):
     a = assessment(repo,user,p["assessment_id"])
     if a["grading_status"] == "published":
         raise StateConflict("已发布的首次作答不可覆盖；请使用结果更正")
@@ -352,6 +353,11 @@ def _prepare(repo, user, p, trusted_scan=False):
             score_outcome='correct' if score == maximum else 'wrong'
             if effective in ('correct','wrong') and effective != score_outcome:
                 effective='pending';category='external_conflict'
+        if (grade_choice_points and rule.get('type') in ('single_choice', 'multiple_choice')
+                and effective in ('correct', 'wrong') and rule.get('points', 0) > 0):
+            from .grading import grade_answer
+            graded = grade_answer(rule, decision["normalized_answer"])
+            score, maximum = graded["score"], graded["max_score"]
         asset=row.get("source_asset_id")
         if asset:
             asset_row=conn.execute("select * from exam_assets where id=?",(asset,)).fetchone()
@@ -369,7 +375,7 @@ def _prepare(repo, user, p, trusted_scan=False):
     return a,source_type,source_name,source_reason,prepared
 
 
-def import_answers(repo,user,p,trusted_scan=False):
+def import_answers(repo,user,p,trusted_scan=False, *, grade_choice_points=False, expected_context=None):
     conn=repo.conn
     if p.get('scan_job_id'):
         from .response_scans import saved_payload
@@ -381,7 +387,10 @@ def import_answers(repo,user,p,trusted_scan=False):
         key=str(p.get("request_key") or "").strip()
         if not key or len(key)>100:
             raise InvalidRequest("缺少稳定的导入标识，请刷新后重试")
-        payload_hash=digest({k:p.get(k) for k in ("assessment_id","csv","records","source_type","source_name","source_reason","numbering","scan_job_id")})
+        identity = {k:p.get(k) for k in ("assessment_id","csv","records","source_type","source_name","source_reason","numbering","scan_job_id")}
+        if grade_choice_points:
+            identity["grade_choice_points"] = True
+        payload_hash=digest(identity)
         a=assessment(repo,user,p["assessment_id"])
         old=conn.execute("select * from response_import_batches where assessment_id=? and created_by=? and batch_key=?",
                          (a["id"],user["id"],key)).fetchone()
@@ -391,8 +400,11 @@ def import_answers(repo,user,p,trusted_scan=False):
             if old["status"] in ("saved","published"):
                 conn.rollback()
                 return dict(message="该批次已保存，未重复写入",batch_id=old["id"],already_saved=True)
-        a,source_type,source_name,source_reason,records=_prepare(repo,user,p,trusted_scan=trusted_scan)
-        ch=context_hash(conn,a["id"])
+        ch=context_hash(conn,a["id"], include_roster_state=grade_choice_points)
+        if expected_context is not None and ch != expected_context:
+            raise StateConflict("预览后的考试快照、名单或作答已变更")
+        a,source_type,source_name,source_reason,records=_prepare(
+            repo,user,p,trusted_scan=trusted_scan,grade_choice_points=grade_choice_points)
         if p.get("confirm") is True:
             if not old or p.get("preview_token")!=old["id"] or old["context_hash"]!=ch:
                 raise StateConflict("预览已失效或尚未预览；请重新核对后保存")

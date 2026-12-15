@@ -1,14 +1,14 @@
-import json
 import re
 import shutil
 import subprocess
 import tempfile
 from collections import Counter
 from pathlib import Path
-from urllib import request
 
 
 PARSER_VERSION = "phase2c-v1"
+LEGACY_MINERU_MODES = ("mineru_local", "mineru_api")
+MINERU_FILE_UPLOAD_REQUIRED = "MinerU 需要通过整卷文档导入上传 PDF 或旧 DOC 原件"
 QUESTION_PATTERN = re.compile(r"(?m)^\s*(\d+)[\.、]\s+")
 OPTION_PATTERN = re.compile(r"(?m)^\s*([A-D])[\.\、]\s*(.+)$")
 ANSWER_PATTERN = re.compile(r"答案[:：]\s*([^\n]+)")
@@ -233,66 +233,6 @@ def _run_markitdown(source_text, parser_version, config):
     return getattr(result, "text_content", str(result))
 
 
-def _run_mineru_local(source_text, config):
-    command = config.get("command_path") or "mineru"
-    if not shutil.which(command):
-        raise ParseAdapterError("mineru_local adapter command is not available")
-    source_path = _write_temp_source(source_text, config)
-    output_dir = tempfile.mkdtemp(prefix="hsp-mineru-")
-    try:
-        completed = subprocess.run(
-            [command, "-p", source_path, "-o", output_dir, "-b", "pipeline"],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        if completed.returncode != 0:
-            raise ParseAdapterError(
-                completed.stderr.strip() or "mineru_local adapter failed"
-            )
-        output_root = Path(output_dir)
-        json_files = sorted(output_root.rglob("*.json"))
-        for json_file in json_files:
-            try:
-                return json.loads(json_file.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                continue
-        markdown_files = sorted(output_root.rglob("*.md"))
-        if markdown_files:
-            return "\n\n".join(
-                path.read_text(encoding="utf-8") for path in markdown_files
-            )
-        return completed.stdout
-    finally:
-        Path(source_path).unlink(missing_ok=True)
-        shutil.rmtree(output_dir, ignore_errors=True)
-
-
-def _run_mineru_api(source_text, config):
-    endpoint = config.get("api_endpoint")
-    if not endpoint:
-        raise ParseAdapterError("MinerU API endpoint is required")
-    payload = json.dumps(
-        {
-            "file_name": config.get("file_name") or "source.txt",
-            "text": source_text or "",
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    token = config.get("api_token") or config.get("secret")
-    if token:
-        headers["Authorization"] = "Bearer %s" % token
-    api_request = request.Request(endpoint, data=payload, headers=headers)
-    with request.urlopen(api_request, timeout=float(config.get("timeout", 30))) as response:
-        body = response.read().decode("utf-8")
-    try:
-        return json.loads(body)
-    except json.JSONDecodeError:
-        return body
-
-
 def run_parser(
     parser_mode,
     source_text,
@@ -304,16 +244,14 @@ def run_parser(
     config = config or {}
     if parser_mode == "deterministic_text":
         return parse_deterministic_text(source_text, parser_version)
-    if parser_mode in ("markitdown", "mineru_local", "mineru_api"):
+    if parser_mode in LEGACY_MINERU_MODES:
+        raise ParseAdapterError(MINERU_FILE_UPLOAD_REQUIRED)
+    if parser_mode == "markitdown":
         try:
             if adapter_runner:
                 result = adapter_runner(parser_mode, source_text, config)
-            elif parser_mode == "markitdown":
-                result = _run_markitdown(source_text, parser_version, config)
-            elif parser_mode == "mineru_local":
-                result = _run_mineru_local(source_text, config)
             else:
-                result = _run_mineru_api(source_text, config)
+                result = _run_markitdown(source_text, parser_version, config)
         except ParseAdapterError:
             if fallback_policy == "deterministic_text":
                 return parse_deterministic_text(source_text, parser_version)

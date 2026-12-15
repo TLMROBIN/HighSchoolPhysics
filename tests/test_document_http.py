@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from tests.http_support import LivePhysicsServer, seed_other_class
+from tests.http_support import LivePhysicsServer, configure_test_mineru, seed_other_class
 from highschoolphysics.document_worker import run_once
 from highschoolphysics.document_ingestion import confirm_candidates
 from highschoolphysics.document_models import canonical_json
@@ -43,6 +43,7 @@ class DocumentHTTPTests(unittest.TestCase):
         conn = connect(self.server.db_path)
         try:
             learning.migrate(conn)
+            configure_test_mineru(conn)
         finally:
             conn.close()
         _, self.cookie, _ = self.server.login("teacher_li", "teacher123")
@@ -83,9 +84,8 @@ class DocumentHTTPTests(unittest.TestCase):
         self.assertIn('href="/assets/document-import.css', page)
         self.assertIn('href="/exams"', page)
         self.assertIn('href="/logout"', page)
-        self.assertIn("PDF 云端模式会将原文件发送至 MinerU", page)
-        self.assertIn('value="mineru_api" selected', page)
-        self.assertIn('value="mineru_local"', page)
+        self.assertIn("旧 DOC 的转换版发送到 MinerU 官方 API", page)
+        self.assertNotIn('value="mineru_local"', page)
 
         source = b"%PDF-1.7\nprefix logout link fixture\n"
         digest = hashlib.sha256(source).hexdigest()

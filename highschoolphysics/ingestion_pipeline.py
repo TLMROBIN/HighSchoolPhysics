@@ -2,14 +2,13 @@
 
 Run on the deployment host as the service owner; uses the same domain operations
 as the HTTP UI. State/evidence live outside the application DB. A separate
-watchdog process can set STOP even while a model request is in progress.
+watchdog process checks source integrity, stalling and publication drift.
 """
 from __future__ import annotations
 
 import argparse
 import base64
 import copy
-import fcntl
 import hashlib
 import io
 import posixpath
@@ -19,19 +18,17 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import subprocess
-import tempfile
+import sys
 import time
 import xml.etree.ElementTree as ET
 import zipfile
-from contextlib import contextmanager
 
 from . import document_ingestion as ingestion, question_bank
+from .batch_files import Halt, atomic_json, digest_file, locked
 from .db import connect
 from .document_models import canonical_sha256, validate_question_document, ASSET_URI_RE
 from .repository import PhysicsRepository
 from .errors import DomainError
-from . import ingestion_model
 
 VERSION = 1
 STAGES = ('upload_paper', 'wait_paper', 'review_paper', 'confirm_paper',
@@ -41,42 +38,9 @@ W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 ROLE_RE = re.compile(r'[（(](原卷版|空白卷|解析版|解析卷)[）)]')
 
 
-class Halt(RuntimeError):
-    pass
-
-
-def atomic_json(path, value, exclusive=False):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.pipeline-')
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if exclusive:
-            try:
-                os.link(name, path)
-            except FileExistsError:
-                pass
-        else:
-            os.replace(name, path)
-        directory = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
-
-
-def digest_file(path):
-    h = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024*1024), b''):
-            h.update(chunk)
-    return h.hexdigest()
+class WaitingAgent(RuntimeError):
+    def __init__(self, item_ids):
+        self.item_ids = item_ids
 
 
 def paper_content_sha256(document):
@@ -312,18 +276,6 @@ def sample_ids(items, seed, rate=0.2):
     return [i['id'] for i in items if i['id'] in chosen]
 
 
-@contextmanager
-def locked(directory):
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (directory/'runner.lock').open('a') as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise Halt('runner_already_active') from exc
-        yield
-
-
 class Pipeline:
     def __init__(self, directory, reviewer=None):
         self.directory = Path(directory).resolve()
@@ -338,7 +290,7 @@ class Pipeline:
         self.actor = self.repo._require_question_bank_actor(self.state['actor_id'])
         if self.actor['school_id'] != self.state['school_id']:
             raise Halt('actor_school_changed')
-        self.reviewer = reviewer or ingestion_model.review
+        self.reviewer = reviewer
         self.store = ingestion._store_for_db(self.state['db'])
 
     def close(self):
@@ -378,6 +330,8 @@ class Pipeline:
     def call_model(self, purpose, packet, key):
         cache = self.state.setdefault('reviews', {})
         fingerprint = canonical_sha256([purpose, packet])
+        if self.reviewer is None and not cache.get(key, {}).get('agent_receipt'):
+            raise WaitingAgent([packet['item_id']])
         if key in cache and cache[key]['fingerprint'] != fingerprint:
             raise Halt('review_evidence_changed: '+key)
         if key not in cache:
@@ -408,7 +362,7 @@ class Pipeline:
         blocks = [b for b in layout['blocks'] if b['id'] in ids]
         if not blocks:
             raise Halt('source_blocks_missing')
-        result = {'source': blocks, 'document': item['document'],
+        result = {'item_id': item['id'], 'source': blocks, 'document': item['document'],
                   'issues': [{'id': canonical_sha256(i)[:20], 'issue': i} for i in item['document']['issues']],
                   'conversion_issues': [issue for issue in manifest.get('issues', []) if issue.get('field') in ids or issue.get('field') in (None, 'source', 'document')],
                   'visual_evidence_available': False}
@@ -433,8 +387,6 @@ class Pipeline:
         payload = {'name': path.name, 'size': path.stat().st_size, 'sha256': info['sha256'],
                    'title': self.state['paper']['title'], 'role': role, 'request_key': self.key('upload-'+role),
                    'import_mode': 'paper', 'tagging_policy': 'question_bank'}
-        if path.suffix.lower() == '.pdf':
-            payload['parser_mode'] = 'mineru_api'
         if role == 'answers':
             payload['original_paper_id'] = ingestion.get_task(self.conn, self.actor, self.state['paper_task'])['original_paper_id']
         upload = ingestion.create_upload(self.conn, self.actor, payload, self.state['db'])
@@ -558,6 +510,20 @@ class Pipeline:
             self.save()
         return reviews[block['id']]
 
+    def blocked_content_reviews(self, item_id):
+        review_key = 'watchdog_content-'+item_id
+        reviews = [*self.state.get('rejected_reviews', []), self.state.get('reviews', {})]
+        for review in reversed(reviews):
+            for key, entry in review.items():
+                if ((key == review_key or key.startswith(review_key+'-'))
+                        and entry['result'].get('verdict') == 'blocked'):
+                    yield key, entry, entry.get('agent_receipt')
+        for receipt in reversed(self.state.get('blocked_agent_audits', [])):
+            binding = receipt.get('binding', {})
+            if (binding.get('stage') == 'watchdog_content' and binding.get('item_id') == item_id
+                    and receipt.get('verdict') == 'blocked'):
+                yield review_key+'-agent', receipt, receipt
+
     def defer_item(self, item_id, reason):
         """Keep an incomplete source item for later without publishing it."""
         initial_stage = self.state['stage']
@@ -582,17 +548,14 @@ class Pipeline:
                        'source_spans':item['document']['source_spans'], 'reason':reason,
                        'request_key':self.key(name)}
             if initial_stage == 'watchdog_content':
-                review_key = 'watchdog_content-'+item_id
-                reviews = [*self.state.get('rejected_reviews', []), self.state.get('reviews', {})]
-                blocked_review = next((
-                    (key, entry) for review in reversed(reviews) for key, entry in review.items()
-                    if (key == review_key or key.startswith(review_key+'-'))
-                    and entry['result'].get('verdict') == 'blocked'
-                ), None)
                 if (item_id not in self.state.get('sample', [])
                         or item_id in self.state.get('watchdog_content_done', [])
-                        or self.state.get('reviewed_answers', {}).get(item_id) != payload['document_sha256']
-                        or blocked_review is None):
+                        or self.state.get('reviewed_answers', {}).get(item_id) != payload['document_sha256']):
+                    raise Halt('content_deferral_requires_blocked_watchdog_item')
+                binding = self.audit_binding(item, self.preview_bindings())
+                blocked_review = next(((key, entry) for key, entry, receipt in self.blocked_content_reviews(item_id)
+                                       if receipt is None or receipt.get('binding') == binding), None)
+                if blocked_review is None:
                     raise Halt('content_deferral_requires_blocked_watchdog_item')
                 payload['blocked_review_key'], blocked_entry = blocked_review
                 payload['blocked_review_sha256'] = canonical_sha256(blocked_entry)
@@ -627,7 +590,9 @@ class Pipeline:
         if initial_stage == 'attach_answers':
             self.state['stage'] = 'confirm_paper'
         if initial_stage == 'watchdog_content':
-            self.state['sample'] = [entry for entry in self.state['sample'] if entry != item_id]
+            self.state['sample'] = [entry for entry in self.state.get('sample', []) if entry != item_id]
+            if not self.state['sample']:
+                self.state.pop('sample')
             self.state.get('reviewed_answers', {}).pop(item_id, None)
         self.state.get('reviewed_paper',{}).pop(item_id,None)
         self.save()
@@ -699,7 +664,7 @@ class Pipeline:
         return {'question_id': qid, 'item_id': item['id'], 'watchdog_required': True,
                 'knowledge': selected['knowledge']}
 
-    def validate_inventory(self):
+    def validate_inventory(self, *, awaiting_paper_review=False):
         items = self.items()
         numbers = [i['document']['number'] for i in items]
         deferred = self.state.get('deferred_items', {})
@@ -709,9 +674,8 @@ class Pipeline:
                 raise Halt('deferred_item_changed')
             review_key = entry.get('blocked_review_key')
             if review_key:
-                reviews = [*self.state.get('rejected_reviews', []), self.state.get('reviews', {})]
-                if not any(review_key in review and canonical_sha256(review[review_key]) == entry['blocked_review_sha256']
-                           for review in reviews):
+                if not any(key == review_key and canonical_sha256(review) == entry['blocked_review_sha256']
+                           for key, review, _ in self.blocked_content_reviews(item_id)):
                     raise Halt('deferred_content_watchdog_evidence_changed')
         omissions = self.state.get('child_omissions', {})
         by_id = {item['id']: item for item in items}
@@ -723,15 +687,13 @@ class Pipeline:
             action = self.state.get('actions', {}).get('paper-'+item_id, {})
             action_payload = action.get('payload', {})
             original = action_payload.get('source_document')
-            paper_task = ingestion.get_task(self.conn, self.actor, self.state['paper_task'])
-            conversion = self.conn.execute('select layout_key from document_conversions where id=?', (paper_task['conversion_id'],)).fetchone()
-            preview = self.store.read(str(Path(conversion['layout_key']).parent/'preview.pdf'), max_bytes=100*1024*1024)
+            preview_sha = self.preview_binding('paper')['preview_sha256']
             if (not item or not isinstance(original, dict)
                     or entry.get('paper_sha256') != self.state['paper']['files']['paper']['sha256']
                     or entry.get('source_document_sha256') != canonical_sha256(original)
                     or entry.get('receipt_sha256') != canonical_sha256(receipt)
                     or receipt.get('paper_sha256') != entry.get('paper_sha256')
-                    or receipt.get('preview_sha256') != hashlib.sha256(preview).hexdigest()
+                    or receipt.get('preview_sha256') != preview_sha
                     or receipt.get('document_sha256') != entry.get('source_document_sha256')
                     or receipt.get('review_revision') != action_payload.get('expected_revision')
                     or entry.get('omitted_children') != [c for c in original.get('children', []) if c.get('key') in entry.get('keys', [])]
@@ -748,9 +710,7 @@ class Pipeline:
         conversion_receipts = self.state.get('conversion_issue_resolutions', {})
         conversion_preview = None
         if any(i.get('severity') == 'blocking' and i.get('state') != 'resolved' for i in manifest.get('issues', [])):
-            row = self.conn.execute('select layout_key from document_conversions where id=?', (task['conversion_id'],)).fetchone()
-            preview = self.store.read(str(Path(row['layout_key']).parent/'preview.pdf'), max_bytes=100*1024*1024)
-            conversion_preview = hashlib.sha256(preview).hexdigest()
+            conversion_preview = self.preview_binding('paper')['preview_sha256']
         for issue in manifest.get('issues', []):
             if issue.get('severity') == 'blocking' and issue.get('state') != 'resolved':
                 field = issue.get('field')
@@ -774,7 +734,8 @@ class Pipeline:
                         and receipt.get('review_revision') == reviewed_revision
                         and paper_content_sha256(reviewed_document) == paper_content_sha256(item['document'])
                     )
-                    if valid_receipt:
+                    if valid_receipt or (awaiting_paper_review and issue.get('code') in
+                                         ('embedded_formula_unconverted','formula_unconverted')):
                         continue
                 raise Halt('blocking_conversion_issue')
         assigned = active_blocks | deferred_blocks
@@ -817,8 +778,9 @@ class Pipeline:
         return items
 
     def review_one(self, stage):
-        items = self.validate_inventory()
+        items = self.validate_inventory(awaiting_paper_review=stage=='paper' and self.reviewer is None)
         done = self.state.setdefault('reviewed_'+stage, {})
+        waiting = []
         for item in items:
             if item['id'] in done:
                 if canonical_sha256(item['document']) != done[item['id']]:
@@ -827,6 +789,17 @@ class Pipeline:
             name = stage+'-'+item['id']
             # Recover an already committed save without re-reading/re-prompting newer evidence.
             action = self.state.get('actions', {}).get(name)
+            if self.reviewer is None and (action is None or 'result' not in action):
+                # Recover only a previously accepted external receipt. Never replay a
+                # legacy pending model patch through the runner.
+                role = 'paper' if stage == 'paper' else 'answer'
+                receipt = self.state.get('agent_visual_'+role+'_receipts', {}).get(item['id'])
+                if action and receipt:
+                    accept = self.accept_agent_paper_review if stage == 'paper' else self.accept_agent_answer_review
+                    accept(receipt)
+                else:
+                    waiting.append(item['id'])
+                continue
             if action is None:
                 result = self.call_model(stage, self.packet(item, stage == 'answers'), name)
                 document = apply_patches(item['document'], result, stage)
@@ -847,6 +820,8 @@ class Pipeline:
             done[item['id']] = canonical_sha256(saved['document'])
             self.save()
             return False
+        if waiting:
+            raise WaitingAgent(waiting)
         return True
 
     def accept_agent_paper_review(self, receipt):
@@ -861,11 +836,16 @@ class Pipeline:
             raise Halt('item_already_reviewed')
         name = 'paper-'+item['id']
         existing = self.state.get('actions', {}).get(name)
+        if existing and 'result' not in existing and item['id'] not in self.state.get('agent_visual_paper_receipts', {}):
+            self.state.setdefault('superseded_model_actions', {})[name] = self.state['actions'].pop(name)
+            self.save()
+            existing = None
         if existing is not None:
             if self.state.get('agent_visual_paper_receipts', {}).get(item['id']) != receipt:
                 raise Halt('visual_receipt_changed')
             saved = self.operation(name, existing['payload'], lambda value: ingestion.save_candidate(self.conn,self.actor,item['id'],value))
             self.state.setdefault('reviewed_paper', {})[item['id']] = canonical_sha256(saved['document'])
+            self.state.pop('waiting_agent', None)
             if receipt.get('omitted_children'):
                 source_document = existing['payload'].get('source_document')
                 if not isinstance(source_document, dict):
@@ -906,11 +886,9 @@ class Pipeline:
         additional = receipt.get('additional_pages', [])
         if not isinstance(additional, list) or any(not isinstance(v, dict) or type(v.get('page')) is not int or v['page'] < 1 or not isinstance(v.get('page_image_sha256'), str) or not re.fullmatch(r'[0-9a-f]{64}', v['page_image_sha256']) for v in additional):
             raise Halt('invalid_additional_page_evidence')
-        task = ingestion.get_task(self.conn, self.actor, self.state['paper_task'])
-        row = self.conn.execute('select layout_key from document_conversions where id=?', (task['conversion_id'],)).fetchone()
-        preview = self.store.read(str(Path(row['layout_key']).parent/'preview.pdf'), max_bytes=100*1024*1024)
+        preview_sha = self.preview_binding('paper')['preview_sha256']
         expected = {'paper_sha256': self.state['paper']['files']['paper']['sha256'],
-                    'preview_sha256': hashlib.sha256(preview).hexdigest(),
+                    'preview_sha256': preview_sha,
                     'document_sha256': canonical_sha256(item['document']),
                     'review_revision': item['review_revision']}
         if any(receipt.get(k) != v for k,v in expected.items()):
@@ -1024,7 +1002,8 @@ class Pipeline:
                                           allow_source_verified_kind_change=True,
                                           allow_source_verified_asset_change=bool(changed_asset_refs),
                                           omitted_child_keys=omission_keys)
-        payload = {'request_key': self.key(name), 'expected_revision': item['review_revision'],
+        payload = {'request_key': self.key(name+'-agent-'+canonical_sha256(receipt)[:16]),
+                   'expected_revision': item['review_revision'],
                    'source_document_sha256': canonical_sha256(item['document']),
                    'source_document': copy.deepcopy(item['document']),
                    'document': reviewed_document, 'resolved_issue_ids': ids,
@@ -1043,6 +1022,7 @@ class Pipeline:
             self.state.setdefault('paper', {})['partial_reason'] = '部分小问待补：第%s题%s' % (
                 item['document']['number'], '、'.join(entry['source_child'].get('label', entry['key']) for entry in omission_records))
         self.state.setdefault('reviewed_paper', {})[item['id']] = canonical_sha256(saved['document'])
+        self.state.pop('waiting_agent', None)
         if conversion_ids:
             self.state.setdefault('conversion_issue_resolutions', {})[item['id']] = {
                 'issue_ids': conversion_ids,
@@ -1111,11 +1091,17 @@ class Pipeline:
             })
             self.save()
             existing = None
+        if existing and 'result' not in existing and item['id'] not in self.state.get('agent_visual_answer_receipts', {}):
+            self.state.setdefault('superseded_model_actions', {})[name] = self.state['actions'].pop(name)
+            self.save()
+            existing = None
         if existing is not None:
             if self.state.get('agent_visual_answer_receipts',{}).get(item['id']) != receipt:
                 raise Halt('visual_receipt_changed')
             saved=self.operation(name,existing['payload'],lambda value:ingestion.save_candidate(self.conn,self.actor,item['id'],value))
-            self.state.setdefault('reviewed_answers',{})[item['id']]=canonical_sha256(saved['document']);self.save()
+            self.state.setdefault('reviewed_answers',{})[item['id']]=canonical_sha256(saved['document'])
+            self.state.pop('waiting_agent',None)
+            self.save()
             return {'item_id':item['id'],'review_revision':saved['review_revision']}
         if not isinstance(receipt.get('reviewer'),str) or not receipt['reviewer'].strip() or len(receipt.get('note','').strip())<20:
             raise Halt('visual_evidence_note_required')
@@ -1124,12 +1110,10 @@ class Pipeline:
         additional=receipt.get('additional_pages',[])
         if not isinstance(additional,list) or any(not isinstance(v,dict) or type(v.get('page')) is not int or v['page']<1 or not isinstance(v.get('page_image_sha256'),str) or not re.fullmatch(r'[0-9a-f]{64}',v['page_image_sha256']) for v in additional):
             raise Halt('invalid_additional_page_evidence')
-        task=ingestion.get_task(self.conn,self.actor,self.state['answers_task'])
-        row=self.conn.execute('select layout_key from document_conversions where id=?',(task['conversion_id'],)).fetchone()
-        preview=self.store.read(str(Path(row['layout_key']).parent/'preview.pdf'),max_bytes=100*1024*1024)
+        preview_sha = self.preview_binding('answers')['preview_sha256']
         expected={'paper_sha256':self.state['paper']['files']['paper']['sha256'],
                   'answers_sha256':self.state['paper']['files']['answers']['sha256'],
-                  'preview_sha256':hashlib.sha256(preview).hexdigest(),
+                  'preview_sha256':preview_sha,
                   'document_sha256':canonical_sha256(item['document']), 'review_revision':item['review_revision']}
         if any(receipt.get(k)!=v for k,v in expected.items()):
             raise Halt('visual_receipt_hash_or_revision_mismatch')
@@ -1165,13 +1149,15 @@ class Pipeline:
         document=apply_patches(item['document'],result,'answers',
                                allow_source_verified_kind_change=True,
                                allow_source_verified_asset_change=allow_asset_cleanup)
-        request_key = (self.key(name) if stage == 'review_answers' else
+        request_key = (self.key(name+'-agent-'+canonical_sha256(receipt)[:16]) if stage == 'review_answers' else
                        self.key(name+'-content-correction-revision-'+str(item['review_revision'])))
         payload={'request_key':request_key,'expected_revision':item['review_revision'],'document':document,
                  'resolved_issue_ids':ids,'resolution_note':'外部视觉核验答案：'+receipt['note'][:850]}
         self.state.setdefault('agent_visual_answer_receipts',{})[item['id']]=receipt;self.save()
         saved=self.operation(name,payload,lambda value:ingestion.save_candidate(self.conn,self.actor,item['id'],value))
-        self.state.setdefault('reviewed_answers',{})[item['id']]=canonical_sha256(saved['document']);self.save()
+        self.state.setdefault('reviewed_answers',{})[item['id']]=canonical_sha256(saved['document'])
+        self.state.pop('waiting_agent',None)
+        self.save()
         return {'item_id':item['id'],'review_revision':saved['review_revision']}
 
     def accept_agent_paper_correction(self, receipt):
@@ -1209,11 +1195,7 @@ class Pipeline:
                 or not isinstance(value.get('page_image_sha256'), str)
                 or not re.fullmatch(r'[0-9a-f]{64}', value['page_image_sha256']) for value in additional):
             raise Halt('invalid_additional_page_evidence')
-        task = ingestion.get_task(self.conn, self.actor, self.state['paper_task'])
-        row = self.conn.execute('select layout_key from document_conversions where id=?',
-                                (task['conversion_id'],)).fetchone()
-        preview = self.store.read(str(Path(row['layout_key']).parent/'preview.pdf'),
-                                  max_bytes=100*1024*1024)
+        preview_sha = self.preview_binding('paper')['preview_sha256']
         prior_correction = self.state.get('agent_visual_paper_corrections', {}).get(item['id'])
         correction_actions = self.state.get('agent_visual_paper_correction_actions', {})
         prior_action_name = (correction_actions.get(item['id']) or 'paper-correction-'+item['id']) if prior_correction else 'paper-'+item['id']
@@ -1224,7 +1206,7 @@ class Pipeline:
         paper_review_bound = (
             isinstance(prior_receipt, dict) and isinstance(prior_source, dict)
             and prior_receipt.get('paper_sha256') == self.state['paper']['files']['paper']['sha256']
-            and prior_receipt.get('preview_sha256') == hashlib.sha256(preview).hexdigest()
+            and prior_receipt.get('preview_sha256') == preview_sha
             and prior_receipt.get('document_sha256') == canonical_sha256(prior_source)
             and prior_receipt.get('review_revision') == prior_payload.get('expected_revision')
             and paper_content_sha256(prior_payload.get('document', {})) == paper_content_sha256(item['document'])
@@ -1232,7 +1214,7 @@ class Pipeline:
         if not paper_review_bound:
             raise Halt('late_paper_correction_requires_bound_prior_paper_review')
         expected = {'paper_sha256': self.state['paper']['files']['paper']['sha256'],
-                    'preview_sha256': hashlib.sha256(preview).hexdigest(),
+                    'preview_sha256': preview_sha,
                     'document_sha256': canonical_sha256(item['document']),
                     'review_revision': item['review_revision']}
         if any(receipt.get(key) != value for key, value in expected.items()):
@@ -1279,38 +1261,9 @@ class Pipeline:
         return {'item_id': item['id'], 'review_revision': saved['review_revision']}
 
     def visual_receipt(self, item):
-        if not self.state.get('vision_provider_id'):
+        if self.reviewer is not None:
             raise Halt('visual_review_required: '+item['id'])
-        packet = self.packet(item, True)
-        images = []
-        for role in ('paper','answers'):
-            task = ingestion.get_task(self.conn, self.actor, self.state[role+'_task'])
-            conversion = self.conn.execute('select layout_key from document_conversions where id=?', (task['conversion_id'],)).fetchone()
-            preview_key = str(Path(conversion['layout_key']).parent/'preview.pdf')
-            preview = self.store.read(preview_key, max_bytes=100*1024*1024)
-            with tempfile.TemporaryDirectory(prefix='hsp-visual-') as temp:
-                pdf = Path(temp)/'source.pdf'; pdf.write_bytes(preview)
-                info = subprocess.run(['pdfinfo', str(pdf)], capture_output=True, timeout=30, check=True).stdout.decode()
-                pages = re.search(r'^Pages:\s+(\d+)', info, re.M)
-                if not pages or int(pages[1]) > 12:
-                    raise Halt('visual_source_page_limit')
-                subprocess.run(['pdftoppm','-scale-to','1400','-png',str(pdf),str(Path(temp)/'page')],
-                               capture_output=True, timeout=60, check=True)
-                for page in sorted(Path(temp).glob('page-*.png')):
-                    images.append('data:image/png;base64,'+base64.b64encode(page.read_bytes()).decode())
-        packet.update(source_page_images=images, visual_evidence_available=True,
-                      source_page_order='paper pages, then answers pages')
-        verdict = self.call_model('visual', packet, 'visual-'+item['id'])
-        required = ('number','stem','options','formulas','figures','children','answer')
-        if verdict.get('verdict') != 'pass' or not isinstance(verdict.get('checks'), dict) or any(verdict['checks'].get(k) is not True for k in required) or verdict.get('patches') or verdict.get('resolved_issue_ids'):
-            raise Halt('visual_quality_failure: '+str(verdict.get('reason', 'incomplete checks')))
-        receipt = {'paper_sha256':self.state['paper']['files']['paper']['sha256'],
-                   'answers_sha256':self.state['paper']['files']['answers']['sha256'],
-                   'document_sha256':canonical_sha256(item['document']), 'reviewer':verdict.get('model'),
-                   'note':verdict.get('reason'), 'at':time.time(), 'kind':'model_visual_review'}
-        self.state.setdefault('visual_receipts', {})[item['id']] = receipt
-        self.save()
-        return receipt
+        raise WaitingAgent([item['id']])
 
     def accepted_agent_visual_receipt(self, item):
         """Return already-accepted source-bound human evidence for this exact candidate."""
@@ -1380,13 +1333,7 @@ class Pipeline:
         # Recheck preview fingerprints against the stored source PDFs before using the
         # saved visual review as watchdog context.
         for role, receipt in (('paper', paper), ('answers', answers)):
-            task_id = self.state.get(role+'_task')
-            task = ingestion.get_task(self.conn, self.actor, task_id)
-            conversion = self.conn.execute('select layout_key from document_conversions where id=?',
-                                            (task['conversion_id'],)).fetchone()
-            preview = self.store.read(str(Path(conversion['layout_key']).parent/'preview.pdf'),
-                                      max_bytes=100*1024*1024)
-            if receipt.get('preview_sha256') != hashlib.sha256(preview).hexdigest():
+            if receipt.get('preview_sha256') != self.preview_binding(role)['preview_sha256']:
                 return None
 
         return {
@@ -1398,7 +1345,7 @@ class Pipeline:
             'kind': 'accepted_agent_visual_receipts',
         }
 
-    def watchdog_one(self, tags=False):
+    def watchdog_items(self, tags=False):
         items = self.validate_inventory()
         if 'sample' not in self.state:
             selected = set(sample_ids(items, self.state['run_id']))
@@ -1411,90 +1358,87 @@ class Pipeline:
         sample = self.state['sample']
         cache_name = 'watchdog_tags' if tags else 'watchdog_content'
         done = self.state.setdefault(cache_name+'_done', [])
+        return [item for item in items if item['id'] in sample and item['id'] not in done]
+
+    def watchdog_packet(self, item, tags, agent_visual=None):
+        cache_name = 'watchdog_tags' if tags else 'watchdog_content'
+        packet = self.packet(item, True)
+        validated_visual_receipt = None if tags else self.accepted_agent_visual_receipt(item)
+        paper_correction = self.state.get('agent_visual_paper_corrections', {}).get(item['id'])
+        if validated_visual_receipt and paper_correction:
+            packet['validated_source_bound_paper_correction'] = {
+                'note': paper_correction.get('note', ''),
+                'patches': paper_correction.get('patches', []),
+                'document_sha256': validated_visual_receipt['document_sha256'],
+            }
+        answer_receipt = self.state.get('agent_visual_answer_receipts', {}).get(item['id'])
+        if validated_visual_receipt and answer_receipt:
+            packet['validated_source_bound_answer_correction'] = {
+                'note': answer_receipt.get('note', ''),
+                'patches': answer_receipt.get('patches', []),
+                'document_sha256': validated_visual_receipt['document_sha256'],
+            }
+        raw = packet.get('original_ooxml') or []
+        needs_visual = not tags and bool(item['document']['asset_refs'] or '$' in json.dumps(item['document'], ensure_ascii=False) or any(b['embedded_objects'] or b['math_xml'] for b in raw))
+        if needs_visual:
+            receipt = (validated_visual_receipt or agent_visual
+                       or self.state.get('visual_receipts', {}).get(item['id']))
+            if self.reviewer is None and not validated_visual_receipt and (
+                    not receipt or receipt.get('kind') != 'agent_watchdog_visual'):
+                raise WaitingAgent([item['id']])
+            expected = {'paper_sha256': self.state['paper']['files']['paper']['sha256'],
+                        'answers_sha256': self.state['paper']['files']['answers']['sha256'],
+                        'document_sha256': canonical_sha256(item['document'])}
+            if not receipt or any(receipt.get(k) != v for k,v in expected.items()):
+                receipt = self.accepted_agent_visual_receipt(item) or self.visual_receipt(item)
+            # This is external evidence, not an image supplied to the text model.
+            # The independent text audit must still identify contradictions itself.
+            packet['external_visual_evidence'] = {
+                'reviewer': receipt.get('reviewer'), 'note': receipt.get('note'),
+                'paper_sha256': receipt['paper_sha256'], 'answers_sha256': receipt['answers_sha256'],
+                'document_sha256': receipt['document_sha256'],
+                'paper_observation': self.state.get('agent_visual_paper_receipts', {}).get(item['id'], {}).get('note', ''),
+                'answer_observation': self.state.get('agent_visual_answer_receipts', {}).get(item['id'], {}).get('note', '')}
+        if tags and item['id'] not in self.state.get('watchdog_content_done', []):
+            raise Halt('watchdog_content_not_complete_for_tags')
+        packet.pop('issues', None)
+        packet['response_contract'] = {'audit_only': True, 'patches': [], 'resolved_issue_ids': [],
+            'instruction': ('对照源页核对题号、题干、选项、公式、插图、小问、参考答案与解析。'
+                            '核对已登记的来源纠错和待补小问，保留具体抽查观察。')}
+        if tags:
+            packet['response_contract']['instruction'] = '核对实际标签与设问的关联，使用启用目录中的名称和路径。'
+            packet['tag_proposals'] = {qid: self.state['tag_proposals'][qid] for qid in item['published_question_ids']}
+            catalog = question_bank.taxonomy(self.repo, self.actor)
+            # Only selected IDs with their authoritative names/paths. Passing the
+            # whole ontology led a real watchdog to confuse Newton's law with momentum.
+            packet['tag_catalog'] = {family: [{k: t[k] for k in ('id','name','path_text')} for t in values
+                if any(t['id'] in proposal[family] for proposal in packet['tag_proposals'].values())]
+                for family, values in catalog.items()}
+        # Bind the sampled document and any source-bound correction to this audit.
+        review_key = cache_name+'-'+item['id']
+        if not tags and item['id'] in self.state.get('child_omissions', {}):
+            # Preserve the prior blocked audit and make a new stateless request
+            # scoped to the now-explicit partial-import policy/evidence.
+            review_key += '-partial-'+canonical_sha256(self.state['child_omissions'][item['id']])[:12]
+        if not tags and ('validated_source_bound_paper_correction' in packet
+                         or 'validated_source_bound_answer_correction' in packet):
+            review_key += '-source-bound-'+canonical_sha256([
+                packet.get('validated_source_bound_paper_correction'),
+                packet.get('validated_source_bound_answer_correction')])[:12]
+        return packet, review_key
+
+    def watchdog_one(self, tags=False):
+        cache_name = 'watchdog_tags' if tags else 'watchdog_content'
+        items = self.watchdog_items(tags)
+        done = self.state.setdefault(cache_name+'_done', [])
+        waiting = []
         for item in items:
-            if item['id'] not in sample or item['id'] in done:
+            try:
+                packet, review_key = self.watchdog_packet(item, tags)
+                verdict = self.call_model(cache_name, packet, review_key)
+            except WaitingAgent:
+                waiting.append(item['id'])
                 continue
-            packet = self.packet(item, True)
-            validated_visual_receipt = self.accepted_agent_visual_receipt(item)
-            paper_correction = self.state.get('agent_visual_paper_corrections', {}).get(item['id'])
-            if validated_visual_receipt and paper_correction:
-                packet['validated_source_bound_paper_correction'] = {
-                    'note': paper_correction.get('note', ''),
-                    'patches': paper_correction.get('patches', []),
-                    'document_sha256': validated_visual_receipt['document_sha256'],
-                }
-            answer_receipt = self.state.get('agent_visual_answer_receipts', {}).get(item['id'])
-            if validated_visual_receipt and answer_receipt:
-                packet['validated_source_bound_answer_correction'] = {
-                    'note': answer_receipt.get('note', ''),
-                    'patches': answer_receipt.get('patches', []),
-                    'document_sha256': validated_visual_receipt['document_sha256'],
-                }
-            raw = packet.get('original_ooxml') or []
-            needs_visual = bool(item['document']['asset_refs'] or '$' in json.dumps(item['document'], ensure_ascii=False) or any(b['embedded_objects'] or b['math_xml'] for b in raw))
-            if needs_visual:
-                receipt = self.state.get('visual_receipts', {}).get(item['id'])
-                expected = {'paper_sha256': self.state['paper']['files']['paper']['sha256'],
-                            'answers_sha256': self.state['paper']['files']['answers']['sha256'],
-                            'document_sha256': canonical_sha256(item['document'])}
-                if not receipt or any(receipt.get(k) != v for k,v in expected.items()):
-                    receipt = self.accepted_agent_visual_receipt(item) or self.visual_receipt(item)
-                # This is external evidence, not an image supplied to the text model.
-                # The independent text audit must still identify contradictions itself.
-                packet['external_visual_evidence'] = {
-                    'reviewer': receipt.get('reviewer'), 'note': receipt.get('note'),
-                    'paper_sha256': receipt['paper_sha256'], 'answers_sha256': receipt['answers_sha256'],
-                    'document_sha256': receipt['document_sha256'],
-                    'paper_observation': self.state.get('agent_visual_paper_receipts', {}).get(item['id'], {}).get('note', ''),
-                    'answer_observation': self.state.get('agent_visual_answer_receipts', {}).get(item['id'], {}).get('note', '')}
-            if tags and item['id'] not in self.state.get('watchdog_content_done', []):
-                raise Halt('watchdog_content_not_complete_for_tags')
-            packet.pop('issues', None)
-            packet['response_contract'] = {'audit_only': True, 'patches': [], 'resolved_issue_ids': [],
-                'instruction': '本阶段只读核对，已有告警状态由前序步骤处理；这两个数组必须为空。'}
-            if not tags and 'external_visual_evidence' in packet:
-                packet['response_contract']['instruction'] += (
-                    ' 当前题目已由审核者实际查看原卷和答案原页，且visual evidence的源文件SHA、页面图SHA、'
-                    '当前题文版本均已由流水线校验；此已验收的来源绑定视觉回执满足视觉门禁。'
-                    '你没有收到原页图片，必须如实保持visual_evidence_available=false，不得声称自己看过图片；'
-                    '但不得仅以未亲自收到图片为由要求重复视觉核验或阻断。应使用外部视觉观察核对题文、图示、公式和答案是否一致，'
-                    '仅在发现观察与当前内容的具体矛盾或观察未覆盖必要信息时阻断。')
-            if not tags and 'validated_source_bound_paper_correction' in packet:
-                packet['response_contract']['instruction'] += (
-                    ' 当前题目另有已由原卷页图SHA、题文版本和答案回执共同绑定并验收的'
-                    'validated_source_bound_paper_correction。其patches是前序已保存的受控更正，不是本次请求修改；'
-                    '允许当前题文在这些明确字段上与原始转换文本不同。应按回执说明核对该差异，'
-                    '再判断更正后的题目是否完整、可答且答案正确；不得仅因原始块保留了已核实的源卷误植而重复阻断。'
-                    '本次返回仍不得提出patch或新的resolved_issue_ids。')
-            if not tags and 'validated_source_bound_answer_correction' in packet:
-                packet['response_contract']['instruction'] += (
-                    ' 当前答案另有绑定答案原页、原卷哈希及当前题文版本并经人工验收的'
-                    'validated_source_bound_answer_correction。先独立核对其patches、公式推导和明确标出的来源错误；'
-                    '若证据显示印刷答案自身存在可由题设和物理关系确定的矛盾，允许保留已更正的正确结论，'
-                    '不要求照抄错误答案键。若更正理由不足、计算不成立或与题意冲突，仍须阻断。'
-                    '本次返回仍不得提出patch或新的resolved_issue_ids。')
-            if tags:
-                packet['response_contract']['instruction'] += (' 内容及视觉审核已经通过；本阶段只独立核对标签与设问是否匹配。'
-                    '不得声称看过图片；发现明确内容矛盾仍须阻断，但不能仅因未向文字模型提供原图而重复阻断。')
-                packet['tag_proposals'] = {qid: self.state['tag_proposals'][qid] for qid in item['published_question_ids']}
-                catalog = question_bank.taxonomy(self.repo, self.actor)
-                # Only selected IDs with their authoritative names/paths. Passing the
-                # whole ontology led a real watchdog to confuse Newton's law with momentum.
-                packet['tag_catalog'] = {family: [{k: t[k] for k in ('id','name','path_text')} for t in values
-                    if any(t['id'] in proposal[family] for proposal in packet['tag_proposals'].values())]
-                    for family, values in catalog.items()}
-            # Producer opinions are deliberately absent. Raw source, current result only.
-            review_key = cache_name+'-'+item['id']
-            if not tags and item['id'] in self.state.get('child_omissions', {}):
-                # Preserve the prior blocked audit and make a new stateless request
-                # scoped to the now-explicit partial-import policy/evidence.
-                review_key += '-partial-'+canonical_sha256(self.state['child_omissions'][item['id']])[:12]
-            if not tags and ('validated_source_bound_paper_correction' in packet
-                             or 'validated_source_bound_answer_correction' in packet):
-                review_key += '-source-bound-'+canonical_sha256([
-                    packet.get('validated_source_bound_paper_correction'),
-                    packet.get('validated_source_bound_answer_correction')])[:12]
-            verdict = self.call_model(cache_name, packet, review_key)
             required = ['tags'] if tags else ['number','stem','options','formulas','children','answer']
             if verdict.get('verdict') != 'pass':
                 raise Halt('watchdog_quality_failure: '+str(verdict.get('reason', 'missing verdict')))
@@ -1521,10 +1465,215 @@ class Pipeline:
                 raise Halt('watchdog_checks_incomplete')
             done.append(item['id'])
             self.save()
-            return False
+            if self.reviewer is not None:
+                return False
+        if waiting:
+            raise WaitingAgent(waiting)
         return True
 
+    def preview_binding(self, role):
+        from .document_store import DocumentStoreError
+        task = ingestion.get_task(self.conn, self.actor, self.state[role+'_task'])
+        row = self.conn.execute('select layout_key from document_conversions where id=?',
+                                (task['conversion_id'],)).fetchone()
+        if row is None:
+            raise Halt('conversion_missing')
+        key = str(Path(row['layout_key']).parent/'preview.pdf')
+        source = self.state['paper']['files'][role]
+        try:
+            blob = self.store.read(key, max_bytes=100*1024*1024)
+        except DocumentStoreError as exc:
+            if exc.code != 'missing_asset' or Path(source['path']).suffix.lower() != '.pdf':
+                raise Halt('source_page_preview_unavailable') from exc
+            preview_sha = digest_file(source['path'])
+            if preview_sha != source['sha256']:
+                raise Halt('source_file_changed')
+            key = None
+        else:
+            preview_sha = hashlib.sha256(blob).hexdigest()
+        return {'preview_key':key,'preview_sha256':preview_sha,'source_sha256':source['sha256']}
+
+    def preview_bindings(self):
+        return {role:self.preview_binding(role) for role in ('paper','answers') if role+'_task' in self.state}
+
+    def audit_binding(self, item, previews):
+        return {'run_id':self.state['run_id'],'item_id':item['id'],'stage':self.state['stage'],
+                'document_sha256':canonical_sha256(item['document']),'review_revision':item['review_revision'],
+                'sources':{role:{key:value for key,value in info.items() if key != 'preview_key'}
+                           for role,info in previews.items()}}
+
+    def agent_packet(self):
+        self.check_stop()
+        stage = self.state['stage']
+        if stage not in {'review_paper','review_answers','watchdog_content','generate_tags','watchdog_tags'}:
+            raise Halt('agent_packet_wrong_stage')
+        previews = self.preview_bindings()
+        auditing = stage.startswith('watchdog_')
+        items = self.watchdog_items(stage=='watchdog_tags') if auditing else self.validate_inventory(awaiting_paper_review=stage=='review_paper')
+        entries = []
+        for item in items:
+            if stage.startswith('review_') and item['id'] in self.state.get('reviewed_'+stage[7:], {}):
+                continue
+            if stage == 'generate_tags' and all(qid in self.state.get('tag_proposals', {})
+                                                for qid in item['published_question_ids']):
+                continue
+            packet = self.packet(item, stage != 'review_paper')
+            if auditing:
+                try:
+                    packet,_ = self.watchdog_packet(item, stage=='watchdog_tags')
+                except WaitingAgent:
+                    packet['visual_receipt_required'] = True
+            if stage == 'generate_tags':
+                packet['questions'] = [{'question_id':qid,'question_version':self.repo.get_question(qid)['version'],
+                                        'expected_revision':question_bank.tag_revision(self.conn,qid)}
+                                       for qid in item['published_question_ids']]
+            entries.append({'binding':self.audit_binding(item,previews),'packet':packet})
+        output = {'stage':stage,'source_files':self.state['paper']['files'],'previews':previews,'items':entries}
+        if stage == 'generate_tags':
+            output['tag_catalog'] = question_bank.taxonomy(self.repo,self.actor)
+        return output
+
+    def require_agent_evidence(self, receipt, item, previews):
+        if receipt.get('binding') != self.audit_binding(item,previews):
+            raise Halt('agent_receipt_binding_changed')
+        if (not isinstance(receipt.get('reviewer'),str) or not receipt['reviewer'].strip()
+                or not isinstance(receipt.get('note'),str) or len(receipt['note'].strip()) < 20):
+            raise Halt('agent_evidence_note_required')
+        pages = receipt.get('pages')
+        if not isinstance(pages,dict) or set(pages) != set(previews):
+            raise Halt('agent_receipt_pages_required')
+        for references in pages.values():
+            if not isinstance(references,list) or not references or any(
+                    not isinstance(page,dict) or type(page.get('page')) is not int or page['page']<1
+                    or not isinstance(page.get('page_image_sha256'),str)
+                    or not re.fullmatch(r'[0-9a-f]{64}',page['page_image_sha256']) for page in references):
+                raise Halt('agent_receipt_pages_required')
+
+    def accept_agent_audit(self, receipt):
+        self.check_stop()
+        stage = self.state['stage']
+        if stage not in ('watchdog_content','watchdog_tags'):
+            raise Halt('agent_audit_wrong_stage')
+        tags = stage == 'watchdog_tags'
+        item_id = receipt.get('binding', {}).get('item_id')
+        item = next((item for item in self.watchdog_items(tags) if item['id']==item_id),None)
+        if item is None:
+            raise Halt('agent_audit_item_not_pending')
+        self.require_agent_evidence(receipt,item,self.preview_bindings())
+        verdict=receipt.get('verdict')
+        required = ('tags',) if tags else ('number','stem','options','formulas','figures','children','answer')
+        checks=receipt.get('checks')
+        if (verdict not in ('pass','blocked') or not isinstance(checks,dict)
+                or (verdict=='pass' and any(checks.get(name) is not True for name in required))
+                or receipt.get('patches') or receipt.get('resolved_issue_ids')):
+            raise Halt('agent_audit_checks_incomplete')
+        visual = None
+        if not tags and verdict=='pass':
+            # Allow the Agent to inspect both pages directly for legacy runs.
+            visual = {role+'_sha256':self.state['paper']['files'][role]['sha256']
+                      for role in ('paper','answers')}
+            visual.update(kind='agent_watchdog_visual', reviewer=receipt['reviewer'], note=receipt['note'],
+                          document_sha256=receipt['binding']['document_sha256'])
+        reviews=self.state.setdefault('reviews', {})
+        try:
+            packet,key=self.watchdog_packet(item,tags,agent_visual=visual)
+        except WaitingAgent:
+            if verdict != 'blocked':
+                raise Halt('visual_review_required') from None
+            # A negative finding can stop the run without claiming visual completion.
+            self.state.setdefault('blocked_agent_audits',[]).append(receipt)
+            self.save()
+            self.halt('watchdog_quality_failure: agent_audit_blocked')
+            return {'item_id':item_id,'verdict':verdict}
+        if key in reviews:
+            if reviews[key].get('agent_receipt')==receipt:
+                return {'item_id':item_id,'verdict':verdict}
+            if reviews[key].get('agent_receipt'):
+                raise Halt('agent_audit_already_received')
+            self.state.setdefault('rejected_reviews', []).append({key:reviews[key]})
+        reviews[key]={'fingerprint':canonical_sha256([stage,packet]),
+                      'agent_receipt':receipt,
+                      'result':{'verdict':verdict,'reason':'agent_audit_blocked','checks':checks}}
+        if visual:
+            self.state.setdefault('visual_receipts', {})[item_id]=visual
+        self.state.pop('waiting_agent',None)
+        self.save()
+        return {'item_id':item_id,'verdict':verdict}
+
+    def accept_agent_tag_proposal(self, receipt):
+        self.check_stop()
+        if self.state['stage'] != 'generate_tags':
+            raise Halt('agent_tag_proposal_wrong_stage')
+        item_id = receipt.get('binding', {}).get('item_id')
+        item = next((item for item in self.validate_inventory() if item['id']==item_id),None)
+        if item is None or not item['published_question_ids']:
+            raise Halt('agent_tag_proposal_item_not_published')
+        self.require_agent_evidence(receipt,item,self.preview_bindings())
+        entries=receipt.get('questions')
+        if (not isinstance(entries,list) or any(not isinstance(e,dict) for e in entries)
+                or sorted(e.get('question_id','') for e in entries)!=sorted(item['published_question_ids'])):
+            raise Halt('agent_tag_proposal_questions_changed')
+        proposals=self.state.setdefault('tag_proposals',{})
+        additions={}
+        for entry in entries:
+            qid=entry['question_id']
+            question=self.repo.get_question(qid)
+            revision=question_bank.tag_revision(self.conn,qid)
+            if question['version']!=entry.get('question_version') or revision!=entry.get('expected_revision'):
+                raise Halt('agent_tag_proposal_version_changed')
+            prior=proposals.get(qid)
+            if revision != 0 and not prior:
+                raise Halt('manual_tags_preserved')
+            selection={}
+            for family in ('knowledge','ability','literacy'):
+                ids=entry.get(family)
+                if (not isinstance(ids,list) or len(ids)>3
+                        or any(not isinstance(tid,str) for tid in ids) or len(set(ids))!=len(ids)):
+                    raise Halt('invalid_tag_selection:'+family)
+                self.repo._assert_active_tags(self.actor['school_id'],family,ids)
+                selection[family]=ids
+            if not selection['knowledge']:
+                raise Halt('knowledge_tags_required')
+            candidate={'question_id':qid,'question_version':question['version'],'expected_revision':revision,
+                       **selection,'candidate_id':None}
+            if prior and prior!=candidate:
+                raise Halt('agent_tag_proposal_already_received')
+            additions[qid]=candidate
+        if additions and all(qid in proposals for qid in additions):
+            return {'item_id':item_id,'question_ids':list(additions)}
+        proposals.update(additions)
+        self.state.setdefault('agent_tag_proposal_receipts',{})[item_id]=receipt
+        self.state.pop('waiting_agent',None)
+        self.save()
+        return {'item_id':item_id,'question_ids':list(additions)}
+
+    def require_agent_audits(self, stage):
+        """Recheck unfinished write stages that previously relied on model audits."""
+        if self.reviewer is not None:
+            return
+        accepted = {entry['agent_receipt']['binding']['item_id']
+                    for entry in self.state.get('reviews', {}).values()
+                    if entry.get('agent_receipt', {}).get('binding', {}).get('stage') == stage
+                    and entry['result'].get('verdict') == 'pass'}
+        done = self.state.get(stage+'_done', [])
+        pending = [item_id for item_id in done if item_id not in accepted]
+        if pending:
+            self.state.setdefault('legacy_watchdog_done', {})[stage] = sorted(
+                set(self.state.get('legacy_watchdog_done', {}).get(stage, [])) | set(pending))
+            self.state[stage+'_done'] = [item_id for item_id in done if item_id in accepted]
+            self.state['stage'] = stage
+            raise WaitingAgent(pending)
+
     def tick(self):
+        try:
+            return self.advance()
+        except WaitingAgent as pending:
+            self.state['waiting_agent']={'stage':self.state['stage'],'item_ids':pending.item_ids}
+            self.state.pop('inflight',None)
+            self.save()
+            return self.state['stage']
+
+    def advance(self):
         self.check_stop()
         stage = self.state['stage']
         self.state['heartbeat_at'] = time.time()
@@ -1573,44 +1722,26 @@ class Pipeline:
             items = self.validate_inventory()
             if set(self.state.get('watchdog_content_done', [])) != set(self.state['sample']):
                 raise Halt('watchdog_not_complete')
+            if not any(item['published_question_ids'] for item in items):
+                self.require_agent_audits('watchdog_content')
             # Do not use reviewed=True: it would auto-resolve every remaining warning.
             payload = {'request_key': self.key(stage), 'items': [{'id': i['id'], 'expected_revision': i['review_revision']} for i in items]}
             self.state['publication'] = self.operation(stage, payload, lambda p: ingestion.confirm_candidates(self.conn, self.actor, self.state['paper_task'], p))
         elif stage == 'generate_tags':
             proposals = self.state.setdefault('tag_proposals', {})
-            qids = [q for i in self.items() for q in i['published_question_ids']]
-            finished = True
-            for qid in qids:
-                if qid in proposals:
-                    continue
-                q = self.repo.get_question(qid)
-                revision = question_bank.tag_revision(self.conn, qid)
-                if revision != 0:
-                    raise Halt('manual_tags_preserved')
-                candidate = self.repo.generate_llm_candidates(self.actor['id'], qid)
-                if candidate['model_version'] == 'rules-only':
-                    raise Halt('real_model_required')
-                selected = {family: [v['id'] for v in candidate[family+'_tags'] if v['confidence'] >= 0.8] for family in ('knowledge','ability','literacy')}
-                if not selected['knowledge']:
-                    fallback = max(candidate['knowledge_tags'], key=lambda value: value['confidence'], default=None)
-                    if fallback is None:
-                        raise Halt('knowledge_tags_missing')
-                    selected['knowledge'] = [fallback['id']]
-                    self.state.setdefault('tag_selection_overrides', []).append({
-                        'question_id': qid, 'candidate_id': candidate['id'],
-                        'selected_knowledge_id': fallback['id'],
-                        'model_confidence': fallback['confidence'],
-                        'auto_threshold': 0.8,
-                        'reason': '保留模型最高置信知识点候选，交由独立标签watchdog复核；不因自动阈值重复阻断。',
-                    })
-                proposals[qid] = {'question_id': qid, 'question_version': q['version'], 'expected_revision': revision,
-                                  **selected, 'candidate_id': candidate['id']}
-                finished = False
-                break
+            waiting = [item['id'] for item in self.items()
+                       if any(qid not in proposals for qid in item['published_question_ids'])]
+            if waiting:
+                raise WaitingAgent(waiting)
         elif stage == 'watchdog_tags':
             finished = self.watchdog_one(True)
         elif stage == 'adopt_tags':
+            if set(self.state.get('watchdog_tags_done', [])) != set(self.state['sample']):
+                raise Halt('tag_watchdog_not_complete')
+            self.validate_inventory()
             entries = [{k: v for k,v in e.items() if k != 'candidate_id'} for e in self.state['tag_proposals'].values()]
+            if self.reviewer is None and not any(self.adoption_matches(entries)):
+                self.require_agent_audits('watchdog_tags')
             self.operation(stage, {'entries': entries}, self.adopt)
         elif stage == 'verify':
             items = self.validate_inventory()
@@ -1630,7 +1761,7 @@ class Pipeline:
                     for item_id, omission in self.state.get('child_omissions', {}).items()
                     for entry in omission.get('reasons', []) if item_id in by_id],
                 'scope': 'question_bank_only', 'deferred_items': [{'number':v['number'],'reason':v['reason']} for v in self.state.get('deferred_items',{}).values()], 'visual_receipts': len(self.state.get('visual_receipts', {})),
-                'watchdog_independence': 'separate_stateless_request; same provider unless explicitly configured'}
+                'watchdog_independence': 'source-bound audit receipts; historical checkpoints retained'}
             if 'preamble_figure_reviews' in self.state:
                 self.state['report']['preamble_figure_reviews'] = self.state['preamble_figure_reviews']
             atomic_json(self.directory/'report.json', self.state['report'])
@@ -1639,19 +1770,26 @@ class Pipeline:
         else:
             raise Halt('unknown_stage')
         self.check_stop()
+        self.state.pop('waiting_agent', None)
         if finished:
             self.state['stage'] = STAGES[STAGES.index(stage)+1]
         self.save()
         return self.state['stage']
 
-    def adopt(self, payload):
-        # save_tags is atomic but has no request key. Recover only an exact +1
-        # revision AND identical labels, never adopt over concurrent teacher edits.
+    def adoption_matches(self, entries):
         matches = []
-        for entry in payload['entries']:
-            actual = self.repo.tags_for_question(entry['question_id'])
-            same = all(sorted(t['tag_id'] for t in actual if t['tag_type'] == family) == sorted(entry[family]) for family in ('knowledge','ability','literacy'))
-            matches.append(same and question_bank.tag_revision(self.conn, entry['question_id']) == entry['expected_revision']+1 and self.repo.get_question(entry['question_id'])['version'] == entry['question_version'])
+        for entry in entries:
+            qid = entry['question_id']
+            actual = self.repo.tags_for_question(qid)
+            same = all(sorted(t['tag_id'] for t in actual if t['tag_type'] == family) == sorted(entry[family])
+                       for family in ('knowledge','ability','literacy'))
+            matches.append(same and question_bank.tag_revision(self.conn, qid) == entry['expected_revision']+1
+                           and self.repo.get_question(qid)['version'] == entry['question_version'])
+        return matches
+
+    def adopt(self, payload):
+        # Recover an atomic prior save only when all versions and labels match.
+        matches = self.adoption_matches(payload['entries'])
         if all(matches):
             return {'recovered': True}
         if any(matches):
@@ -1687,7 +1825,10 @@ def monitor(directory, stale_seconds=600):
     directory = Path(directory)
     state = json.loads((directory/'state.json').read_text())
     reason = None
-    if state['stage'] != 'complete' and time.time()-state['updated_at'] > stale_seconds:
+    waiting = state.get('waiting_agent') or {}
+    awaiting_receipts = (state['stage'] in {'review_paper','review_answers','watchdog_content','generate_tags','watchdog_tags'}
+                         and waiting.get('stage') == state['stage'] and waiting.get('item_ids'))
+    if state['stage'] != 'complete' and not awaiting_receipts and time.time()-state['updated_at'] > stale_seconds:
         reason = 'runner_stale'
     for role, info in state['paper']['files'].items():
         if not Path(info['path']).is_file() or digest_file(info['path']) != info['sha256']:
@@ -1718,9 +1859,14 @@ def monitor(directory, stale_seconds=600):
     return {'stage': state['stage'], 'stopped': stopped, 'reason': reason}
 
 
-def main():
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == 'daily-training':
+        from .daily_training import main as daily_training
+        return daily_training(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('daily-training', help='默认日常训练：目录配对、按题批改和未发布作答导入')
     p = sub.add_parser('inventory'); p.add_argument('roots', nargs='+'); p.add_argument('--output', required=True)
     p = sub.add_parser('create'); p.add_argument('--manifest', required=True); p.add_argument('--index', type=int, required=True)
     p.add_argument('--db', required=True); p.add_argument('--actor', required=True); p.add_argument('--run', required=True); p.add_argument('--review-provider-id'); p.add_argument('--vision-provider-id')
@@ -1728,6 +1874,7 @@ def main():
     p = sub.add_parser('watchdog'); p.add_argument('--run', required=True); p.add_argument('--stale-seconds', type=int, default=600)
     p = sub.add_parser('status'); p.add_argument('--run', required=True)
     p = sub.add_parser('resume'); p.add_argument('--run', required=True); p.add_argument('--reason', required=True)
+    p.add_argument('--agent-handoff', action='store_true')
     p = sub.add_parser('defer-item'); p.add_argument('--run', required=True); p.add_argument('--item-id', required=True); p.add_argument('--reason', required=True)
     p = sub.add_parser('visual-receipt'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-paper-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
@@ -1736,7 +1883,9 @@ def main():
     p = sub.add_parser('agent-answer-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-answer-correction'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-tag-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
-    args = parser.parse_args()
+    p = sub.add_parser('agent-packet'); p.add_argument('--run', required=True); p.add_argument('--output', required=True)
+    p = sub.add_parser('agent-receipts'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
+    args = parser.parse_args(argv)
     try:
         if args.command == 'inventory':
             result = inventory(args.roots); atomic_json(args.output, result)
@@ -1751,26 +1900,35 @@ def main():
             result = monitor(args.run, args.stale_seconds); print(json.dumps(result)); return 2 if result['stopped'] else 0
         if args.command == 'status':
             state = json.loads((Path(args.run)/'state.json').read_text())
-            print(json.dumps({'stage': state['stage'], 'title': state['paper']['title'], 'stopped': (Path(args.run)/'STOP.json').exists(), 'updated_at': state['updated_at']}, ensure_ascii=False)); return
+            print(json.dumps({'stage': state['stage'], 'title': state['paper']['title'], 'stopped': (Path(args.run)/'STOP.json').exists(), 'updated_at': state['updated_at'], 'waiting_agent': state.get('waiting_agent')}, ensure_ascii=False)); return
         with locked(args.run):
             pipeline = Pipeline(args.run)
             try:
                 if args.command == 'resume':
                     if len(args.reason.strip()) < 8:
                         raise Halt('resume_reason_required')
+                    stop_path = Path(args.run)/'STOP.json'
+                    if stop_path.exists():
+                        original_reason = str(json.loads(stop_path.read_text()).get('reason',''))
+                        legacy_auto_resume = (original_reason.startswith('LLMProviderError')
+                                              or original_reason == 'conversion_wait_timeout')
+                        if legacy_auto_resume and not args.agent_handoff:
+                            raise Halt('explicit_agent_handoff_required')
                     for item_id in pipeline.state.get('agent_visual_paper_corrections', {}):
                         pipeline.state.get('reviewed_paper', {}).pop(item_id, None)
                     pipeline.state.setdefault('resumes', []).append({'at': time.time(), 'reason': args.reason})
                     reviews = pipeline.state.get('reviews', {})
                     prefix = {'review_paper': 'paper-', 'review_answers': 'answers-',
                         'watchdog_content': 'watchdog_content-', 'watchdog_tags': 'watchdog_tags-'}.get(pipeline.state['stage'])
-                    failed = {k: v for k,v in reviews.items() if v['result'].get('verdict') != 'pass' or (prefix and k.startswith(prefix))}
+                    failed = {k: v for k,v in reviews.items() if v['result'].get('verdict') != 'pass' or (prefix and k.startswith(prefix) and not v.get('agent_receipt'))}
                     if failed:
                         pipeline.state.setdefault('rejected_reviews', []).append(failed)
                         for key in failed:
                             del reviews[key]
+                    pipeline.state.pop('waiting_agent',None)
+                    pipeline.state.pop('inflight',None)
                     pipeline.save()
-                    (Path(args.run)/'STOP.json').unlink(missing_ok=True)
+                    stop_path.unlink(missing_ok=True)
                     print('resumed'); return
                 if args.command == 'defer-item':
                     print(json.dumps(pipeline.defer_item(args.item_id, args.reason), ensure_ascii=False)); return
@@ -1793,21 +1951,53 @@ def main():
                     receipt = json.loads(Path(args.receipt).read_text())
                     print(json.dumps(pipeline.accept_agent_paper_correction(receipt), ensure_ascii=False)); return
                 if args.command == 'visual-receipt':
-                    receipt = json.loads(Path(args.receipt).read_text())
-                    item = next((i for i in pipeline.items() if i['id'] == receipt.get('item_id')), None)
-                    if not item or not isinstance(receipt.get('reviewer'), str) or len(receipt.get('note', '').strip()) < 8:
-                        raise Halt('invalid_visual_receipt')
-                    expected = {'paper_sha256': pipeline.state['paper']['files']['paper']['sha256'],
-                                'answers_sha256': pipeline.state['paper']['files']['answers']['sha256'],
-                                'document_sha256': canonical_sha256(item['document'])}
-                    if any(receipt.get(k) != v for k,v in expected.items()):
-                        raise Halt('visual_receipt_hash_mismatch')
-                    pipeline.state.setdefault('visual_receipts', {})[item['id']] = receipt
-                    pipeline.save(); print('receipt saved'); return
+                    raise Halt('use_source_bound_agent_review_or_audit')
+                if args.command == 'agent-packet':
+                    atomic_json(args.output,pipeline.agent_packet())
+                    print(json.dumps({'stage':pipeline.state['stage'],'output':args.output}))
+                    return
+                if args.command == 'agent-receipts':
+                    pipeline.check_stop()
+                    receipts=json.loads(Path(args.receipt).read_text())
+                    if not isinstance(receipts,list) or not 1<=len(receipts)<=1000:
+                        raise Halt('invalid_agent_receipt_batch')
+                    handlers={'review_paper':pipeline.accept_agent_paper_review,
+                              'review_answers':pipeline.accept_agent_answer_review,
+                              'watchdog_content':pipeline.accept_agent_audit,
+                              'generate_tags':pipeline.accept_agent_tag_proposal,
+                              'watchdog_tags':pipeline.accept_agent_audit}
+                    handler=handlers.get(pipeline.state['stage'])
+                    if handler is None:
+                        raise Halt('agent_receipts_wrong_stage')
+                    accepted=[]; rejected=[]
+                    for index,receipt in enumerate(receipts):
+                        if (Path(args.run)/'STOP.json').exists():
+                            rejected.extend({'index':idx,'reason':'watchdog_stop'} for idx in range(index,len(receipts)))
+                            break
+                        try:
+                            if not isinstance(receipt,dict):
+                                raise Halt('invalid_agent_receipt')
+                            item_id=receipt.get('item_id')
+                            stage=pipeline.state['stage']
+                            saved=pipeline.state.get('agent_visual_paper_receipts' if stage=='review_paper'
+                                                     else 'agent_visual_answer_receipts',{}).get(item_id)
+                            review=pipeline.state.get('reviewed_'+stage[7:],{})
+                            if stage in ('review_paper','review_answers') and saved==receipt and item_id in review:
+                                result={'item_id':item_id,'already_received':True}
+                            else:
+                                result=handler(receipt)
+                            accepted.append({'index':index,**result})
+                        except (Halt,DomainError,KeyError,TypeError,ValueError) as exc:
+                            pipeline.conn.rollback()
+                            rejected.append({'index':index,'reason':str(exc) if isinstance(exc,Halt)
+                                             else getattr(exc,'code','invalid_agent_receipt')})
+                    print(json.dumps({'accepted':accepted,'rejected':rejected},ensure_ascii=False))
+                    return 2 if rejected else 0
                 for _ in range(max(1, min(args.steps, 10000))):
                     stage = pipeline.tick()
-                    print(json.dumps({'stage': stage}), flush=True)
-                    if stage == 'complete':
+                    waiting = pipeline.state.get('waiting_agent')
+                    print(json.dumps({'stage': stage, 'waiting_agent': waiting}), flush=True)
+                    if stage == 'complete' or waiting:
                         break
                     time.sleep(max(0, min(args.interval, 30)))
             except Exception as exc:

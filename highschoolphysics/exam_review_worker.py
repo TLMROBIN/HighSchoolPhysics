@@ -25,6 +25,10 @@ def validate_content(value):
 
 def generate(repo, cfg, source, actor, db_path):
     """Only the question, reviewed key and tags go to the model, never student data."""
+    from .providers import model_provider
+    cfg = model_provider(repo.conn, actor['school_id'], 'exam_review', config_id=cfg['id'])
+    if cfg is None:
+        raise LLMProviderError('model_purpose_denied', '大模型配置不允许生成讲评资料')
     fields = {key: CONTENT_FIELDS[key] for key in AI_FIELDS}
     prompt = (
         '你是中国高中物理教师。根据给定原题、已确认答案与原解析，整理科学严谨的讲评草稿。'

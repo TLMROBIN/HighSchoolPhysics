@@ -14,6 +14,7 @@ from .providers import ProviderSecretStore
 from .repository import PhysicsRepository, dumps, loads
 from .response_workflow import assessment, digest, identifier, timestamp, import_answers
 from .question_content import snapshot_content
+from .providers import model_provider
 
 
 def api(repo, user, action, payload):
@@ -55,9 +56,8 @@ def api(repo, user, action, payload):
         if old['payload_hash'] != fingerprint:
             raise StateConflict('同一上传标识内容不同，请重新选择文件')
         return dict(job_id=old['id'], status=old['status'], progress=job_progress(old), message='扫描任务已提交')
-    if not conn.execute("select 1 from provider_configs where school_id=? and provider_kind='llm' and enabled=1",
-                        (user['school_id'],)).fetchone():
-        raise InvalidRequest('请管理员先配置支持视觉的大模型')
+    if model_provider(conn, user['school_id'], 'answer_card_vision') is None:
+        raise InvalidRequest('当前大模型配置未授权答题卡识别，请使用外部识别结果导入')
     job_id = identifier('scan')
     conn.execute("""insert into response_scan_jobs(id,school_id,assessment_id,created_by,request_key,
                     payload_hash,status,files_json,created_at) values(?,?,?,?,?,?,'queued',?,?)""",
@@ -176,9 +176,9 @@ def run_once(db_path):
         if user['status'] != 'active':
             raise InvalidRequest('提交账号已停用')
         assessment(repo, user, job['assessment_id'])
-        provider = conn.execute("select * from provider_configs where school_id=? and provider_kind='llm' and enabled=1 order by updated_at desc limit 1", (job['school_id'],)).fetchone()
-        if not provider:
-            raise InvalidRequest('视觉模型尚未配置')
+        provider = model_provider(conn, job['school_id'], 'answer_card_vision')
+        if provider is None:
+            raise InvalidRequest('当前大模型配置未授权答题卡识别，请使用外部识别结果导入')
         secret = ProviderSecretStore.for_connection(conn).decrypt(provider['secret_ciphertext'])
         students = [dict(r) for r in conn.execute("""select u.id,u.display_name,u.student_no,c.name class_name
                      from assessment_participants p join users u on u.id=p.student_id

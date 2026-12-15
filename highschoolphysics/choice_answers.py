@@ -38,7 +38,11 @@ def prepare_answers(document, reviewed=False, choice_kind=None):
             part["grading_rule"] = None
             part["answer_state"] = "needs_review" if part.get("answer_md") else "missing"
             continue
+        old_rule = part.get("grading_rule") or {}
+        partial = old_rule.get("partial_points")
         part["grading_rule"] = {"type": part["kind"], "answer": answer, "match": "exact"}
+        if part["kind"] == "multiple_choice" and type(partial) is int and partial >= 0:
+            part["grading_rule"]["partial_points"] = partial
         if reviewed or part.get("answer_state") == "verified":
             part["answer_state"] = "verified"
         raw = part.get("answer_md", "")

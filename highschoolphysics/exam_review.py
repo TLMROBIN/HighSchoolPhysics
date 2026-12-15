@@ -64,9 +64,8 @@ def migrate(conn):
 
 
 def provider(conn, school_id):
-    row = conn.execute("""select * from provider_configs where school_id=? and provider_kind='llm' and enabled=1
-        order by updated_at desc,created_at desc,id limit 1""", (school_id,)).fetchone()
-    return dict(row) if row else None
+    from .providers import model_provider
+    return model_provider(conn, school_id, 'exam_review')
 
 
 def _settings(payload):

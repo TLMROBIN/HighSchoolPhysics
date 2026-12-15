@@ -1,63 +1,20 @@
-"""Adapter for the verified MinerU 3.4 pipeline output schema."""
+"""Adapter for the MinerU cloud API result format."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
-import time
 
 from ..document_models import validate_document_ir
 from ..document_store import DocumentStoreError
 from . import AdapterError
 
 
-SUPPORTED_MINERU_VERSION = "3.4.0"
 MAX_PDF_PAGES = 100
-
-
-def _run(command, timeout_seconds, env, cancel_event=None):
-    try:
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-        )
-        deadline = time.monotonic() + timeout_seconds
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.communicate()
-                raise AdapterError("cancelled", "PDF recognition was cancelled")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.communicate()
-                raise AdapterError("conversion_timeout", "PDF recognition exceeded the 20 minute time limit")
-            try:
-                output, _ = process.communicate(timeout=min(1, remaining))
-                break
-            except subprocess.TimeoutExpired:
-                continue
-    except OSError as exc:
-        raise AdapterError("dependency_missing", "MinerU could not be started") from exc
-    return process.returncode, output
 
 
 MISSING_FORMULA_LAYER_RE = re.compile(
@@ -102,9 +59,6 @@ def _normalize_mineru_markdown(markdown):
 
 
 def _select_method(source_path):
-    override = os.environ.get("HSP_MINERU_METHOD", "").strip().lower()
-    if override in ("auto", "ocr"):
-        return override
     pdftotext = shutil.which("pdftotext")
     if not pdftotext:
         return "ocr"
@@ -176,13 +130,6 @@ def _contains_math_markup(markdown):
     return bool(re.search(r"(?<!\\)(?:\$|\\\(|\\\[|\\begin\{(?:equation|align|gather)\})", markdown))
 
 
-def _mineru_config(env):
-    config = env.get("HSP_MINERU_TOOLS_CONFIG_JSON") or env.get("MINERU_TOOLS_CONFIG_JSON")
-    if not config or not Path(config).is_file():
-        raise AdapterError("model_unavailable", "MinerU requires a readable local model configuration")
-    return str(Path(config).resolve())
-
-
 def convert_pdf(
     source_path,
     store,
@@ -196,66 +143,34 @@ def convert_pdf(
     cancel_event=None,
     api_config=None,
 ):
+    if not api_config:
+        raise AdapterError("provider_not_ready", "MinerU API is not configured")
+    from .mineru_api import convert_pdf as convert_pdf_api
+
     source_path = Path(source_path).resolve()
     work_dir = Path(work_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    output_root = work_dir / "mineru-output"
-    output_root.mkdir(mode=0o700, exist_ok=True)
     input_path = work_dir / "source.pdf"
     if input_path != source_path:
         shutil.copyfile(source_path, input_path)
-    if api_config is not None:
-        from .mineru_api import convert_pdf as convert_pdf_api
-
-        api_config = dict(api_config)
-        api_config["data_id"] = "doc-" + source_sha256[:24] + "-" + str(api_config.get("task_id", ""))[-64:]
-        method = _select_method(input_path)
-        api_config["is_ocr"] = method == "ocr"
-        remote = convert_pdf_api(
-            input_path,
-            work_dir,
-            api_config,
-            timeout_seconds=timeout_seconds,
-            cancel_event=cancel_event,
-        )
-        base = remote["base"]
-        markdown_path = remote["markdown_path"]
-        middle_path = remote["middle_path"]
-        content_path = remote["content_path"]
-        method = "cloud-api-ocr" if api_config["is_ocr"] else "cloud-api-text"
-        expected_version = None
-        expected_backend = remote["backend"]
-        adapter_name = "mineru-cloud-api"
-        adapter_version = remote["version"]
-    else:
-        binary = os.environ.get("HSP_MINERU_BIN") or shutil.which("mineru")
-        if not binary:
-            raise AdapterError("dependency_missing", "MinerU is required for PDF conversion")
-        env = os.environ.copy()
-        env["MINERU_MODEL_SOURCE"] = env.get("MINERU_MODEL_SOURCE", "local")
-        env["MINERU_TOOLS_CONFIG_JSON"] = _mineru_config(env)
-        threads = env.get("HSP_MINERU_THREADS", "1")
-        if not threads.isdigit() or not (1 <= int(threads) <= 4):
-            raise AdapterError("invalid_configuration", "HSP_MINERU_THREADS must be between 1 and 4")
-        for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "MINERU_API_MAX_CONCURRENT_REQUESTS", "MINERU_PROCESSING_WINDOW_SIZE"):
-            env[key] = "2" if key == "MINERU_PROCESSING_WINDOW_SIZE" else threads
-        method = _select_method(input_path)
-        code, _log = _run(
-            [binary, "--path", str(input_path), "--output", str(output_root), "--backend", "pipeline", "--method", method, "--lang", "ch"],
-            timeout_seconds,
-            env,
-            cancel_event=cancel_event,
-        )
-        base = output_root / input_path.stem / "ocr"
-        markdown_path = base / (input_path.stem + ".md")
-        middle_path = base / (input_path.stem + "_middle.json")
-        content_path = base / (input_path.stem + "_content_list.json")
-        if code != 0 or not (markdown_path.is_file() and middle_path.is_file() and content_path.is_file()):
-            raise AdapterError("invalid_adapter_output", "MinerU did not produce the verified 3.4 output files")
-        expected_version = SUPPORTED_MINERU_VERSION
-        expected_backend = "pipeline"
-        adapter_name = "mineru-pipeline"
-        adapter_version = SUPPORTED_MINERU_VERSION
+    api_config = dict(api_config)
+    api_config["data_id"] = "doc-" + source_sha256[:24] + "-" + str(api_config.get("task_id", ""))[-64:]
+    api_config["is_ocr"] = _select_method(input_path) == "ocr"
+    remote = convert_pdf_api(
+        input_path,
+        work_dir,
+        api_config,
+        timeout_seconds=timeout_seconds,
+        cancel_event=cancel_event,
+    )
+    base = remote["base"]
+    markdown_path = remote["markdown_path"]
+    middle_path = remote["middle_path"]
+    content_path = remote["content_path"]
+    method = "cloud-api-ocr" if api_config["is_ocr"] else "cloud-api-text"
+    expected_backend = remote["backend"]
+    adapter_name = "mineru-cloud-api"
+    adapter_version = remote["version"]
     try:
         middle = json.loads(middle_path.read_text(encoding="utf-8"))
         content = json.loads(content_path.read_text(encoding="utf-8"))
@@ -263,8 +178,6 @@ def convert_pdf(
         raise AdapterError("invalid_adapter_output", "MinerU returned malformed output") from exc
     if not isinstance(middle, dict):
         raise AdapterError("invalid_adapter_output", "MinerU returned an invalid layout document")
-    if expected_version and (middle.get("_version_name") != expected_version or middle.get("_backend") != expected_backend):
-        raise AdapterError("invalid_adapter_output", "The installed MinerU version or backend differs from the verified adapter")
     pages_in = middle.get("pdf_info")
     if not isinstance(pages_in, list) or not pages_in or len(pages_in) > MAX_PDF_PAGES:
         raise AdapterError("invalid_adapter_output", "MinerU returned an invalid page list")
@@ -395,7 +308,7 @@ def convert_pdf(
         "backend": middle.get("_backend") or expected_backend,
         "method": method,
         "source_sha256": source_sha256,
-        "rendered_source_sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
+        "rendered_source_sha256": hashlib.sha256(source_path.read_bytes()).hexdigest(),
         "page_count": len(pages_in),
         "block_count": len(blocks),
         "formula_count": formula_count,

@@ -46,6 +46,8 @@ VERIFY_TARGET=local bash scripts/hsp_release_check.sh
 
 ## 外部 AI Agent 批量试题录入
 
+日常训练默认使用 [日常训练快速入口](docs/automation/daily-training.md)，用户只需提供文件夹、班级和日期。快捷入口遇到缺口时汇总待复核项并继续独立范围。正式题库录入或明确要求严格审核时使用下述流程。
+
 用户已明确采用“提供文件夹和范围，由外部 AI Agent 代办”的工作方式，不要求新增系统内批量导入页面。涉及整卷批量入库、解析纠错、答案核对和标签采纳时，先读 `docs/automation/external-agent-ingestion.md`，再按现有持久流水线执行。
 
 - 用户负责提供原卷/答案、范围与目标；Agent 负责配对、创建逐卷任务、纠错、抽查、恢复和汇总，不要求用户执行 CLI 或编辑状态文件。

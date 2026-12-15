@@ -91,44 +91,10 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(result["items"][0]["stem"], "MarkItDown 解析出的题干")
         self.assertEqual(result["items"][0]["answer"]["answer"], "B")
 
-    def test_mineru_local_adapter_normalizes_injected_json_items(self):
-        result = run_parser(
-            parser_mode="mineru_local",
-            source_text="placeholder",
-            parser_version="test-v2",
-            config={"file_name": "sample.pdf"},
-            adapter_runner=lambda mode, source_text, config: {
-                "parser_name": "mineru_local",
-                "parser_version": "mineru-test",
-                "items": [
-                    {
-                        "item_index": 1,
-                        "page_number": 3,
-                        "question_number": "12",
-                        "stem": "MinerU 结构化题干",
-                        "answer": {"type": "short_answer", "answer": "动量守恒"},
-                        "confidence": 0.86,
-                        "coordinates": {"page": 3, "bbox": [10, 20, 80, 120]},
-                    }
-                ],
-            },
-            fallback_policy="fail_closed",
-        )
-
-        self.assertEqual(result["parser_name"], "mineru_local")
-        self.assertEqual(result["items"][0]["page_number"], 3)
-        self.assertEqual(result["items"][0]["coordinates"]["bbox"], [10, 20, 80, 120])
-        self.assertEqual(result["items"][0]["review_status"], "ready")
-
-    def test_mineru_api_requires_endpoint_without_injected_client(self):
-        with self.assertRaisesRegex(ParseAdapterError, "MinerU API endpoint"):
-            run_parser(
-                parser_mode="mineru_api",
-                source_text="1. 测试\n答案：A",
-                parser_version="test-v2",
-                config={},
-                fallback_policy="fail_closed",
-            )
+    def test_legacy_mineru_text_modes_require_an_original_file(self):
+        for mode in ("mineru_local", "mineru_api"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ParseAdapterError, "上传 PDF 或旧 DOC 原件"):
+                run_parser(mode, "1. A fixture", fallback_policy="deterministic_text")
 
 
 if __name__ == "__main__":

@@ -215,8 +215,9 @@ def render_markdown(markdown, asset_url=None):
     return rendered
 
 
-def render_question(document, asset_url=None, include_solution=False, child_key=None, include_options=True, compact_layout=False):
+def render_question(document, asset_url=None, include_solution=False, child_key=None, include_options=True, compact_layout=False, *, report_buttons=None):
     """Render one full question or a child with shared parent conditions."""
+    report_buttons = report_buttons or {}
     title = html.escape(str(document.get("number", "")))
     parts = ['<article class="question-content%s" data-question-number="%s">' % (' question-structured' if document.get('children') or document.get('kind') in ('experiment','fill','structured','short_answer') else '', title)]
     stem_html = render_markdown(document.get("stem_md", ""), asset_url)
@@ -288,8 +289,11 @@ def render_question(document, asset_url=None, include_solution=False, child_key=
                         )
                     )
                 parts.append("</ol>")
+            parts.append(report_buttons.get(child["key"], ""))
             parts.append("</li>")
         parts.append("</ol>")
+    else:
+        parts.append(report_buttons.get("", ""))
 
     if figures and compact_layout:
         parts.append('</div><aside class="choice-figures%s">%s</aside></div>' % (multi_figures_class, ''.join(figures)))

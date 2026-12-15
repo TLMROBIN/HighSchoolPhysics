@@ -668,7 +668,7 @@ def api(repo,user,action,p,base_path=""):
         return graph_api(repo,user,action,p)
     if action.startswith('diagnosis-'):
         from .diagnosis import api as diagnosis_api
-        return diagnosis_api(repo,user,action,p)
+        return diagnosis_api(repo,user,action,p,include_report_buttons=True)
     if action in ('student-preferences','bank-start','bank-solution','bank-submit','bank-add-wrong','personal-solution','personal-submit','group-solution','group-submit','wrong-mastered','wrong-unmaster','wrong-delete','wrong-restore','wrong-causes','weak-knowledge','daily-similar','daily-more'):
         from .student_learning import api as student_api
         return student_api(repo,user,action,p,base_path)

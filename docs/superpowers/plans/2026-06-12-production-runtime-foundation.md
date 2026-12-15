@@ -1,5 +1,7 @@
 # Production Runtime Foundation Implementation Plan
 
+> 本文保留原阶段记录。当前 MinerU 安装、配置和运行方式以 [整卷导入与 MinerU API](../../../README.md#整卷导入与-mineru-api) 为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build the production readiness foundation for dependency extras, schema v7 capability records, runtime checks, and the admin health surface.
