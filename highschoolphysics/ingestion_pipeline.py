@@ -9,7 +9,6 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
-import fcntl
 import hashlib
 import io
 import posixpath
@@ -20,13 +19,14 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zipfile
-from contextlib import contextmanager
 
 from . import document_ingestion as ingestion, question_bank
+from .batch_files import Halt, atomic_json, digest_file, locked
 from .db import connect
 from .document_models import canonical_sha256, validate_question_document, ASSET_URI_RE
 from .repository import PhysicsRepository
@@ -39,44 +39,6 @@ STAGES = ('upload_paper', 'wait_paper', 'review_paper', 'confirm_paper',
           'watchdog_content', 'publish', 'generate_tags', 'watchdog_tags', 'adopt_tags', 'verify', 'complete')
 W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 ROLE_RE = re.compile(r'[（(](原卷版|空白卷|解析版|解析卷)[）)]')
-
-
-class Halt(RuntimeError):
-    pass
-
-
-def atomic_json(path, value, exclusive=False):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.pipeline-')
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if exclusive:
-            try:
-                os.link(name, path)
-            except FileExistsError:
-                pass
-        else:
-            os.replace(name, path)
-        directory = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
-
-
-def digest_file(path):
-    h = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024*1024), b''):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def paper_content_sha256(document):
@@ -310,18 +272,6 @@ def sample_ids(items, seed, rate=0.2):
     ranked = sorted(items, key=lambda i: hashlib.sha256((seed+i['id']).encode()).hexdigest())
     chosen.update(i['id'] for i in ranked[:max(1, math.ceil(len(items)*rate))])
     return [i['id'] for i in items if i['id'] in chosen]
-
-
-@contextmanager
-def locked(directory):
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (directory/'runner.lock').open('a') as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise Halt('runner_already_active') from exc
-        yield
 
 
 class Pipeline:
@@ -1605,9 +1555,14 @@ def monitor(directory, stale_seconds=600):
     return {'stage': state['stage'], 'stopped': stopped, 'reason': reason}
 
 
-def main():
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == 'daily-training':
+        from .daily_training import main as daily_training
+        return daily_training(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
+    sub.add_parser('daily-training', help='默认日常训练：目录配对、按题批改和未发布作答导入')
     p = sub.add_parser('inventory'); p.add_argument('roots', nargs='+'); p.add_argument('--output', required=True)
     p = sub.add_parser('create'); p.add_argument('--manifest', required=True); p.add_argument('--index', type=int, required=True)
     p.add_argument('--db', required=True); p.add_argument('--actor', required=True); p.add_argument('--run', required=True); p.add_argument('--review-provider-id'); p.add_argument('--vision-provider-id')
@@ -1622,7 +1577,7 @@ def main():
     p = sub.add_parser('agent-answer-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-answer-correction'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-tag-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.command == 'inventory':
             result = inventory(args.roots); atomic_json(args.output, result)

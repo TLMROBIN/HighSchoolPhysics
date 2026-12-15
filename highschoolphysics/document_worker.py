@@ -63,14 +63,16 @@ def _later(seconds):
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def recover_expired_tasks(db_path=DEFAULT_DB_PATH):
+def recover_expired_tasks(db_path=DEFAULT_DB_PATH, *, task_id=None):
     conn = connect(db_path)
     try:
         now = _now()
         conn.execute("begin immediate")
         rows = conn.execute(
-            "select id,attempts,generation,lease_token,import_batch_id from document_parse_tasks where status='running' and input_document_id is not null and coalesce(lease_until,'')<?",
-            (now,),
+            """select id,attempts,generation,lease_token,import_batch_id from document_parse_tasks
+               where status='running' and input_document_id is not null and coalesce(lease_until,'')<?
+                 and (? is null or id=?)""",
+            (now, task_id, task_id),
         ).fetchall()
         if not rows:
             conn.rollback()
@@ -100,7 +102,7 @@ def recover_expired_tasks(db_path=DEFAULT_DB_PATH):
         conn.close()
 
 
-def claim_next_task(db_path=DEFAULT_DB_PATH):
+def claim_next_task(db_path=DEFAULT_DB_PATH, *, task_id=None):
     conn = connect(db_path)
     try:
         conn.execute("begin immediate")
@@ -114,8 +116,9 @@ def claim_next_task(db_path=DEFAULT_DB_PATH):
             """select id,school_id,input_document_id,original_paper_id,import_batch_id,created_by,generation,attempts,parser_mode
                from document_parse_tasks where status='queued' and input_document_id is not null
                  and coalesce(cancel_requested,0)=0 and coalesce(available_at,'')<=?
+                 and (? is null or id=?)
                order by created_at,id limit 1""",
-            (_now(),),
+            (_now(), task_id, task_id),
         ).fetchone()
         if row is None:
             conn.rollback()

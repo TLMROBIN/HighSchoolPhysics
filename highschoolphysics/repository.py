@@ -403,11 +403,11 @@ class PhysicsRepository:
             ).fetchall()
         )
 
-    def assemble_paper(self, actor_id, title, source, question_items):
+    def assemble_paper(self, actor_id, title, source, question_items, *, paper_id=None):
         actor = self._require_question_bank_actor(actor_id)
         if not question_items:
             raise ValueError("Paper requires at least one question")
-        paper_id = "paper-" + uuid.uuid4().hex[:12]
+        paper_id = paper_id or "paper-" + uuid.uuid4().hex[:12]
         self.conn.execute(
             """
             insert into papers(id, school_id, title, source, status)
@@ -492,6 +492,8 @@ class PhysicsRepository:
         scheduled_at,
         class_ids=None,
         whole_grade=False,
+        *,
+        assessment_id=None,
     ):
         actor = (self._require_question_bank_actor(actor_id) if class_ids is not None
                  else self._require_assessment_class_actor(actor_id, class_id))
@@ -524,7 +526,7 @@ class PhysicsRepository:
         ).fetchall()
         if not rows:
             raise ValueError("Paper has no questions")
-        assessment_id = "assess-" + uuid.uuid4().hex[:12]
+        assessment_id = assessment_id or "assess-" + uuid.uuid4().hex[:12]
         ontology_id = self.first_active_ontology_id()
         mastery_version_id = self.first_mastery_inference_version_id()
         snapshots = []
