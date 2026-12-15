@@ -52,3 +52,7 @@ VERIFY_TARGET=local bash scripts/hsp_release_check.sh
 - 完整批次指令覆盖其范围内正常步骤，不逐步重复索要确认；事实不明的题文、答案及图片归属保留待核对，不猜测放行。
 - 从任务清单和逐卷状态恢复现场，不依赖长对话记忆，不用新增网页入口作为完成前提。
 - 当前接入使用受控后台 CLI 与现有身份/权限。现有标签 Agent token 不能冒充上传、改题或答案纠错权限。
+
+## 个性化错题资料导出记录
+
+制作个人错题重做资料前，先读 `docs/automation/personalized-wrong-book-exports.md`，检查 `data/wrong-book-export-history/`。用户可选择排除每名学生以前导出过的题；只有明确选择排除时才过滤，且在应用数量上限之前过滤。最终PDF验证后登记实际收录题目，不能将“已导出”当作“已完成”或“已掌握”。逐人明细保存在私有数据目录，不提交 Git。
