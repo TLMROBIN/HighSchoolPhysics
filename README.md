@@ -53,7 +53,7 @@ python3.10 -m pip install -e ".[production]"
 python3.10 -m playwright install chromium
 ```
 
-完整生产解析能力建议使用 Python 3.10-3.13：MarkItDown 新版和 MinerU 生产包要求 Python 3.10+。在 Python 3.9 环境中，核心应用和测试仍可运行，但运行时检查会把 MarkItDown/MinerU 标记为 degraded，而不是误报 ready。
+完整生产解析能力建议使用 Python 3.10–3.13。新版 MarkItDown 要求 Python 3.10+；MinerU 通过 `requests` 调用官方 API。
 
 也可以按能力拆开安装：
 
@@ -70,12 +70,12 @@ python3.10 -m pip install -e ".[sso,providers]"
 python3 -m highschoolphysics.runtime_check --json
 ```
 
-管理员页面的“生产化就绪度”会显示 PaddleOCR、MarkItDown、MinerU、PDF、OIDC SSO 和密钥加密能力的当前状态。缺少模型、命令、凭据或浏览器二进制时，系统会明确显示为未就绪，而不是把配置预留误报为可用。
+管理员页面的“生产化就绪度”会显示 PaddleOCR、MarkItDown、MinerU API、PDF、OIDC SSO 和密钥加密能力的当前状态。缺少依赖、凭据或浏览器二进制时，检查结果会标明原因。
 
 生产运营相关界面已经接入后台能力：
 
 - Provider 运营：管理员可保存 LLM 与 MinerU API 配置，secret 使用 Fernet 加密保存，只显示掩码；系统记录每日调用、月预算、单次预算和 provider usage ledger。
-- 原卷解析：`markitdown`、`mineru_local`、`mineru_api` 均有真实适配器边界；MinerU API 会从加密 Provider 配置注入 endpoint/token，并把解析调用写入用量台账。
+- 整卷解析：PDF 和旧 DOC 走 MinerU 官方 API，DOCX 由本机读取正文。配置、历史任务和故障处理见[整卷导入与 MinerU API](#整卷导入与-mineru-api)。
 - PaddleOCR：本地适配器会归一化识别文本、置信度和 bbox，并复用答题卡 scan batch 与低置信复核流程。
 - PDF 生成：错题本 HTML 可通过 Playwright PDF 服务生成 artifact，`export_tasks` 与 `generated_export_files` 会保存状态、文件、大小、引擎版本和失败原因。
 - OIDC SSO：管理员可保存 OIDC 配置；登录启动会生成 state、nonce 与 PKCE code challenge；回调会一次性消费 state，并按 existing-user-only 策略绑定本地账号。
@@ -122,7 +122,16 @@ python3 -m highschoolphysics.server --host 127.0.0.1 --port 8765 --db data/schoo
 
 教师和管理员可以在教师端“真实题库”工作台中新增题目、创建原卷解析任务、执行解析、复核拆出的题目，并把解析项保存为正式题库记录。题目记录会保留原始来源信息，包括原卷、页码、题号、来源学校或出版方、考试类型、导入批次、解析任务和解析置信度。
 
-内置 `deterministic_text` 解析器支持按题号拆分纯文本题目，并把选项、答案、解析置信度和警告统一保存为 parsed item。`markitdown`、`mineru_local`、`mineru_api` 是可配置的外部适配模式；默认策略为 fail closed，缺少命令或适配失败时会记录失败原因。只有显式配置 `fallback_policy=deterministic_text` 时才回退到内置解析器。
+内置 `deterministic_text` 解析器支持按题号拆分纯文本题目，并保存选项、答案、置信度和警告。纯文本入口也支持 MarkItDown，并可显式配置 `fallback_policy=deterministic_text`。历史纯文本 MinerU 结果可继续查看。需要重新识别时，从整卷入口上传 PDF 或旧 DOC 原件。
+
+### 整卷导入与 MinerU API
+
+- 在管理员设置的「MinerU 文档解析 API」中保存并启用官方 Token，选择 `vlm` 或 `pipeline`，填写所需的每日文件上限。Python 环境使用 `.[parsing]` 或 `.[production]` 中的 `requests`。部署模板无需 MinerU CLI、独立解析服务、模型权重或模型环境变量。
+- 教师上传、答案与解析附件、日常训练与批量导入共用同一转换路径。PDF 原件或旧 DOC 经 LibreOffice 转成的 PDF 会发送到官方 API。仅提交获准发送的文件。DOCX 由原生适配器读取，答题卡仍由自己的扫描处理流程转图。
+- 缺配置、凭据被拒、网络不可达、超时或额度不足时，任务会显示原因。修正问题后可重试同一任务，保留原件和上传回执。若请求已被云端接收但响应丢失，重新提交可能产生额外云端用量。
+- 历史转换与来源信息保留。历史本地 PDF 或旧 DOC 若没有保存转换结果，会提示在复核页明确同意云端处理后重试。已保存的历史结果继续使用原转换记录。
+- `python3 -m highschoolphysics.runtime_check --capability mineru-api --db data/school.sqlite3` 读取依赖和已保存的配置状态。实际云端解析以合成 PDF 完成上传、轮询与结果读取为准。
+- 本变更无需数据迁移。若需回退代码，可在功能分支撤销对应提交。历史记录保留，回退前应核对待运行任务和云端配置。
 
 整卷 DOCX 导入会调用 MarkItDown 生成可编辑文本，再与 OOXML 原生段落、公式和图片锚点对齐；转换清单会记录 MarkItDown 版本、匹配块数和未对齐事项。DOCX 的图文结构、公式和来源定位继续由原生解析结果补全。发布后的题目在学校已启用 OpenAI-compatible LLM Provider 时进入持久化后台队列，模型按知识点、能力、核心素养三个标签族输出候选，并仅将置信度达到阈值且属于当前启用标签体系的结果自动应用；网络/模型失败会重试并记录状态。未配置 LLM Provider 时，规则候选只供人工参考，不会被伪装成模型标签或自动写入。
 
@@ -192,7 +201,7 @@ PaddleOCR 在当前阶段体现为可导入的 OCR payload、scan batch 和低�
 
 ## 当前边界
 
-生产化接口已经进入可安装、可配置、可测试、可审计的状态，但重型能力仍按 extras 与显式运行时检查启用。没有安装 PaddleOCR、MinerU、Playwright 浏览器或 Authlib 时，相关能力会显示缺依赖或未配置，不会静默假装可用。真实远程 LLM/MinerU 费用、学校 IdP 联调和 Playwright 浏览器安装仍需要部署现场提供凭据、额度和二进制环境。
+生产化接口已经进入可安装、可配置、可测试、可审计的状态，但重型能力仍按 extras 与显式运行时检查启用。没有安装 PaddleOCR、Playwright 浏览器或 Authlib 时，相关能力会显示缺依赖或未配置，不会静默假装可用。真实远程 LLM/MinerU 费用、学校 IdP 联调和 Playwright 浏览器安装仍需要部署现场提供凭据、额度和二进制环境。
 
 ### 填空数值与单位规则（U4a）
 

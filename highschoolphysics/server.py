@@ -2162,7 +2162,7 @@ def render_teacher_app(user, dashboard):
           <h3>原卷解析</h3>
           <label>原卷标题<input name="paper_title" value="新导入原卷" required></label>
           <label>文件名<input name="document_name" value="sample.txt" required></label>
-          <label>解析模式<select name="parser_mode"><option value="deterministic_text">内置文本解析</option><option value="markitdown">MarkItDown</option><option value="mineru_local">MinerU 本地</option><option value="mineru_api">MinerU API</option></select></label>
+          <label>解析模式<select name="parser_mode"><option value="deterministic_text">内置文本解析</option><option value="markitdown">MarkItDown</option></select></label>
           <label>来源学校<input name="source_school" value="校内命题"></label>
           <label>发布方<input name="source_publisher" value="高二物理备课组"></label>
           <label>考试类型<input name="exam_type" value="weekly_quiz"></label>
@@ -5218,7 +5218,10 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 elif operation == "delete":
                     result = document_ingestion.delete_task(conn, user, task_id, root)
                 elif operation == "retry":
-                    result = document_ingestion.retry_task(conn, user, task_id, payload.get("request_key"))
+                    result = document_ingestion.retry_task(
+                        conn, user, task_id, payload.get("request_key"),
+                        allow_cloud=payload.get("allow_cloud") is True,
+                    )
                 elif operation == "reorder":
                     from .document_restructure import reorder_candidates
                     result = reorder_candidates(conn, user, task_id, payload)

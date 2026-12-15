@@ -73,12 +73,9 @@ class Batch:
         self.id = old["id"]
 
     def upload(self, path, sha, title, role, version, original=None):
-        # DOCX uses the native adapter. Every format requiring MinerU uses the
-        # configured cloud provider and the document worker's fail-closed policy.
-        parser_mode = "mineru_local" if path.suffix.lower() == ".docx" else "mineru_api"
         metadata = dict(name=path.name, size=path.stat().st_size, sha256=sha, title=title,
                         role=role, request_key=key("daily-doc", path.name, sha, title, role, version, original),
-                        import_mode="questions", tagging_policy="question_bank", parser_mode=parser_mode)
+                        import_mode="questions", tagging_policy="question_bank")
         if original:
             metadata["original_paper_id"] = original
         upload = documents.create_upload(self.conn, self.actor, metadata, self.db)

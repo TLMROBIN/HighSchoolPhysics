@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
-from tests.http_support import LivePhysicsServer
+from tests.http_support import LivePhysicsServer, configure_test_mineru
 from highschoolphysics import learning, question_bank, document_ingestion
 from highschoolphysics.db import connect, initialize_database
 from highschoolphysics.repository import PhysicsRepository
@@ -43,6 +43,7 @@ class QuestionBankTests(unittest.TestCase):
         return {'question_id':qid,'question_version':self.repo.get_question(qid)['version'],'expected_revision':question_bank.tag_revision(self.conn,qid),**{kind:[tags[0]['id']] for kind,tags in question_bank.taxonomy(self.repo,self.user).items()}}
 
     def import_batch(self,mode='paper',bank_type=None):
+        configure_test_mineru(self.conn)
         source=b'%PDF-1.7\nbank test fixture\n';digest=hashlib.sha256(source).hexdigest()
         _,data=self.post('/api/documents/uploads',{'name':'bank.pdf','size':len(source),'sha256':digest,'role':'paper','import_mode':mode,'tagging_policy':'question_bank','title':'整卷验证','request_key':'bank-upload-'+mode})
         upload=data['result']

@@ -1838,7 +1838,7 @@ def seed_demo_data(conn):
         """,
         [
             ("parse-word-sample", school_id, "牛顿运动定律周测.docx", "Microsoft MarkItDown", "reserved", "completed", _json({"questions_detected": 3}), ""),
-            ("parse-pdf-sample", school_id, "牛顿运动定律周测.pdf", "MinerU API", "reserved", "queued_for_local_fallback", _json({}), "API额度不足，进入本地队列"),
+            ("parse-pdf-sample", school_id, "牛顿运动定律周测.pdf", "MinerU API", "reserved", "failed", _json({}), "API额度不足，请在额度恢复后重试"),
         ],
     )
     conn.execute(

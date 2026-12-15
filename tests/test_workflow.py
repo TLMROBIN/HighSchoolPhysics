@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from highschoolphysics.auth import AuthService
 from highschoolphysics.db import connect, initialize_database, seed_demo_data
-from highschoolphysics.errors import PermissionDenied, StateConflict
+from highschoolphysics.errors import DomainError, PermissionDenied, StateConflict
 from highschoolphysics.exporting import build_wrong_book_html
 from highschoolphysics.repository import PhysicsRepository
 from tests.http_support import seed_other_class
@@ -1547,65 +1547,23 @@ class WorkflowTests(unittest.TestCase):
                 secret="sk-teacher",
             )
 
-    def test_mineru_api_parse_task_uses_encrypted_provider_credentials_and_records_usage(self):
-        self.repo.save_provider_config(
-            actor_id="user-admin",
-            provider_kind="mineru_api",
-            provider_name="MinerU API",
-            model_name="pipeline",
-            secret="mineru-secret",
-            api_endpoint="https://mineru.example.test/parse",
-            enabled=True,
-            daily_call_limit=10,
-            monthly_budget_cents=100,
-            input_cost_per_1k_cents=1,
-            output_cost_per_1k_cents=2,
+    def test_legacy_mineru_text_result_remains_readable(self):
+        actor_id = self.teacher.user["id"]
+        for mode in ("mineru_local", "mineru_api"):
+            with self.assertRaisesRegex(DomainError, "上传 PDF 或旧 DOC 原件"):
+                self.repo.create_parse_task(actor_id, "历史任务", "sample.pdf", "", parser_mode=mode)
+        task = self.repo.create_parse_task(actor_id, "历史任务", "sample.pdf", "1. 原题保留历史来源。")
+        parsed = self.repo.run_parse_task(actor_id, task["id"])
+        self.conn.execute(
+            "update document_parse_tasks set parser_mode='mineru_local' where id=?", (task["id"],)
         )
-        task = self.repo.create_parse_task(
-            actor_id=self.teacher.user["id"],
-            paper_title="MinerU API 原卷",
-            document_name="mineru.pdf",
-            source_text="1. API 解析题干\n答案：A",
-            parser_mode="mineru_api",
+        self.conn.execute(
+            "update parsed_question_items set parser_name='mineru_local' where parse_task_id=?", (task["id"],)
         )
-        captured = {}
-
-        def fake_run_parser(parser_mode, source_text, parser_version, config, fallback_policy):
-            captured.update(config)
-            return {
-                "parser_name": "mineru_api",
-                "parser_version": "mineru-api-test",
-                "items": [
-                    {
-                        "item_index": 1,
-                        "question_number": "1",
-                        "stem": "API 解析题干",
-                        "answer": {"type": "short_answer", "answer": "A"},
-                        "confidence": 0.9,
-                    }
-                ],
-            }
-
-        with patch("highschoolphysics.repository.run_parser", side_effect=fake_run_parser):
-            result = self.repo.run_parse_task(
-                actor_id=self.teacher.user["id"],
-                task_id=task["id"],
-            )
-
-        self.assertEqual(result["status"], "parsed")
-        self.assertEqual(captured["api_endpoint"], "https://mineru.example.test/parse")
-        self.assertEqual(captured["api_token"], "mineru-secret")
-        usage = self.conn.execute(
-            """
-            select *
-            from provider_usage_events
-            where request_type = 'document_parse'
-              and provider_kind = 'mineru_api'
-            """
-        ).fetchone()
-        self.assertIsNotNone(usage)
-        self.assertEqual(usage["outcome"], "success")
-        self.assertNotIn("mineru-secret", usage["detail_json"])
+        self.conn.commit()
+        historical = self.repo.run_parse_task(actor_id, task["id"])
+        self.assertEqual(historical["items"][0]["id"], parsed["items"][0]["id"])
+        self.assertEqual(historical["items"][0]["parser_name"], "mineru_local")
 
     def test_teacher_imports_paddleocr_scan_payload_into_review_flow(self):
         batch = self.repo.import_paddleocr_scan(

@@ -12,6 +12,20 @@ from highschoolphysics.taxonomy import DEFAULT_ONTOLOGY_ID
 from highschoolphysics.server import PhysicsHandler
 
 
+def configure_test_mineru(conn, *, model_name="vlm"):
+    from highschoolphysics.repository import PhysicsRepository
+
+    return PhysicsRepository(conn).save_provider_config(
+        actor_id="user-admin",
+        provider_kind="mineru_api",
+        provider_name="Synthetic document tests",
+        model_name=model_name,
+        api_endpoint="https://mineru.net",
+        secret="test-only-mineru-token",
+        enabled=True,
+    )
+
+
 class LivePhysicsServer:
     def __init__(self, db_path, demo_mode=True, seed=True):
         self.db_path = Path(db_path)

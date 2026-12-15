@@ -14,6 +14,7 @@ from highschoolphysics import ingestion_pipeline as workflow
 from highschoolphysics import document_worker, document_ingestion, question_bank
 from highschoolphysics.db import connect, initialize_database, seed_demo_data
 from highschoolphysics.repository import PhysicsRepository
+from tests.http_support import configure_test_mineru
 
 
 def good_review(repo, actor, purpose, packet, provider_id=None):
@@ -27,6 +28,8 @@ def good_review(repo, actor, purpose, packet, provider_id=None):
 
 
 def converter(source_path, original_name, store, school_id, document_id, conversion_id, work_dir, **kwargs):
+    if not kwargs.get('api_config', {}).get('api_token'):
+        raise AssertionError('The PDF pipeline must provide cloud configuration')
     answer = 'answers' in original_name
     texts = ['1. 【答案】A\n【解析】牛顿第二定律。', '2. 【答案】A\n【解析】加速度增大。'] if answer else [
         '1. 根据牛顿第二定律，小车所受合力增大，则加速度如何变化？\nA. 增大\nB. 不变\nC. 减小\nD. 无法判断',
@@ -46,6 +49,7 @@ class PipelineTests(unittest.TestCase):
         self.root = Path(self.tmp.name); self.db = self.root/'app.sqlite3'; self.run = self.root/'run'
         c = connect(self.db); initialize_database(c); seed_demo_data(c)
         self.actor = 'user-teacher-li'
+        configure_test_mineru(c)
         self.initial_count = c.execute('select count(*) from questions').fetchone()[0]
         self.initial_papers = c.execute('select count(*) from papers').fetchone()[0]
         self.knowledge = c.execute("select id from knowledge_nodes where enabled=1 limit 1").fetchone()[0]
