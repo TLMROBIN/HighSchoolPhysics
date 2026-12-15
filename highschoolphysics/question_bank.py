@@ -571,6 +571,7 @@ def page(user):
     from .teacher_workspace import navigation
     return '''<section class="panel learning question-bank-page" data-question-bank>
       <h1>题库管理</h1>''' + navigation('bank') + '''
+      <p><a href="/question-bank/reports">学生题目报错</a></p>
       <p class="section-intro">按导入批次管理题目，生成或调整标签，再选整卷或选题创建考试。</p>
       <div class="bank-layout"><aside class="bank-sidebar" aria-label="按标签筛选"><h2>标签筛选</h2><button type="button" data-bank-tag-clear>全部标签</button><p data-bank-tag-current>未限定标签</p><p>选择上级包含下级标签；匹配任一小问时保留完整大题。</p><div data-bank-tag-tree></div></aside><div class="bank-main">
       <div class="bank-filters"><label>导入批次<select data-bank-batch><option value="">全部批次与手工录题</option></select></label><label>试卷<select data-bank-paper><option value="">全部题目</option></select></label><label>题型<select data-bank-type><option value="">全部题型</option><option value="single_choice">单选题</option><option value="multiple_choice">多选题</option><option value="experiment">实验题</option><option value="solution">解答题</option><option value="fill">填空题</option><option value="unknown">待确认</option></select></label><label>每页<select data-bank-size><option value="10">10 道题</option><option value="20" selected>20 道题</option><option value="50">50 道题</option></select></label><label>题目搜索<input type="search" data-bank-search placeholder="题干或原题号"></label><button type="button" data-bank-filter>筛选</button></div>

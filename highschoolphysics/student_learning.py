@@ -10,7 +10,7 @@ from urllib.parse import quote, urlencode
 
 from .errors import InvalidRequest, PermissionDenied, ResourceNotFound, StateConflict
 from .repository import loads, dumps
-from . import learning, question_bank
+from . import learning, question_bank, question_reports
 from .question_difficulty import statistics, badge
 from .question_rendering import render_question, render_markdown
 from .question_content import render_snapshot_solution, snapshot_content, snapshot_contents_bulk
@@ -173,10 +173,34 @@ def frozen_question(repo, user, qid):
                 tags_json=dumps(repo.tags_for_question(qid)), question_type=unit.get('kind', q['question_type']))
 
 
-def trial_render(trial, base_path='', solution=False, options=True, whole_group=False):
+def _trial_report_buttons(c, user, trial, document, source, whole_group):
+    child = trial['child_key'] or ''
+    revision = trial['revision_id'] or ''
+    children = {part['key']: part.get('label', part['key']) for part in document.get('children', [])}
+    units = {child: (trial['question_id'], trial['question_version'])}
+    if whole_group and children and revision:
+        for row in question_reports.revision_units(c, user['school_id'], revision):
+            if row['child_key'] in children and row['child_key'] != child:
+                units[row['child_key']] = (row['question_id'], None)
+    return {
+        key: question_reports.button(
+            c, user, source, qid, version, revision=revision, child=key,
+            label=children.get(key, ''), context=trial['id'],
+        )
+        for key, (qid, version) in units.items()
+    }
+
+
+def trial_render(trial, base_path='', solution=False, options=True, whole_group=False, *, report_view=None):
     url = lambda aid: base_path + '/api/student-question-assets/' + quote(aid) + '?trial_id=' + quote(trial['id'])
-    return render_question(loads(trial['document_json'], {}), asset_url=url, include_solution=solution,
-                           child_key=None if whole_group else trial['child_key'] or None, include_options=options, compact_layout=True)
+    document = loads(trial['document_json'], {})
+    reports = {}
+    if report_view:
+        c, user, source = report_view
+        reports = _trial_report_buttons(c, user, trial, document, source, whole_group)
+    return render_question(document, asset_url=url, include_solution=solution,
+                           child_key=None if whole_group else trial['child_key'] or None,
+                           include_options=options, compact_layout=True, report_buttons=reports)
 
 
 def trial_solution_payload(trial, base_path=''):
@@ -895,8 +919,8 @@ def wrong_render(c,w,user,base_path,*,difficulty_stats=None):
     from .learning_views import question_fragment
     if w['personal']:
         t=dict(w,id=w['trial_id'])
-        return trial_render(t,base_path,whole_group=True)
-    return question_fragment(c,w['snapshot'],user,base_path,whole_group=True,difficulty_stats=difficulty_stats,content=w.get('_content'))
+        return trial_render(t,base_path,whole_group=True,report_view=(c,user,'personal_wrong'))
+    return question_fragment(c,w['snapshot'],user,base_path,whole_group=True,difficulty_stats=difficulty_stats,content=w.get('_content'),report_source='exam_wrong',report_context=w['id'])
 
 
 def tag_links(tags, *, active=None):
@@ -935,7 +959,7 @@ def practice(repo,user,w,base_path,next_url,group=None,catalog_items=None):
         if w['child_key']: unit=next(child for child in unit['children'] if child['key']==w['child_key'])
         url=lambda aid:base_path+'/api/student-question-assets/'+quote(aid)+'?trial_id='+quote(w['id'])
         options=[dict(key=o['key'],html=render_markdown(o['markdown'],url)) for o in unit.get('options',[])]
-        stem=trial_render(w,base_path,options=kind not in CHOICE)
+        stem=trial_render(w,base_path,options=kind not in CHOICE,report_view=(c,user,'trial'))
         action='bank-submit';identifier=hidden('trial_id',w['id']);solution='bank-solution';sid=w['id'];number='题库试做'
     else:
         kind=w['kind'];action='personal-submit' if personal else 'submit';identifier=hidden('wrong_id',w['id'])+hidden('unified','1')
@@ -943,12 +967,12 @@ def practice(repo,user,w,base_path,next_url,group=None,catalog_items=None):
         count=c.execute('select count(*) from '+('student_personal_redos where wrong_id=?' if personal else 'redo_attempts a join wrong_questions w on w.id=a.wrong_question_id where a.student_id=? and w.question_id=?'),(w['id'],) if personal else (user['id'],w['question_id'])).fetchone()[0]
         number='第 %s 次重做'%(count+1)
         if personal:
-            t=dict(w,id=w['trial_id']);stem=trial_render(t,base_path,options=kind not in CHOICE)
+            t=dict(w,id=w['trial_id']);stem=trial_render(t,base_path,options=kind not in CHOICE,report_view=(c,user,'personal_wrong'))
             document=loads(w['document_json'],{});unit=next((part for part in document.get('children',[]) if part['key']==w['child_key']),document)
             url=lambda aid:base_path+'/api/student-question-assets/'+quote(aid)+'?trial_id='+quote(w['trial_id'])
             options=[dict(key=o['key'],html=render_markdown(o['markdown'],url)) for o in unit.get('options',[])]
         else:
-            s=w['snapshot'];stem=question_part_context(c,s,user['school_id'])+question_fragment(c,s,user,base_path,include_options=kind not in CHOICE,whole_group=True)
+            s=w['snapshot'];stem=question_part_context(c,s,user['school_id'])+question_fragment(c,s,user,base_path,include_options=kind not in CHOICE,whole_group=True,report_source='exam_wrong',report_context=w['id'])
             options=render_snapshot_options(c,s['id'],user['school_id'],base_path)
             if options is None:
                 raw=loads(s['options_json'],{})
@@ -1147,6 +1171,16 @@ def bank_page_data(repo, user, params, base_path=''):
     docs_by_group = question_bank.contents_by_group(
         c, [g['group_id'] for g in visible_groups if g['group_id']], school_id
     )
+    report_units = defaultdict(list)
+    if docs_by_group:
+        for start in range(0, len(docs_by_group), 400):
+            batch = list(docs_by_group)[start:start + 400]
+            visible_units = c.execute("""select q.id,q.version,b.group_id,b.child_key
+                from question_content_bindings b join questions q on q.id=b.question_id
+                where q.school_id=? and b.group_id in (%s)""" % ','.join('?' for _ in batch),
+                [school_id, *batch])
+            for row in visible_units:
+                report_units[row['group_id']].append(row)
     tags_by_qid = question_bank.tags_by_question(c, visible_qids)
     missing_qids = [
         g['rows'][0]['id'] for g in visible_groups
@@ -1156,7 +1190,7 @@ def bank_page_data(repo, user, params, base_path=''):
     for start in range(0, len(missing_qids), 400):
         chunk = missing_qids[start:start + 400]
         for r in c.execute(
-            'select id,stem,question_type,options_json,answer_json,analysis,original_question_number from questions where id in (%s)'
+            'select id,stem,question_type,options_json,answer_json,analysis,original_question_number,version from questions where id in (%s)'
             % ','.join('?' for _ in chunk), chunk
         ):
             legacy_by_id[r['id']] = dict(r)
@@ -1169,8 +1203,14 @@ def bank_page_data(repo, user, params, base_path=''):
         binding = docs_by_group.get(g['group_id']) if g['group_id'] else None
         url = lambda aid, _qid=qid: base_path + '/api/student-question-assets/' + quote(aid) + '?question_id=' + quote(_qid)
         if binding:
-            content = render_question(binding['document'], asset_url=url, compact_layout=True)
             labels = {part['key']: part.get('label', part['key']) for part in binding['document'].get('children', [])}
+            reports = {
+                (r['child_key'] or ''): question_reports.button(
+                    c, user, 'bank', r['id'], r['version'], revision=binding['current_revision_id'],
+                    child=r['child_key'], label=labels.get(r['child_key'], ''),
+                ) for r in report_units[g['group_id']]
+            }
+            content = render_question(binding['document'], asset_url=url, compact_layout=True, report_buttons=reports)
         else:
             lq = legacy_by_id[qid]
             raw_opts = loads(lq['options_json'], {})
@@ -1186,7 +1226,8 @@ def bank_page_data(repo, user, params, base_path=''):
                 answer_md=str(raw_ans.get('answer', '') if isinstance(raw_ans, dict) else raw_ans),
                 analysis_md=lq['analysis'],
             )
-            content = render_question(doc, compact_layout=True)
+            report = question_reports.button(c, user, 'bank', qid, lq['version'])
+            content = render_question(doc, compact_layout=True, report_buttons={'': report})
             labels = {}
         parts = ['<article class="student-bank-question">', content]
         active_tags = {k: value(k) for k in KINDS if value(k)}

@@ -301,6 +301,8 @@ def initialize_database(conn):
     migrate_exam_review(conn)
     from .campus_sso import migrate as migrate_campus_sso
     migrate_campus_sso(conn)
+    from .question_reports import migrate as migrate_question_reports
+    migrate_question_reports(conn)
 
 
 def _initialize_legacy_schema(conn):

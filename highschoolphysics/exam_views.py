@@ -5,6 +5,7 @@ from urllib.parse import quote
 from .repository import loads
 from .errors import PermissionDenied
 from .question_difficulty import statistics, badge
+from .question_reports import button as report_button
 
 
 def esc(v):
@@ -62,7 +63,9 @@ def render_exams(repo, user, assessment_id=None):
             if isinstance(ans,list):ans=' / '.join(str(x) for x in ans)
             rows=[r for r in responses if r['question_id']==q['question_id']]
             wrong=sum((r['score'] or 0)<r['max_score'] for r in rows)
-            body.append('<article class="exam-question"><h3>第%s题 · %s分</h3><p>%s</p>' % (esc(q['original_question_number'] or q['position']),q['points'],esc(q['stem'])))
+            body.append('<article class="exam-question" id="exam-question-%s"><h3>第%s题 · %s分</h3><p>%s</p>' % (q['position'],esc(q['original_question_number'] or q['position']),q['points'],esc(q['stem'])))
+            body.append(report_button(repo.conn, user, 'assessment', q['question_id'], q['question_version'],
+                                      label='作答序号 %s' % q['position'], snapshot=q['id'], assessment=assessment_id))
             body.append(badge(difficulty[q['question_id']]))
             body.append('<div class="tag-row">'+''.join('<span class="pill">%s：%s</span>' % ('知识点' if t['tag_type']=='knowledge' else '能力',esc(t['name'])) for t in tags if t['tag_type'] in ('knowledge','ability'))+'</div>')
             for im in repo.conn.execute('select id from exam_assets where question_id=? order by rowid',(q['question_id'],)):

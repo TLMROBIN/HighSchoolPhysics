@@ -27,6 +27,122 @@ class StudentLearningTests(unittest.TestCase):
         result=student_learning.api(self.repo,self.user,'bank-start',dict(question_id=q[0],request_key='start-'+kind))
         return student_learning.owned_trial(self.c,self.user,result['url'].split('=')[1])
 
+    def test_question_reports_keep_child_identity_source_and_rendered_version(self):
+        from html import unescape
+        import re
+        from highschoolphysics import question_reports
+
+        def tickets(page):
+            return [unescape(value) for value in re.findall(r'data-question-report="([^"]+)"', page)]
+
+        group = self.grouped_fixture()
+        assessment = group['anchor']['assessment_id']
+        rows = self.c.execute('select * from question_version_snapshots where assessment_id=? order by position', (assessment,)).fetchall()
+        bank = student_learning.bank_page_data(self.repo, self.user, {'search': ['实验小问']})['items_html']
+        review = learning_views.exams(self.repo, self.user, assessment)
+        redo = learning_views.student(self.repo, self.user, {'practice': [group['id']]})
+        for source, page in (('bank', bank), ('assessment', review), ('exam_wrong', redo)):
+            rendered = tickets(page)
+            self.assertEqual(3, len(rendered), source)
+            for ticket in rendered:
+                self.assertEqual({'ok': True}, question_reports.submit(self.c, self.user, {'ticket': ticket, 'category': 'formula'}))
+            saved = self.c.execute('select * from student_question_reports where source=? order by id', (source,)).fetchall()
+            self.assertEqual({row['question_id'] for row in rows}, {row['question_id'] for row in saved})
+            self.assertEqual({'part-1', 'part-2', 'part-3'}, {row['child_key'] for row in saved})
+            self.assertEqual({group['revision_id']}, {row['revision_id'] for row in saved})
+            if source != 'bank':
+                self.assertEqual({row['id'] for row in rows}, {row['snapshot_id'] for row in saved})
+
+        trial = self.trial()
+        start = tickets(student_learning.practice(self.repo, self.user, trial, '', 'app'))[0]
+        self.c.execute('update questions set version=version+1 where id=?', (trial['question_id'],))
+        self.c.commit()
+        question_reports.submit(self.c, self.user, {'ticket': start, 'category': 'missing_image'})
+        student_learning.api(self.repo, self.user, 'bank-submit', {'trial_id': trial['id'], 'answer': 'A'})
+        student_learning.api(self.repo, self.user, 'bank-add-wrong', {'trial_id': trial['id']})
+        personal = next(w for w in student_learning.wrongs(self.repo, self.user) if w['personal'])
+        personal_page = learning_views.student(self.repo, self.user, {'practice': [personal['id']]})
+        question_reports.submit(self.c, self.user, {'ticket': tickets(personal_page)[0], 'category': 'stem'})
+        for row in self.c.execute("select * from student_question_reports where source in ('trial','personal_wrong')"):
+            self.assertEqual(trial['id'], row['context_id'])
+            self.assertEqual(trial['question_version'], row['question_version'])
+
+    def test_question_report_http_validation_retries_permissions_and_migration(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from html import unescape
+        import re
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from tests.http_support import LivePhysicsServer, seed_other_class
+
+        seed_other_class(self.c)
+        baseline = [tuple(row) for row in self.c.execute('select * from student_responses')]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'question-reports.sqlite3'
+            with sqlite3.connect(path) as dest:
+                self.c.backup(dest)
+                dest.execute('drop table student_question_reports')
+                dest.execute('drop table question_report_config')
+            with LivePhysicsServer(path, seed=False) as server:
+                _, student, _ = server.login('stu_1001', 'student123')
+                _, other, _ = server.login('stu_1002', 'student123')
+                _, teacher, _ = server.login('teacher_li', 'teacher123')
+                _, outside, _ = server.login('teacher_wang', 'teacher123')
+                headers = {'Cookie': student, 'X-Forwarded-Prefix': '/physics'}
+                status, _, page = server.request('GET', '/exams?id=assess-week-1', headers=headers)
+                self.assertEqual(200, status)
+                self.assertIn(b'action="/api/student/question-reports"', page)
+                ticket = unescape(re.search(r'data-question-report="([^"]+)"', page.decode())[1])
+                origin = 'http://%s:%s' % server.address
+                endpoint = '/api/student/question-reports'
+
+                def post(payload, cookie=student, submitted_origin=origin):
+                    return server.request('POST', endpoint, json.dumps(payload).encode(),
+                                          {'Cookie': cookie, 'Origin': submitted_origin,
+                                           'Content-Type': 'application/json'})[0]
+
+                detail = '图' * 19 + '😀'
+                payload = {'ticket': ticket, 'category': 'other', 'detail': '\u0085' + detail + '\u3000'}
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    self.assertEqual([200, 200], list(workers.map(post, (payload, payload))))
+                db = connect(path)
+                try:
+                    initialize_database(db)
+                finally:
+                    db.close()
+                self.assertEqual(200, post(dict(payload, detail=detail)))
+                self.assertEqual(400, post(dict(payload, detail=detail + '错')))
+                self.assertEqual(400, post(dict(payload, detail='\u3000 ')))
+                self.assertEqual(403, post(payload, other))
+                self.assertEqual(403, post(payload, teacher))
+                self.assertEqual(403, post(payload, submitted_origin='http://example.test'))
+                self.assertEqual(403, post(dict(payload, ticket=ticket.replace('assessment', 'exam_wrong', 1))))
+                self.assertEqual(403, server.request('GET', '/question-bank/reports', headers={'Cookie': student})[0])
+                status, staff_headers, staff_page = server.request('GET', '/question-bank/reports', headers={'Cookie': teacher})
+                self.assertEqual(200, status)
+                self.assertEqual('private, no-store', staff_headers['Cache-Control'])
+                self.assertIn(detail.encode(), staff_page)
+                self.assertNotIn(b'stu-1001', staff_page)
+                status, _, outside_page = server.request('GET', '/question-bank/reports', headers={'Cookie': outside})
+                self.assertEqual(200, status)
+                self.assertNotIn(detail.encode(), outside_page)
+                db = connect(path)
+                try:
+                    with db:
+                        db.execute("update assessment_sessions set grading_status='draft' where id='assess-week-1'")
+                finally:
+                    db.close()
+                self.assertEqual(403, post(dict(payload, detail='状态变更')))
+            db = connect(path)
+            try:
+                initialize_database(db)
+                initialize_database(db)
+                self.assertEqual([detail], [r[0] for r in db.execute('select detail from student_question_reports')])
+                self.assertEqual(baseline, [tuple(row) for row in db.execute('select * from student_responses')])
+            finally:
+                db.close()
+
     def test_home_is_wrong_book_and_settings_filter_only_queue(self):
         page=learning_views.student(self.repo,self.user,{})
         for label in ('待复习','错题本','知识星图','历史测试','题库','关注设置'):self.assertIn(label,page)
