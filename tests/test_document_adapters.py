@@ -2,13 +2,10 @@ import io
 import base64
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
-import stat
 import sys
 import tempfile
-import threading
 import unittest
 import zipfile
 import xml.etree.ElementTree as ET
@@ -20,7 +17,7 @@ from highschoolphysics.document_adapters import AdapterError, convert_document
 from highschoolphysics.document_adapters.docx_native import _math_value, _math_text_run, convert_docx, _reconcile_markitdown_blocks
 from highschoolphysics.document_adapters.docx_native import _paragraph_numbering
 from highschoolphysics.document_adapters.mtef_worker import _normalise_formula, _restore_unlisted_cjk
-from highschoolphysics.document_adapters.mineru_pdf import _run, convert_pdf
+from highschoolphysics.document_adapters.mineru_pdf import convert_pdf
 from highschoolphysics.document_store import DocumentStore
 
 
@@ -183,38 +180,6 @@ class DocumentAdapterTests(unittest.TestCase):
         blocks, counts, _ = _reconcile_markitdown_blocks(native, "5．波形如图。\n\n1. 该绳波传播速度为")
         self.assertEqual([block["id"] for block in blocks], ["b1", "b2"])
         self.assertEqual(counts["unmapped_text_block_count"], 0)
-
-    def _run_long_lived_mineru_fixture(self, *, timeout_seconds, cancel_event=None):
-        root = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
-        binary = root / "fake-mineru"
-        binary.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
-        binary.chmod(0o700)
-        captured = {}
-        real_popen = subprocess.Popen
-
-        def record_process(*args, **kwargs):
-            process = real_popen(*args, **kwargs)
-            captured["process"] = process
-            return process
-
-        with mock.patch("highschoolphysics.document_adapters.mineru_pdf.subprocess.Popen", side_effect=record_process):
-            with self.assertRaises(AdapterError) as raised:
-                _run([str(binary)], timeout_seconds, os.environ.copy(), cancel_event=cancel_event)
-        self.assertIsNotNone(captured["process"].returncode, "the converter subprocess must be reaped")
-        return raised.exception
-
-    @unittest.skipUnless(os.name == "posix", "process-group termination requires POSIX")
-    def test_mineru_timeout_terminates_and_reaps_the_converter_process(self):
-        error = self._run_long_lived_mineru_fixture(timeout_seconds=0.1)
-        self.assertEqual(error.code, "conversion_timeout")
-
-    @unittest.skipUnless(os.name == "posix", "process-group termination requires POSIX")
-    def test_mineru_cancellation_terminates_and_reaps_the_converter_process(self):
-        cancelled = threading.Event()
-        cancelled.set()
-        error = self._run_long_lived_mineru_fixture(timeout_seconds=20, cancel_event=cancelled)
-        self.assertEqual(error.code, "cancelled")
 
     def test_omml_default_delimiters_are_parentheses_but_explicit_empty_is_invisible(self):
         for properties, expected in (
@@ -409,8 +374,9 @@ class DocumentAdapterTests(unittest.TestCase):
             source_sha256 = hashlib.sha256(source_bytes).hexdigest()
             rendered_sha256 = hashlib.sha256(rendered_bytes).hexdigest()
             converter = "LibreOffice test build"
-            parsed = {"markdown": "editable body", "adapter_version": "3.4.0"}
+            parsed = {"markdown": "editable body", "adapter_name": "mineru-cloud-api", "adapter_version": "mineru-api-vlm"}
             cancel_event = object()
+            api_config = {"api_token": "fixture"}
 
             with mock.patch(
                 "highschoolphysics.document_adapters.convert_legacy_doc",
@@ -428,6 +394,7 @@ class DocumentAdapterTests(unittest.TestCase):
                     work_dir=root / "work",
                     timeout_seconds=37,
                     cancel_event=cancel_event,
+                    api_config=api_config,
                 )
 
             render_doc.assert_called_once_with(
@@ -438,6 +405,7 @@ class DocumentAdapterTests(unittest.TestCase):
             self.assertEqual(args[5], source_sha256)
             self.assertEqual(args[6], root / "work" / "mineru")
             self.assertEqual(kwargs["timeout_seconds"], 37)
+            self.assertIs(kwargs["api_config"], api_config)
             self.assertIs(kwargs["cancel_event"], cancel_event)
             self.assertEqual(
                 kwargs["source_locator"],
@@ -449,44 +417,45 @@ class DocumentAdapterTests(unittest.TestCase):
                 },
             )
             self.assertEqual(result["markdown"], "editable body")
-            self.assertEqual(result["adapter_name"], "libreoffice+mineru")
-            self.assertEqual(result["adapter_version"], converter + "+3.4.0")
+            self.assertEqual(result["adapter_name"], "libreoffice+mineru-cloud-api")
+            self.assertEqual(result["adapter_version"], converter + "+mineru-api-vlm")
             self.assertEqual(result["preview_pdf"], rendered_bytes)
             self.assertEqual(result["preview_converter"], converter)
             self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), source_sha256)
 
-    def test_mineru_34_schema_adapter_keeps_page_boxes_images_and_formula_review(self):
+    def test_mineru_cloud_output_keeps_page_boxes_images_and_formula_review(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "source.pdf"
             source.write_bytes(b"%PDF-1.7\nsynthetic")
-            config = root / "mineru.json"
-            config.write_text("{}", encoding="utf-8")
-            binary = root / "mineru-fake"
-            binary.write_text('''#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-from PIL import Image
-args=sys.argv
-out=Path(args[args.index("--output")+1]) / "source" / "ocr"
-(out/"images").mkdir(parents=True)
-Image.new("RGB",(10,10),(0,120,40)).save(out/"images/figure.png")
-(out/"source.md").write_text("editable",encoding="utf-8")
-middle={"_version_name":"3.4.0","_backend":"pipeline","pdf_info":[{"page_idx":0,"page_size":[100,100],"para_blocks":[{"bbox":[1,1,30,30],"lines":[{"spans":[{"type":"inline_equation","bbox":[4,4,18,18],"content":"\\\\sqrt{x}"}]}]}]}]}
-content=[{"type":"text","text":"求 $\\\\sqrt{x}$","page_idx":0,"bbox":[0,0,32,32]},{"type":"text","text":"衰变方程 $A B + \\\\gamma$","page_idx":0,"bbox":[35,0,48,32]},{"type":"image","img_path":"images/figure.png","page_idx":0,"bbox":[50,50,80,80]}]
-(out/"source_middle.json").write_text(json.dumps(middle),encoding="utf-8")
-(out/"source_content_list.json").write_text(json.dumps(content),encoding="utf-8")
-''', encoding="utf-8")
-            binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+            assets = root / "images"
+            assets.mkdir()
+            (assets / "figure.png").write_bytes(tiny_png())
+            md = root / "full.md"
+            md.write_text("editable", encoding="utf-8")
+            middle = root / "layout.json"
+            middle.write_text(json.dumps({
+                "_backend": "vlm",
+                "pdf_info": [{"page_idx": 0, "page_size": [100, 100], "para_blocks": [
+                    {"bbox": [1, 1, 30, 30], "lines": [{"spans": [
+                        {"type": "inline_equation", "bbox": [4, 4, 18, 18]}
+                    ]}]}
+                ]}],
+            }), encoding="utf-8")
+            content = root / "source_content_list.json"
+            content.write_text(json.dumps([
+                {"type": "text", "text": r"求 $\sqrt{x}$", "page_idx": 0, "bbox": [0, 0, 32, 32]},
+                {"type": "text", "text": r"衰变方程 $A B + \gamma$", "page_idx": 0, "bbox": [35, 0, 48, 32]},
+                {"type": "image", "img_path": "images/figure.png", "page_idx": 0, "bbox": [50, 50, 80, 80]},
+            ]), encoding="utf-8")
             store = DocumentStore(root / "documents")
-            with mock.patch.dict(os.environ, {
-                "HSP_MINERU_BIN": str(binary),
-                "HSP_MINERU_TOOLS_CONFIG_JSON": str(config),
-                "HSP_MINERU_METHOD": "ocr",
-                "HSP_MINERU_THREADS": "1",
-            }):
-                result = convert_pdf(source, store, "school-1", "doc-pdf", "conv-pdf", "c" * 64, root / "work")
-            self.assertEqual(result["manifest"]["adapter_version"], "3.4.0")
+            remote = {"base": root, "markdown_path": md, "middle_path": middle, "content_path": content,
+                      "backend": "vlm", "version": "mineru-api-vlm"}
+            with mock.patch("highschoolphysics.document_adapters.mineru_api.convert_pdf", return_value=remote) as api:
+                result = convert_pdf(source, store, "school-1", "doc-pdf", "conv-pdf", "c" * 64, root / "work",
+                                     api_config={"api_token": "fixture", "task_id": "test-task"})
+            self.assertEqual(api.call_args.args[2]["data_id"], "doc-" + "c" * 24 + "-test-task")
+            self.assertEqual(result["manifest"]["adapter_version"], "mineru-api-vlm")
             self.assertEqual(result["manifest"]["page_count"], 1)
             self.assertEqual(result["manifest"]["formula_count"], 1)
             self.assertTrue(any(issue["code"] == "formula_ocr_requires_review" for issue in result["document"]["issues"]))

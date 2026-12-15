@@ -777,7 +777,7 @@ class ServerRenderingTests(unittest.TestCase):
         self.assertIn("生产化就绪度", html)
         self.assertIn("PaddleOCR 本地识别", html)
         self.assertIn("MarkItDown 文档解析", html)
-        self.assertIn("MinerU 本地解析", html)
+        self.assertIn("MinerU API", html)
         self.assertIn("Playwright PDF", html)
         self.assertIn('data-admin-form="runtime-check"', html)
         self.assertIn("runtime-health-grid", html)
@@ -793,7 +793,10 @@ class ServerRenderingTests(unittest.TestCase):
         ):
             dashboard = self.repo.admin_dashboard(admin["id"])
         checks = dashboard["production_readiness"]["runtime_checks"]
-        self.assertEqual(len(checks), 7)
+        self.assertEqual(
+            {check["capability_id"] for check in checks},
+            {"paddleocr", "markitdown", "mineru-api", "playwright-pdf", "oidc-sso", "secret-encryption"},
+        )
         self.assertTrue(all("status" in check for check in checks))
 
     def test_admin_app_exposes_provider_operations_panel(self):

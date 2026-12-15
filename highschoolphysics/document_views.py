@@ -61,13 +61,12 @@ def documents_home(user, tasks):
     <label id="document-paper-label" hidden>对应试卷<select id="document-paper"><option value="">请选择对应试卷</option>%s</select></label>
     <label>文档文件<input id="document-file" type="file" accept=".docx,.doc,.pdf,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" required></label>
     <label>文档名称<input id="document-title" type="text" maxlength="240" placeholder="可留空，使用文件名"></label>
-    <label>PDF 解析方式<select id="document-parser-mode" name="parser_mode"><option value="mineru_api" selected>MinerU 云端 API（推荐）</option><option value="mineru_local">服务器本地 MinerU</option></select></label>
-    <p class="document-parser-help">DOCX 继续使用可编辑正文解析；PDF 云端模式会将原文件发送至 MinerU 官方 API。</p>
+
+    <p class="document-limits">支持 DOCX、旧 DOC、PDF，单文件最大 50 MiB。DOCX 由服务器直接读取正文。上传 PDF 或旧 DOC 即授权将 PDF 原件或旧 DOC 的转换版发送到 MinerU 官方 API。</p>
     <button type="submit">上传并开始转换</button>
     <div class="document-upload-progress" id="document-upload-progress" aria-live="polite"></div>
   </form>
   <section class="document-task-section"><h2>我的导入任务</h2><div id="document-task-list">%s</div></section>
-  <p class="document-limits">支持 DOCX、旧 DOC、PDF；单文件最大 50 MiB。DOCX 在本机服务器转换；PDF 可选官方云端 API 或本机 MinerU，云端解析会把文件发送到 MinerU，且仅在明确选择后使用。解析失败会显示错误，不会改用另一条识别路径。</p>
 </section>""" % (_e(user.get("id", "")), "".join('<option value="%s">%s</option>' % (_e(t["original_paper_id"]), _e(t["file_name"])) for t in tasks if t.get("document_role", "paper") == "paper"), task_table)
 
 
@@ -205,6 +204,18 @@ def _structure_controls(document, published):
       </fieldset></details>''' % (_e(json.dumps(structure, ensure_ascii=False)), "disabled" if published else "", category_options)
 
 
+def _document_retry_control(task):
+    if task.get("status") not in ("failed", "cancelled") or task.get("conversion_id"):
+        return ""
+    cloud = str(task.get("file_name", "")).lower().endswith((".pdf", ".doc"))
+    return (
+        '<p data-document-retry-status aria-live="polite">%s</p>'
+        '<button type="button" data-document-retry="%s" data-cloud="%s">%s</button>'
+        % (_e(task.get("failure_reason") or task.get("error_code") or ""), _e(task["id"]),
+           "true" if cloud else "false", "使用 MinerU 云端重试" if cloud else "重试转换")
+    )
+
+
 def document_review_page(task, items, source_assets=(), answer_groups=None, linked_paper_task=None):
     if task.get("document_role") in ("answers", "rubric"):
         asset_url = lambda asset_id: "/api/question-assets/%s" % asset_id
@@ -213,7 +224,7 @@ def document_review_page(task, items, source_assets=(), answer_groups=None, link
             for group in groups:
                 entries.append('<article class="question-card"><h3>第 %s 题答案与解析</h3><div class="question-preview">%s</div></article>' % (_e(number), render_markdown(group["markdown"], asset_url)))
         link = ('<a class="button-secondary" href="/documents/review?task_id=%s#answer-review">前往对应试卷核对、编辑答案与解析</a>' % _e(linked_paper_task)) if linked_paper_task else '<p>上传答案后，请在对应试卷的答案核对区选择本任务，核对和编辑解析。</p>'
-        return '<section class="document-review-page" data-answer-document-task="%s" data-task-status="%s"><header class="review-heading"><div><a href="/documents">← 返回导入任务</a><h1>答案与解析</h1><p>%s · %s</p>%s</div><a href="/api/documents/tasks/%s/source">下载原文件</a></header><div class="document-review-workspace"><section class="source-panel"><h2>答案原件</h2><iframe title="答案原件 PDF 预览" src="/api/documents/tasks/%s/preview"></iframe></section><section class="candidate-panel"><h2>解析结果</h2>%s</section></div></section>' % (_e(task["id"]), _e(task["status"]), _e(task["file_name"]), _e(_status(task["status"])), link, _e(task["id"]), _e(task["id"]), "".join(entries) or '<p class="document-empty">尚未生成答案解析结果，请转换完成后刷新页面。</p>')
+        return '<section class="document-review-page" data-answer-document-task="%s" data-task-status="%s"><header class="review-heading"><div><a href="/documents">← 返回导入任务</a><h1>答案与解析</h1><p>%s · %s</p>%s</div><a href="/api/documents/tasks/%s/source">下载原文件</a></header><div class="document-review-workspace"><section class="source-panel"><h2>答案原件</h2><iframe title="答案原件 PDF 预览" src="/api/documents/tasks/%s/preview"></iframe></section><section class="candidate-panel"><h2>解析结果</h2>%s%s</section></div></section>' % (_e(task["id"]), _e(task["status"]), _e(task["file_name"]), _e(_status(task["status"])), link, _e(task["id"]), _e(task["id"]), _document_retry_control(task), "".join(entries) or '<p class="document-empty">尚未生成答案解析结果，请转换完成后刷新页面。</p>')
 
     cards = []
     source_url = "/api/documents/tasks/%s/preview" % _e(task["id"])
@@ -312,6 +323,7 @@ def document_review_page(task, items, source_assets=(), answer_groups=None, link
         )
     if task.get("status") not in ("parsed", "partially_parsed"):
         source_panel = "<div class='source-unavailable'>转换完成后显示原卷预览。当前任务：%s</div>" % _e(_status(task.get("status", "")))
+        source_panel += _document_retry_control(task)
     else:
         source_panel = '<iframe title="原卷 PDF 预览" name="document-source-preview" src="%s" loading="lazy"></iframe>' % source_url
     answer_attachment = ""
@@ -320,6 +332,7 @@ def document_review_page(task, items, source_assets=(), answer_groups=None, link
   <h2>上传并核对答案解析</h2>
   <p>整卷题目已确认。上传答案解析后，按题号左右对照题目与解析结果，再勾选确认。</p>
   <form data-answer-upload-form><label>答案/解析文件<input type="file" accept=".docx,.doc,.pdf,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" required></label><button type="submit">上传答案文件</button></form>
+  <p>上传 PDF 或旧 DOC 即授权将 PDF 原件或旧 DOC 的转换版发送到 MinerU 官方 API。</p>
   <label class="answer-task-select-label">已上传的本卷答案任务<select data-answer-task-select><option value="">正在查找可用答案任务…</option></select></label>
   <button type="button" data-answer-preview-existing>读取所选答案任务</button>
   <span data-answer-status aria-live="polite"></span>

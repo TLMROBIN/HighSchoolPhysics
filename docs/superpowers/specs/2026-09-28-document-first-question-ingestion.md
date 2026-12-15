@@ -1,5 +1,7 @@
 # 整卷导入与 Markdown 题库重构设计
 
+> 本文保留原阶段记录。当前 MinerU 安装、配置和运行方式以 [整卷导入与 MinerU API](../../../README.md#整卷导入与-mineru-api) 为准。
+
 日期：2026-09-28。状态：实施代码已进入本机未提交 worktree；生产仍运行基线，尚未部署。真实样本与阶段验收状态见[验收记录](../plans/2026-09-28-document-ingestion-acceptance.md)，不可将设计要求等同于已通过功能。
 
 开发执行请阅读[完整施工文档](../plans/2026-09-28-document-first-question-ingestion-implementation.md)，其中包含数据库 SQL 草案、接口契约、阶段任务及验收附件。

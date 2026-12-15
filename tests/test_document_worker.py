@@ -10,11 +10,14 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from urllib.error import URLError
 from unittest.mock import patch
 
 from highschoolphysics.db import connect, initialize_database, seed_demo_data
 from highschoolphysics.document_ingestion import (
+    IngestionError,
     complete_upload,
+    retry_task,
     create_upload,
     get_task_items,
     save_candidate,
@@ -23,8 +26,10 @@ from highschoolphysics.document_ingestion import (
     task_cancel,
     _split_child_answer_markdown,
 )
+from highschoolphysics.document_models import canonical_json
 from highschoolphysics.document_restructure import assign_source_spans, reorder_candidates, restructure_candidates
 from highschoolphysics import document_worker
+from tests.http_support import configure_test_mineru
 from highschoolphysics.document_worker import claim_next_task, process_task, recover_expired_tasks, run_once
 from highschoolphysics.document_maintenance import collect_orphaned_objects
 from highschoolphysics.document_store import DocumentStore
@@ -51,11 +56,12 @@ class DocumentWorkerFlowTests(unittest.TestCase):
         sections = _split_child_answer_markdown("（1）由牛顿第二定律得 a=2m/s²。\n\n(2)代入数据得 v=4m/s。")
         self.assertEqual(sections, {"1": "由牛顿第二定律得 a=2m/s²。", "2": "代入数据得 v=4m/s。"})
 
-    def _create_task(self, parser_mode="mineru_local"):
+    def _create_task(self):
         data = b"%PDF-1.7\nworker test fixture\n"
         digest = hashlib.sha256(data).hexdigest()
         conn = connect(self.db_path)
         try:
+            configure_test_mineru(conn)
             upload = create_upload(
                 conn,
                 self.actor,
@@ -65,7 +71,6 @@ class DocumentWorkerFlowTests(unittest.TestCase):
                     "sha256": digest,
                     "title": "Worker fixture",
                     "role": "paper",
-                    "parser_mode": parser_mode,
                     "request_key": "worker-upload-001",
                 },
                 self.db_path,
@@ -85,23 +90,7 @@ class DocumentWorkerFlowTests(unittest.TestCase):
             conn.close()
 
     def test_cloud_mode_passes_decrypted_provider_secret_only_to_converter(self):
-        conn = connect(self.db_path)
-        try:
-            repo = PhysicsRepository(conn)
-            admin_id = conn.execute("select id from users where role='admin' limit 1").fetchone()[0]
-            repo.save_provider_config(
-                actor_id=admin_id,
-                provider_kind="mineru_api",
-                provider_name="MinerU test",
-                model_name="vlm",
-                api_endpoint="https://mineru.net",
-                secret="test-only-mineru-token",
-                enabled=True,
-                daily_call_limit=5,
-            )
-        finally:
-            conn.close()
-        task_id = self._create_task(parser_mode="mineru_api")
+        task_id = self._create_task()
         task = claim_next_task(self.db_path)
         captured = {}
 
@@ -138,6 +127,73 @@ class DocumentWorkerFlowTests(unittest.TestCase):
                 )
         finally:
             conn.close()
+
+    def test_legacy_pdf_requires_consent_and_retry_preserves_source_and_identity(self):
+        task_id = self._create_task()
+        with connect(self.db_path) as conn:
+            conn.execute("update document_parse_tasks set parser_mode='mineru_local' where id=?", (task_id,))
+            original_id = conn.execute(
+                "select input_document_id from document_parse_tasks where id=?", (task_id,)
+            ).fetchone()[0]
+        with patch.object(document_worker, "convert_document") as converter:
+            result = run_once(self.db_path)
+        self.assertEqual(result["error_code"], "mineru_cloud_consent_required")
+        converter.assert_not_called()
+        with connect(self.db_path) as conn:
+            with self.assertRaises(IngestionError) as error:
+                retry_task(conn, self.actor, task_id, "legacy-retry-001")
+            self.assertEqual(error.exception.code, "mineru_cloud_consent_required")
+            queued = retry_task(conn, self.actor, task_id, "legacy-retry-001", allow_cloud=True)
+            self.assertEqual(queued, retry_task(conn, self.actor, task_id, "legacy-retry-001", allow_cloud=True))
+            with self.assertRaises(IngestionError) as conflict:
+                retry_task(conn, self.actor, task_id, "legacy-retry-001")
+            self.assertEqual(conflict.exception.code, "idempotency_conflict")
+            self.assertFalse(conn.in_transaction)
+            task = conn.execute(
+                "select parser_mode,input_document_id,generation from document_parse_tasks where id=?", (task_id,)
+            ).fetchone()
+            self.assertEqual(tuple(task), ("mineru_api", original_id, 2))
+        self.assertEqual(run_once(self.db_path, converter=self._converter)["status"], "parsed")
+        with connect(self.db_path) as conn:
+            with self.assertRaisesRegex(Exception, "already produced a conversion"):
+                retry_task(conn, self.actor, task_id, "legacy-retry-002", allow_cloud=True)
+
+    def test_replaying_historical_upload_keeps_its_identity_when_provider_is_disabled(self):
+        task_id = self._create_task()
+        with connect(self.db_path) as conn:
+            row = conn.execute("select * from document_uploads where task_id=?", (task_id,)).fetchone()
+            payload = {"name": row["original_name"], "size": row["declared_size"], "sha256": row["declared_sha256"],
+                       "request_key": row["request_key"], "title": "Worker fixture"}
+            metadata = json.loads(row["metadata_json"])
+            metadata["parser_mode"] = "mineru_local"
+            details = {key: payload[key] for key in ("name", "size", "sha256")}
+            details["metadata"] = metadata
+            legacy_hash = hashlib.sha256(canonical_json(details).encode("utf-8")).hexdigest()
+            conn.execute("update document_uploads set request_hash=?,metadata_json=? where id=?",
+                         (legacy_hash, json.dumps(metadata), row["id"]))
+            conn.execute("update provider_configs set enabled=0 where provider_kind='mineru_api'")
+            conn.commit()
+            replay = create_upload(conn, self.actor, payload, self.db_path)
+            self.assertEqual(replay["upload_id"], row["id"])
+            self.assertEqual(replay["state"], "completed")
+            self.assertEqual(complete_upload(conn, self.actor, row["id"], self.db_path)["task_id"], task_id)
+            with self.assertRaises(IngestionError) as error:
+                create_upload(conn, self.actor, {**payload, "title": "Wrong title"}, self.db_path)
+            self.assertEqual(error.exception.code, "idempotency_conflict")
+
+    def test_cloud_network_failure_leaves_one_retryable_task_and_no_conversion(self):
+        task_id = self._create_task()
+        with patch("highschoolphysics.document_adapters.mineru_api._open_api",
+                   side_effect=URLError("synthetic network failure")):
+            result = run_once(self.db_path)
+        self.assertEqual(result, {"task_id": task_id, "status": "failed", "error_code": "mineru_api_unavailable"})
+        with connect(self.db_path) as conn:
+            self.assertEqual(conn.execute("select count(*) from document_conversions").fetchone()[0], 0)
+            retry_task(conn, self.actor, task_id, "network-retry-001")
+            retry_task(conn, self.actor, task_id, "network-retry-001")
+        self.assertEqual(run_once(self.db_path, converter=self._converter)["status"], "parsed")
+        with connect(self.db_path) as conn:
+            self.assertEqual(conn.execute("select count(*) from document_conversions").fetchone()[0], 1)
 
     def _converter(self, source_path, original_name, store, school_id, document_id, conversion_id, work_dir, **_kwargs):
         blocks = [

@@ -27,6 +27,8 @@ def good_review(repo, actor, purpose, packet, provider_id=None):
 
 
 def converter(source_path, original_name, store, school_id, document_id, conversion_id, work_dir, **kwargs):
+    if not kwargs.get('api_config', {}).get('api_token'):
+        raise AssertionError('The PDF pipeline must provide cloud configuration')
     answer = 'answers' in original_name
     texts = ['1. 【答案】A\n【解析】牛顿第二定律。', '2. 【答案】A\n【解析】加速度增大。'] if answer else [
         '1. 根据牛顿第二定律，小车所受合力增大，则加速度如何变化？\nA. 增大\nB. 不变\nC. 减小\nD. 无法判断',

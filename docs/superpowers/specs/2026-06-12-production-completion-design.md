@@ -1,5 +1,7 @@
 # HighSchoolPhysics Production Completion Design
 
+> 本文保留原阶段记录。当前 MinerU 安装、配置和运行方式以 [整卷导入与 MinerU API](../../../README.md#整卷导入与-mineru-api) 为准。
+
 ## Context
 
 The current project has completed the accepted MVP, Phase 2A.1 through

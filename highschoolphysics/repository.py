@@ -27,7 +27,13 @@ from .mastery import (
     normalize_snapshot_tags,
 )
 from .ocr import run_paddleocr
-from .parsing import PARSER_VERSION, ParseAdapterError, run_parser
+from .parsing import (
+    LEGACY_MINERU_MODES,
+    MINERU_FILE_UPLOAD_REQUIRED,
+    PARSER_VERSION,
+    ParseAdapterError,
+    run_parser,
+)
 from .pdf_export import write_pdf_artifact
 from .providers import (
     ProviderSecretStore,
@@ -403,11 +409,11 @@ class PhysicsRepository:
             ).fetchall()
         )
 
-    def assemble_paper(self, actor_id, title, source, question_items):
+    def assemble_paper(self, actor_id, title, source, question_items, *, paper_id=None):
         actor = self._require_question_bank_actor(actor_id)
         if not question_items:
             raise ValueError("Paper requires at least one question")
-        paper_id = "paper-" + uuid.uuid4().hex[:12]
+        paper_id = paper_id or "paper-" + uuid.uuid4().hex[:12]
         self.conn.execute(
             """
             insert into papers(id, school_id, title, source, status)
@@ -492,6 +498,8 @@ class PhysicsRepository:
         scheduled_at,
         class_ids=None,
         whole_grade=False,
+        *,
+        assessment_id=None,
     ):
         actor = (self._require_question_bank_actor(actor_id) if class_ids is not None
                  else self._require_assessment_class_actor(actor_id, class_id))
@@ -524,7 +532,7 @@ class PhysicsRepository:
         ).fetchall()
         if not rows:
             raise ValueError("Paper has no questions")
-        assessment_id = "assess-" + uuid.uuid4().hex[:12]
+        assessment_id = assessment_id or "assess-" + uuid.uuid4().hex[:12]
         ontology_id = self.first_active_ontology_id()
         mastery_version_id = self.first_mastery_inference_version_id()
         snapshots = []
@@ -926,6 +934,8 @@ class PhysicsRepository:
         term="",
     ):
         actor = self._require_question_bank_actor(actor_id)
+        if parser_mode in LEGACY_MINERU_MODES:
+            raise InvalidRequest(MINERU_FILE_UPLOAD_REQUIRED)
         original_paper_id = "paper-origin-" + uuid.uuid4().hex[:12]
         batch_id = "import-" + uuid.uuid4().hex[:12]
         task_id = "parse-" + uuid.uuid4().hex[:12]
@@ -1022,26 +1032,6 @@ class PhysicsRepository:
                 config["command_path"] = row["command_path"]
             if row["api_endpoint"]:
                 config["api_endpoint"] = row["api_endpoint"]
-        if parser_mode == "mineru_api":
-            provider = self.conn.execute(
-                """
-                select *
-                from provider_configs
-                where school_id = ?
-                  and provider_kind = 'mineru_api'
-                  and enabled = 1
-                order by updated_at desc, created_at desc
-                limit 1
-                """,
-                (school_id,),
-            ).fetchone()
-            if provider is not None:
-                config["api_endpoint"] = provider["api_endpoint"]
-                config["provider_config_id"] = provider["id"]
-                if provider["secret_ciphertext"]:
-                    config["api_token"] = self._provider_secret_store().decrypt(
-                        provider["secret_ciphertext"]
-                    )
         return config
 
     def _parsed_item_payload(self, row):
@@ -1056,13 +1046,20 @@ class PhysicsRepository:
         return item
 
     def run_parse_task(self, actor_id, task_id):
-        self._require_question_bank_actor(actor_id)
+        actor = self._require_question_bank_actor(actor_id)
         task = self.conn.execute(
-            "select * from document_parse_tasks where id = ?",
-            (task_id,),
+            "select * from document_parse_tasks where id = ? and school_id = ?",
+            (task_id, actor["school_id"]),
         ).fetchone()
         if task is None:
             raise ResourceNotFound("Parse task not found: %s" % task_id)
+        if task["input_document_id"]:
+            raise InvalidRequest("请在文档导入复核页处理此任务")
+        if task["parser_mode"] in LEGACY_MINERU_MODES and task["status"] == "parsed":
+            items = self.conn.execute(
+                "select * from parsed_question_items where parse_task_id=? order by item_index", (task_id,)
+            ).fetchall()
+            return {"id": task_id, "status": task["status"], "items": [self._parsed_item_payload(row) for row in items]}
         self.conn.execute(
             """
             update document_parse_tasks
@@ -1141,6 +1138,8 @@ class PhysicsRepository:
                 {"failure_reason": str(error)},
             )
             self.conn.commit()
+            if task["parser_mode"] in LEGACY_MINERU_MODES:
+                raise InvalidRequest(str(error)) from error
             raise
         self.conn.execute(
             "delete from parsed_question_items where parse_task_id = ?",
@@ -4752,7 +4751,7 @@ class PhysicsRepository:
         if checks is None:
             checks = []
             for check in check_runtime_capabilities():
-                if check["capability_id"] == "mineru-api":
+                if check["capability_id"] == "mineru-api" and check["status"] == "missing_credential":
                     checks.append(self._mineru_api_runtime_capability(actor) or check)
                 else:
                     checks.append(check)
@@ -4829,11 +4828,13 @@ class PhysicsRepository:
             persisted = latest.get(check["capability_id"])
             resolved = persisted or check
             if check["capability_id"] == "mineru-api":
-                provider_check = self._mineru_api_runtime_capability(actor)
-                if provider_check:
-                    resolved = {**resolved, **provider_check}
-                    if not provider_check.get("checked_at") and persisted:
-                        resolved["checked_at"] = persisted.get("checked_at", "")
+                resolved = check
+                if check["status"] == "missing_credential":
+                    provider_check = self._mineru_api_runtime_capability(actor)
+                    if provider_check:
+                        resolved = {**check, **provider_check}
+                        if not provider_check.get("checked_at") and persisted:
+                            resolved["checked_at"] = persisted.get("checked_at", "")
             runtime_checks.append(resolved)
         return {"runtime_checks": runtime_checks}
 

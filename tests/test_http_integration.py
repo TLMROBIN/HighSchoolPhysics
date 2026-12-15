@@ -937,7 +937,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertIn("checks", body)
         self.assertTrue(
             {item["capability_id"] for item in body["checks"]}.issuperset(
-                {"paddleocr", "markitdown", "mineru-local", "playwright-pdf"}
+                {"paddleocr", "markitdown", "playwright-pdf"}
             )
         )
 

@@ -43,6 +43,7 @@ SAFE_FAILURES = {
     "mineru_api_rejected": "MinerU rejected the cloud parsing request. Check the token and account quota.",
     "mineru_api_upload_failed": "The document could not be uploaded to MinerU.",
     "mineru_api_parse_failed": "MinerU could not parse this document.",
+    "mineru_cloud_consent_required": "此任务原使用本地解析。确认允许将文件发送到 MinerU 云端后可重试。",
     "provider_not_ready": "MinerU API is not configured or its saved credential cannot be opened.",
     "provider_daily_limit": "The configured daily MinerU file limit has been reached.",
     "invalid_adapter_output": "The conversion tool returned output that did not match the verified schema.",
@@ -63,14 +64,16 @@ def _later(seconds):
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def recover_expired_tasks(db_path=DEFAULT_DB_PATH):
+def recover_expired_tasks(db_path=DEFAULT_DB_PATH, *, task_id=None):
     conn = connect(db_path)
     try:
         now = _now()
         conn.execute("begin immediate")
         rows = conn.execute(
-            "select id,attempts,generation,lease_token,import_batch_id from document_parse_tasks where status='running' and input_document_id is not null and coalesce(lease_until,'')<?",
-            (now,),
+            """select id,attempts,generation,lease_token,import_batch_id from document_parse_tasks
+               where status='running' and input_document_id is not null and coalesce(lease_until,'')<?
+                 and (? is null or id=?)""",
+            (now, task_id, task_id),
         ).fetchall()
         if not rows:
             conn.rollback()
@@ -100,7 +103,7 @@ def recover_expired_tasks(db_path=DEFAULT_DB_PATH):
         conn.close()
 
 
-def claim_next_task(db_path=DEFAULT_DB_PATH):
+def claim_next_task(db_path=DEFAULT_DB_PATH, *, task_id=None):
     conn = connect(db_path)
     try:
         conn.execute("begin immediate")
@@ -114,8 +117,9 @@ def claim_next_task(db_path=DEFAULT_DB_PATH):
             """select id,school_id,input_document_id,original_paper_id,import_batch_id,created_by,generation,attempts,parser_mode
                from document_parse_tasks where status='queued' and input_document_id is not null
                  and coalesce(cancel_requested,0)=0 and coalesce(available_at,'')<=?
+                 and (? is null or id=?)
                order by created_at,id limit 1""",
-            (_now(),),
+            (_now(), task_id, task_id),
         ).fetchone()
         if row is None:
             conn.rollback()
@@ -346,7 +350,9 @@ def process_task(task, db_path=DEFAULT_DB_PATH, document_root=None, converter=No
             "timeout_seconds": MAX_CONVERSION_SECONDS,
             "cancel_event": heartbeat.cancelled,
         }
-        if task.get("parser_mode") == "mineru_api":
+        if Path(original_name).suffix.lower() in (".pdf", ".doc"):
+            if task.get("parser_mode") != "mineru_api":
+                raise AdapterError("mineru_cloud_consent_required", "Cloud upload was not approved for this historical task")
             converter_options["api_config"] = _mineru_api_config(
                 db_path, task["school_id"], task_id
             )

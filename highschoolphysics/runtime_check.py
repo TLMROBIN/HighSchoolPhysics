@@ -84,7 +84,7 @@ def main(argv=None):
     if args.db:
         capabilities = [
             _database_mineru_api_check(item, args.db)
-            if item["capability_id"] == "mineru-api" else item
+            if item["capability_id"] == "mineru-api" and item["status"] == "missing_credential" else item
             for item in capabilities
         ]
     payload = {
