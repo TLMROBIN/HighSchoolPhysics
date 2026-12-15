@@ -959,10 +959,15 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         body.append('<h3>作答情况导入</h3><div class="response-import-entries"><section class="response-import-entry"><h4>表格文件导入</h4><p>支持 CSV / XLSX。列名：学生姓名、题号、学生答案、得分；可增加满分、班级、结果。实验题和解答题可以只填得分。仅得分记录如需判定对错，请同时填写满分；没有满分时保留得分并待复核。重名学生请填写班级或学号。</p>')
         numbering='<label>题号对应方式<select name="numbering"><option value="position">作答序号（下方小问序号）</option><option value="paper">原卷题号与小问标签</option></select></label>'
         body.append(form('answers',hidden('assessment_id',aid)+hidden('source_type','answers')+hidden('source_name','教师表格导入')+numbering+'<label>选择表格文件<input type="file" class="answers-file" accept=".csv,.xlsx"></label><button type="button" data-response-template>下载 CSV 模板</button><label>表格内容<textarea name="csv" rows="6" placeholder="学生姓名,题号,学生答案,得分,满分,班级&#10;张三,1,A,,,"></textarea></label><button>预览表格</button><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>确认保存</button>'))
-        body.append('</section><section class="response-import-entry"><h4>答题卡扫描件导入</h4><p>上传 PDF、PNG 或 JPEG。系统调用 OCR 与视觉模型识别学生、提取答案并自动批改；匹配不唯一、模糊笔迹和无法确定的结果会提示复核。每批最多 30 个文件、100 页、20MB。</p>')
-        if not c.execute("select 1 from provider_configs where school_id=? and provider_kind='llm' and enabled=1",(user['school_id'],)).fetchone():
-            body.append('<p class="teacher-empty-note">当前尚未配置视觉模型，请管理员在系统管理中配置支持图像输入的大模型后使用。</p>')
-        body.append(form('scan-upload',hidden('assessment_id',aid)+'<label>选择答题卡扫描件<input type="file" class="response-scan-files" accept=".pdf,.png,.jpg,.jpeg" multiple required></label><button>识别与自动批改</button><div class="scan-progress" hidden><label class="scan-progress-label">等待后台识别</label><progress max="100" aria-label="答题卡识别进度"></progress><p class="scan-progress-count" aria-live="polite"></p></div><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>确认保存识别结果</button>'))
+        from .providers import model_provider
+        scan_enabled = model_provider(c,user['school_id'],'answer_card_vision') is not None
+        body.append('</section><section class="response-import-entry"><h4>答题卡扫描件导入</h4>')
+        if scan_enabled:
+            body.append('<p>上传 PDF、PNG 或 JPEG。识别后请核对学生身份与作答预览。每批最多 30 个文件、100 页、20MB。</p>')
+        else:
+            body.append('<p class="teacher-empty-note">当前配置未授权视觉模型识别答题卡。请通过表格导入外部识别结果。</p>')
+        upload_controls = '<div%s><label>选择答题卡扫描件<input type="file" class="response-scan-files" accept=".pdf,.png,.jpg,.jpeg" multiple required></label><button>识别与自动批改</button></div>' % ('' if scan_enabled else ' hidden')
+        body.append(form('scan-upload',hidden('assessment_id',aid)+upload_controls+'<div class="scan-progress" hidden><label class="scan-progress-label">等待后台识别</label><progress max="100" aria-label="答题卡识别进度"></progress><p class="scan-progress-count" aria-live="polite"></p></div><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>确认保存识别结果</button>'))
         body.append('</section></div>')
         body.append(_unmatched_answer_cards(c, aid))
         body.append(_student_answer_cards(c, aid))
