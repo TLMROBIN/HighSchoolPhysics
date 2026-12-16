@@ -3,16 +3,19 @@ import getpass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 from pathlib import Path
 import re
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 import html
 import os
 import secrets
+import sqlite3
 from http.cookies import SimpleCookie
 
 from .question_difficulty import badge
 from .auth import AuthService, validate_password
+from .auth_timing import auth_outcome, auth_request, auth_stage, sqlite_busy
 from .campus_sso import (
     CONFIRM_SECONDS as CAMPUS_CONFIRM_SECONDS,
     CampusLoginError,
@@ -34,6 +37,7 @@ from .errors import (
     PasswordChangeRequired,
     PermissionDenied,
     ResourceNotFound,
+    StateConflict,
 )
 from .exporting import build_wrong_book_html
 from .exam_import import import_bundle, get_asset, stage_chunk, staged_bundle
@@ -41,7 +45,7 @@ from .exam_views import render_exams, image_html
 from .repository import PhysicsRepository, dumps, loads
 from . import learning, learning_views, question_bank, question_reports
 from .security import hash_password
-from .sso import OidcExchangeError, exchange_oidc_code_for_claims
+from .sso import OidcExchangeError, OidcUnavailable, exchange_oidc_code_for_claims
 from .public_assets import read_public_asset
 from .question_rendering import question_math_asset_tags
 from . import document_ingestion, document_views
@@ -3129,7 +3133,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         if path == "/login":
             query_params = parse_qs(parsed.query, keep_blank_values=True)
             if "token" in query_params:
-                self._handle_campus_prepare(parsed)
+                self._auth_route("campus_start", self._handle_campus_prepare, parsed)
                 return
             self._send_html(render_login_page("", self.demo_mode))
             return
@@ -3137,16 +3141,16 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             self._handle_logout()
             return
         if path == "/sso":
-            self._handle_campus_prepare(parsed)
+            self._auth_route("campus_start", self._handle_campus_prepare, parsed)
             return
         if path == "/sso/confirm":
-            self._handle_campus_confirmation(parsed)
+            self._auth_route("campus_prompt", self._handle_campus_confirmation, parsed)
             return
         if path == "/sso/login":
-            self._handle_sso_login()
+            self._auth_route("oidc_start", self._handle_sso_login)
             return
         if path == "/sso/callback":
-            self._handle_sso_callback(parsed)
+            self._auth_route("oidc_callback", self._handle_sso_callback, parsed)
             return
 
         conn = connect(self.db_path)
@@ -3520,7 +3524,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             self._handle_login()
             return
         if path == "/sso/confirm":
-            self._handle_campus_confirm()
+            self._auth_route("campus_confirm", self._handle_campus_confirm)
             return
 
         if path.startswith('/api/question-bank/'):
@@ -4313,8 +4317,33 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _auth_route(self, route, action, *args):
+        with auth_request(route):
+            try:
+                action(*args)
+            except sqlite3.OperationalError as exc:
+                if not sqlite_busy(exc):
+                    auth_outcome("database_error")
+                    raise
+                auth_outcome("sqlite_busy")
+                if route.startswith("campus"):
+                    stripped = self._format_cookie(
+                        _CAMPUS_COOKIE, "", path=self._campus_confirm_cookie_path(),
+                        max_age=0, secure=self._request_scheme() == "https",
+                    )
+                    self._send_campus_html(
+                        "<p>登录服务繁忙，请从校园中台重新打开高中物理闭环系统。</p>",
+                        status=HTTPStatus.SERVICE_UNAVAILABLE, set_cookies=(stripped,),
+                    )
+                else:
+                    self._send_error(HTTPStatus.SERVICE_UNAVAILABLE, "登录服务繁忙，请从登录入口重新发起。")
+
+    def _auth_connection(self):
+        with auth_stage("sqlite_connect"):
+            return connect(self.db_path, busy_timeout_ms=750)
+
     def _handle_sso_login(self, *, change_password=False):
-        conn = connect(self.db_path)
+        conn = self._auth_connection()
         try:
             repo = PhysicsRepository(conn)
             provider = repo.enabled_oidc_provider()
@@ -4326,10 +4355,12 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 "https" if self.headers.get("X-Forwarded-Proto") == "https" else "http",
                 "%s%s" % (self.headers.get("X-Forwarded-Host") or self.headers.get("Host"), forwarded_prefix),
             )
-            login = repo.start_sso_login(provider["id"], redirect_uri)
+            with auth_stage("oidc_state_write"):
+                login = repo.start_sso_login(provider["id"], redirect_uri)
             target = login["authorization_url"]
             if change_password:
                 target += "&kc_action=UPDATE_PASSWORD"
+            auth_outcome("redirect")
             self._redirect(target)
         finally:
             conn.close()
@@ -4341,7 +4372,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         if not code or not state:
             self._send_error(HTTPStatus.BAD_REQUEST, "Missing SSO callback parameters")
             return
-        conn = connect(self.db_path)
+        conn = self._auth_connection()
         try:
             state_row = conn.execute(
                 "select * from sso_login_states where state = ?",
@@ -4360,6 +4391,8 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             repo = PhysicsRepository(conn)
             client_config = json.loads(provider["client_config_json"])
             client_secret = repo._provider_secret_store().decrypt(provider["secret_ciphertext"])
+            with auth_stage("oidc_state_claim"):
+                repo.claim_sso_callback(state)
             claims, id_token_hint = exchange_oidc_code_for_claims(
                 client_config,
                 client_secret,
@@ -4368,11 +4401,15 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 state_row["redirect_uri"],
                 include_id_token_hint=True,
             )
-            result = repo.complete_sso_callback(state, claims)
-            session = AuthService(conn).session_for_user(
-                result["user"]["id"],
-                self.headers.get("User-Agent", ""),
-            )
+            with auth_stage("oidc_binding"):
+                result = repo.complete_sso_callback(state, claims, claimed=True, commit=False)
+            with auth_stage("session_write"):
+                session = AuthService(conn).session_for_user(
+                    result["user"]["id"], self.headers.get("User-Agent", ""),
+                    commit=False,
+                )
+                conn.commit()
+            auth_outcome("success")
             self.send_response(HTTPStatus.SEE_OTHER)
             target = self._home_for(session.user)
             self.send_header("Location", target)
@@ -4386,7 +4423,14 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     "hsp_id_token_hint=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000" % id_token_hint,
                 )
             self.end_headers()
+        except OidcUnavailable:
+            auth_outcome("idp_unavailable")
+            self._send_error(HTTPStatus.SERVICE_UNAVAILABLE, "统一认证暂不可用，请从登录入口重新发起。")
+        except StateConflict:
+            auth_outcome("state_conflict")
+            self._send_error(HTTPStatus.CONFLICT, "此次登录已处理，请从登录入口重新发起。")
         except (PermissionDenied, OidcExchangeError) as exc:
+            auth_outcome("identity_rejected")
             self._send_error(HTTPStatus.UNAUTHORIZED, str(exc))
         finally:
             conn.close()
@@ -4466,10 +4510,12 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         else:
             token_values = parse_qs(parsed.query, keep_blank_values=True).get("token") or []
             token = token_values[0] if len(token_values) == 1 else ""
-        conn = connect(self.db_path)
+        conn = self._auth_connection()
         try:
-            ticket = prepare_campus_login(conn, token)
+            with auth_stage("campus_prepare"):
+                ticket = prepare_campus_login(conn, token)
         except CampusLoginError as exc:
+            auth_outcome("idp_unavailable" if exc.status == 503 else "identity_rejected")
             error = "unavailable" if exc.status == 503 else "invalid"
             self.send_response(HTTPStatus.SEE_OTHER)
             self.send_header("Location", f"/sso/confirm?error={error}")
@@ -4482,6 +4528,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             )
             self.end_headers()
         else:
+            auth_outcome("confirmation_required")
             self.send_response(HTTPStatus.SEE_OTHER)
             self.send_header("Location", "/sso/confirm")
             self.send_header("Cache-Control", "no-store")
@@ -4516,7 +4563,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             )
             return
         ticket = self._cookie_value(_CAMPUS_COOKIE)
-        conn = connect(self.db_path)
+        conn = self._auth_connection()
         try:
             pending = pending_campus_login(conn, ticket) if ticket and not error else None
         finally:
@@ -4561,15 +4608,18 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 set_cookies=(clear_confirm,),
             )
             return
-        conn = connect(self.db_path)
+        conn = self._auth_connection()
         try:
-            user = confirm_campus_login(conn, ticket)
-            session = AuthService(conn).session_for_user(
-                user["id"],
-                self.headers.get("User-Agent", ""),
-                source="campus_sso",
-            )
+            with auth_stage("campus_binding"):
+                user = confirm_campus_login(conn, ticket)
+            with auth_stage("session_write"):
+                session = AuthService(conn).session_for_user(
+                    user["id"],
+                    self.headers.get("User-Agent", ""),
+                    source="campus_sso",
+                )
         except CampusLoginError as exc:
+            auth_outcome("idp_unavailable" if exc.status == 503 else "identity_rejected")
             self._send_campus_html(
                 f"<p>{escape(str(exc))}</p>",
                 status=exc.status,
@@ -4580,6 +4630,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             conn.close()
 
         target = self._home_for(session.user)
+        auth_outcome("success")
         self.send_response(HTTPStatus.SEE_OTHER)
         self.send_header("Location", target)
         self.send_header("Cache-Control", "no-store")
@@ -5284,6 +5335,11 @@ def main(argv=None):
     )
     parser.add_argument("--school-name", default="本地学校")
     args = parser.parse_args(argv)
+    auth_logger = logging.getLogger("highschoolphysics.auth")
+    auth_logger.setLevel(logging.INFO)
+    if not auth_logger.handlers:
+        auth_logger.addHandler(logging.StreamHandler())
+    auth_logger.propagate = False
     db_path = Path(args.db)
     if args.init_admin:
         ensure_database(db_path, demo_mode=False)

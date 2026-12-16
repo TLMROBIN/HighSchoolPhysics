@@ -4,12 +4,21 @@ import base64
 import hashlib
 import json
 import secrets
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from .auth_timing import auth_stage
+
+
+OIDC_IO_TIMEOUT_SECONDS = 2.5
+OIDC_MAX_RESPONSE_BYTES = 512 * 1024
 
 class OidcExchangeError(ValueError):
+    pass
+
+
+class OidcUnavailable(OidcExchangeError):
     pass
 
 
@@ -63,6 +72,24 @@ def normalize_oidc_claims(claims):
     }
 
 
+def _read_json(request, rejection):
+    try:
+        with urlopen(request, timeout=OIDC_IO_TIMEOUT_SECONDS) as response:
+            body = response.read(OIDC_MAX_RESPONSE_BYTES + 1)
+        if len(body) > OIDC_MAX_RESPONSE_BYTES:
+            raise ValueError("OIDC response is too large")
+        payload = json.loads(body)
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid OIDC response")
+        return payload
+    except HTTPError as exc:
+        if exc.code >= 500 or exc.code == 429:
+            raise OidcUnavailable("统一认证暂不可用，请从登录入口重新发起。") from None
+        raise OidcExchangeError(rejection) from None
+    except (URLError, OSError, ValueError):
+        raise OidcUnavailable("统一认证暂不可用，请从登录入口重新发起。") from None
+
+
 def _post_form(url, data):
     encoded = urlencode(data).encode("utf-8")
     request = Request(
@@ -70,20 +97,12 @@ def _post_form(url, data):
         data=encoded,
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
-    try:
-        with urlopen(request, timeout=10) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        raise OidcExchangeError("OIDC token exchange failed") from exc
+    return _read_json(request, "OIDC token exchange failed")
 
 
 def _get_json(url, access_token):
     request = Request(url, headers={"Authorization": "Bearer %s" % access_token})
-    try:
-        with urlopen(request, timeout=10) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        raise OidcExchangeError("OIDC userinfo request failed") from exc
+    return _read_json(request, "OIDC userinfo request failed")
 
 
 def _decode_jwt_payload_without_verification(token):
@@ -115,11 +134,13 @@ def exchange_oidc_code_for_claims(
     }
     if client_secret:
         data["client_secret"] = client_secret
-    token_payload = _post_form(token_endpoint, data)
+    with auth_stage("oidc_token"):
+        token_payload = _post_form(token_endpoint, data)
     id_token = token_payload.get("id_token")
     access_token = token_payload.get("access_token")
     if config.get("userinfo_endpoint") and access_token:
-        claims = _get_json(config["userinfo_endpoint"], access_token)
+        with auth_stage("oidc_userinfo"):
+            claims = _get_json(config["userinfo_endpoint"], access_token)
     elif id_token:
         claims = _decode_jwt_payload_without_verification(id_token)
     else:

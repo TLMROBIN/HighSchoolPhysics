@@ -15,6 +15,8 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
+from .auth_timing import auth_stage
+
 CONFIRM_SECONDS = 120
 DEFAULT_CONFIG_FILE = "/home/yub/.hsp-campus-sso/config.json"
 _GRADE_NUMBERS = {"高一": "1", "高二": "2", "高三": "3"}
@@ -184,7 +186,8 @@ def _ticket_hash(ticket):
 def prepare_campus_login(conn, token):
     """Verify the campus token against the roster and store a short-lived ticket."""
     config = load_campus_config()
-    identity = verify_campus_token(token, config)
+    with auth_stage("campus_token"):
+        identity = verify_campus_token(token, config)
     campus_roster_entry(identity, config)
     now = int(time())
     if conn.in_transaction:
@@ -373,16 +376,17 @@ def _existing_account(conn, local_school_id, identity, entry):
                 return dict(exact[0])
             raise CampusLoginError("高中物理闭环系统原账号需要核对，请联系管理员", 403)
 
-    rows = conn.execute(
+    conn.create_function("campus_normalized_name", 1, normalized_name, deterministic=True)
+    same_name = conn.execute(
         """
         select u.*, cg.name as class_name, cg.grade as class_grade
         from users u
         left join class_groups cg on cg.id = u.class_id
-        where u.school_id = ? and u.role = ?
+        where u.school_id = ? and u.role = ? and campus_normalized_name(u.display_name) = ?
         """,
-        (local_school_id, identity["role"]),
+        (local_school_id, identity["role"], identity["name"]),
     ).fetchall()
-    same_name = [dict(row) for row in rows if normalized_name(row["display_name"]) == identity["name"]]
+    same_name = [dict(row) for row in same_name]
     if same_name:
         class_name = entry.get("class_name")
         if (

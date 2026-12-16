@@ -56,7 +56,7 @@ class AuthService:
         user.pop("password_hash", None)
         return LoginResult(token=token, user=user)
 
-    def session_for_user(self, user_id, user_agent="", source="sso"):
+    def session_for_user(self, user_id, user_agent="", source="sso", *, commit=True):
         if source not in ("sso", "campus_sso"):
             raise ValueError("Unsupported external session source")
         row = self.conn.execute(
@@ -77,7 +77,8 @@ class AuthService:
         )
         audit_action = "campus_sso_login" if source == "campus_sso" else "sso_login"
         self._identity_audit(row["id"], audit_action, row["id"], {"user_agent": user_agent})
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         user = _row_to_dict(row)
         user.pop("password_hash", None)
         return LoginResult(token=token, user=user)

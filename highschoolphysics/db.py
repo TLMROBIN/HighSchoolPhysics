@@ -15,18 +15,17 @@ DOCUMENT_INGESTION_SCHEMA_VERSION = 12
 TAGGING_QUEUE_SCHEMA_VERSION = 13
 
 
-def connect(path=DEFAULT_DB_PATH):
+def connect(path=DEFAULT_DB_PATH, *, busy_timeout_ms=5000):
     path = Path(path)
     if path.parent:
         path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=5.0)
+    conn = sqlite3.connect(str(path), timeout=busy_timeout_ms / 1000)
     conn.row_factory = sqlite3.Row
     conn.execute("pragma foreign_keys = on")
-    conn.execute("pragma busy_timeout = 5000")
     if str(path) != ":memory:":
         # Simultaneous first connections can both try to convert a copied DB to WAL.
         # SQLITE_BUSY during a journal transition does not always honor busy_timeout.
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + busy_timeout_ms / 1000
         try:
             while True:
                 try:

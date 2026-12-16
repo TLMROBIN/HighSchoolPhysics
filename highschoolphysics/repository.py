@@ -5420,7 +5420,18 @@ class PhysicsRepository:
         )
         return binding_id
 
-    def complete_sso_callback(self, state, claims):
+    def claim_sso_callback(self, state):
+        updated = self.conn.execute(
+            "update sso_login_states set status='exchanging' where state=? and status='pending'",
+            (state,),
+        )
+        self.conn.commit()
+        if updated.rowcount != 1:
+            raise StateConflict("SSO state is invalid or already consumed")
+
+    def complete_sso_callback(self, state, claims, *, claimed=False, commit=True):
+        if not self.conn.in_transaction:
+            self.conn.execute("begin immediate")
         state_row = self.conn.execute(
             """
             select *
@@ -5429,7 +5440,9 @@ class PhysicsRepository:
             """,
             (state,),
         ).fetchone()
-        if state_row is None or state_row["status"] != "pending":
+        expected_status = "exchanging" if claimed else "pending"
+        if state_row is None or state_row["status"] != expected_status:
+            self.conn.rollback()
             raise StateConflict("SSO state is invalid or already consumed")
         provider = self.conn.execute(
             "select * from auth_provider_configs where id = ?",
@@ -5500,6 +5513,9 @@ class PhysicsRepository:
             )
         else:
             identity_id = existing["id"]
+            if existing["user_id"] != user["id"]:
+                self.conn.rollback()
+                raise PermissionDenied("SSO identity does not match the bound account")
         binding_id = self._record_external_binding(
             provider["school_id"],
             provider["id"],
@@ -5537,9 +5553,11 @@ class PhysicsRepository:
         )
         # Password lifecycle is owned by the verified identity provider.
         # Legacy local temporary-password flags must not block an SSO account.
-        self.conn.execute("update users set must_change_password=0 where id=?", (user["id"],))
+        if user["must_change_password"]:
+            self.conn.execute("update users set must_change_password=0 where id=?", (user["id"],))
         user = self.conn.execute("select * from users where id=?", (user["id"],)).fetchone()
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         return {
             "user": row_to_dict(user),
             "identity_account_id": identity_id,
