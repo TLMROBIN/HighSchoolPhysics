@@ -24,10 +24,16 @@ def _database_mineru_api_check(check, db_path):
         ).fetchone()
         if table is None:
             return check
-        schools = conn.execute(
-            "select distinct school_id from provider_configs where provider_kind='mineru_api' order by school_id"
-        )
-        provider = next((active for row in schools if (active := model_provider(conn, row["school_id"], "mineru_api"))), None)
+        if conn.execute("select 1 from sqlite_master where type='table' and name='provider_purpose_routes'").fetchone():
+            schools = conn.execute(
+                "select distinct school_id from provider_configs where provider_kind='mineru_api' order by school_id"
+            )
+            provider = next((active for row in schools if (active := model_provider(conn, row["school_id"], "mineru_api"))), None)
+        else:
+            provider = conn.execute(
+                """select * from provider_configs where provider_kind='mineru_api' and enabled=1
+                   order by updated_at desc,created_at desc limit 1"""
+            ).fetchone()
     except sqlite3.Error:
         return {**check, "status": "failed", "detail": "Saved MinerU API provider state could not be read"}
     finally:
@@ -47,13 +53,13 @@ def _database_mineru_api_check(check, db_path):
     test_status = (provider["last_test_status"] or "").lower()
     if test_status == "ready":
         status = "ready"
-        detail = "Enabled MinerU API provider %s has a successful saved connection test" % provider["provider_name"]
+        detail = "Enabled MinerU API provider %s has a successful saved local configuration check" % provider["provider_name"]
     elif test_status in ("failed", "error"):
         status = "failed"
-        detail = "Enabled MinerU API provider %s has a failed saved connection test" % provider["provider_name"]
+        detail = "Enabled MinerU API provider %s has a failed saved local configuration check" % provider["provider_name"]
     else:
         status = "configured"
-        detail = "Enabled MinerU API provider %s has not passed a saved connection test" % provider["provider_name"]
+        detail = "Enabled MinerU API provider %s has not passed a saved local configuration check" % provider["provider_name"]
     return {
         **check,
         "status": status,

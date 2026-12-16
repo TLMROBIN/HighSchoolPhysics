@@ -4876,13 +4876,13 @@ class PhysicsRepository:
         if last_test_status == "ready":
             status = "ready"
             detail = row["last_test_detail"] or (
-                "MinerU API provider configured for %s; saved connection check passed"
+                "MinerU API provider configured for %s; saved local configuration check passed"
                 % row["provider_name"]
             )
         elif last_test_status in ("failed", "error"):
             status = "failed"
             detail = row["last_test_detail"] or (
-                "MinerU API provider %s failed its saved connection check"
+                "MinerU API provider %s failed its saved local configuration check"
                 % row["provider_name"]
             )
         else:

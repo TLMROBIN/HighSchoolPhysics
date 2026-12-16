@@ -496,9 +496,9 @@ def parse_generated_card(content):
 def generate(repo,cfg,job):
     from .llm import _chat_completions_endpoint,LLMProviderError
     from .providers import model_provider
-    cfg = model_provider(repo.conn, job['school_id'], 'diagnosis', config_id=cfg['id'])
-    if cfg is None:
-        raise LLMProviderError('model_purpose_denied', '大模型配置不允许生成错题诊断')
+    current = model_provider(repo.conn, job['school_id'], 'diagnosis', config_id=cfg['id'])
+    if current is None or any(current[key] != cfg[key] for key in ('model_name', 'key_version', 'api_endpoint')):
+        raise LLMProviderError('diagnosis_config_changed', '生效诊断模型已变化，任务等待新配置')
     claimed=repo.conn.execute("""select 1 from diagnostic_jobs where id=? and school_id=? and question_id=?
         and fingerprint=? and status='running' and lease_token=? and lease_until>?""",
         (job['id'],job['school_id'],job['question_id'],job['fingerprint'],job['lease_token'],now())).fetchone()
@@ -568,24 +568,29 @@ def run_once(db_path):
     from .repository import PhysicsRepository
     c=connect(db_path)
     try:
-        if not c.execute("select 1 from sqlite_master where type='table' and name='diagnostic_jobs'").fetchone():
+        if c.execute("""select count(*) from sqlite_master where type='table'
+            and name in ('diagnostic_jobs','provider_purpose_routes')""").fetchone()[0] != 2:
             initialize_database(c)
         from .learning import enabled
         if not enabled(c):
             return None
         repo=PhysicsRepository(c)
-        c.execute('begin immediate')
         c.execute("""update diagnostic_jobs set status='failed',error_code='lease_expired',
             lease_token=null,lease_until=null where status='running' and lease_until<?""",(now(),))
-        # Skip schools without credentials and process old queued rows in bounded batches.
-        rows = c.execute("""select * from diagnostic_jobs j
+        c.commit()
+        schools = [row[0] for row in c.execute("""select distinct school_id from provider_configs
+            where provider_kind in ('diagnosis','llm') and enabled=1""") if provider(c, row[0]) is not None]
+        if not schools:
+            return None
+        slots = ",".join("?" for _ in schools)
+        # Reconstruct the question outside SQLite's single-writer section.
+        rows = c.execute(f"""select * from diagnostic_jobs j
             where j.status in ('queued','waiting_config') and j.attempts<3
               and (j.lease_until is null or j.lease_until<=?)
               and not exists(select 1 from diagnostic_cards c where c.school_id=j.school_id
                   and c.question_id=j.question_id and c.fingerprint=j.fingerprint)
-              and exists(select 1 from provider_configs p where p.school_id=j.school_id
-                  and p.provider_kind in ('diagnosis','llm') and p.enabled=1)
-            order by (j.error_code='student_requested') desc,j.updated_at,j.id limit 100""",(now(),)).fetchall()
+              and j.school_id in ({slots})
+            order by (j.error_code='student_requested') desc,j.updated_at,j.id limit 100""",(now(), *schools)).fetchall()
         for row in rows:
             job=dict(row)
             try:
@@ -595,16 +600,29 @@ def run_once(db_path):
             if data is not None:
                 break
             c.execute("""update diagnostic_jobs set status='waiting_wrong',error_code='diagnosis_wrong_ineligible',
-                lease_until=null,lease_token=null where id=?""",(job['id'],))
-        else:
+                lease_until=null,lease_token=null where id=? and status in ('queued','waiting_config')
+                and attempts=? and (lease_until is null or lease_until<=?)""",(job['id'],job['attempts'],now()))
             c.commit()
+        else:
             return None
+        c.execute('begin immediate')
         cfg=provider(c,job['school_id'])
+        if cfg is None:
+            c.rollback()
+            return None
         token=uuid.uuid4().hex
         job['attempts']+=1
         job['lease_token']=token
-        c.execute("""update diagnostic_jobs set status='running',attempts=?,lease_until=?,lease_token=?,updated_at=?
-            where id=?""",(job['attempts'],(datetime.now(timezone.utc)+timedelta(seconds=240)).isoformat(),token,now(),job['id']))
+        claimed = c.execute("""update diagnostic_jobs set status='running',attempts=?,lease_until=?,lease_token=?,updated_at=?
+            where id=? and status in ('queued','waiting_config') and attempts=?
+            and (lease_until is null or lease_until<=?) and not exists(
+                select 1 from diagnostic_cards dc where dc.school_id=diagnostic_jobs.school_id
+                and dc.question_id=diagnostic_jobs.question_id and dc.fingerprint=diagnostic_jobs.fingerprint)""",
+            (job['attempts'],(datetime.now(timezone.utc)+timedelta(seconds=240)).isoformat(),token,now(),
+             job['id'],job['attempts']-1,now()))
+        if claimed.rowcount != 1:
+            c.rollback()
+            return None
         c.commit()
         try:
             card=generate(repo,cfg,job)
@@ -616,6 +634,12 @@ def run_once(db_path):
         except Exception as exc:
             c.rollback()
             code=getattr(exc,'code','generation_failed')
+            if code == 'diagnosis_config_changed':
+                c.execute("""update diagnostic_jobs set status='waiting_config',attempts=attempts-1,
+                    error_code=?,updated_at=?,lease_until=null,lease_token=null where id=? and lease_token=?""",
+                    (code,now(),job['id'],token))
+                c.commit()
+                return {'diagnostic_job_id':job['id']}
             transient=code in {'diagnosis_network_error','diagnosis_http_408','diagnosis_http_429',
                                'diagnosis_http_500','diagnosis_http_502','diagnosis_http_503','diagnosis_http_504'}
             status='failed'

@@ -215,7 +215,7 @@ class RuntimeCliTests(unittest.TestCase):
                 if item["capability_id"] == "mineru-api"
             )
             self.assertEqual(mineru_api["status"], "ready")
-            self.assertIn("successful saved connection test", mineru_api["detail"])
+            self.assertIn("successful saved local configuration check", mineru_api["detail"])
             self.assertEqual(mineru_api["version"], "vlm")
 
 

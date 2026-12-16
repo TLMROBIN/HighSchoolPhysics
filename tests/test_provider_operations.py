@@ -1,13 +1,15 @@
 import io
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 from zipfile import ZipFile
 
-from highschoolphysics import provider_operations as ops
+from highschoolphysics import diagnosis, learning, provider_operations as ops, student_learning
 from highschoolphysics.db import connect, initialize_database, seed_demo_data
 from highschoolphysics.errors import InvalidRequest, PermissionDenied, StateConflict
 from highschoolphysics.exam_review import AI_FIELDS
@@ -166,3 +168,35 @@ class ProviderOpsTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidRequest, "预算"):
             ops.smoke(self.repo, self.admin, self.request("question_tagging", "connection"))
         self.assertEqual([("POST", "/v1/chat/completions")], self.calls)
+
+    def test_worker_keeps_paused_jobs_and_generates_after_switch_to_shared(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "worker.sqlite3"
+            conn = connect(path)
+            self.addCleanup(conn.close)
+            initialize_database(conn)
+            seed_demo_data(conn)
+            repo = PhysicsRepository(conn)
+            admin = repo._actor("user-admin")
+            repo.resolve_review_item("user-teacher-li", "resp-1001-q2", "C", "合成复核")
+            repo.grade_assessment("user-teacher-li", "assess-week-1", publish=True)
+            learning.migrate(conn)
+            wrong = student_learning.wrongs(repo, repo._actor("stu-1001"))[0]
+            eligible = diagnosis.question_input(repo, wrong["question_id"], snapshot=wrong["snapshot"])
+            diagnosis.enqueue(repo, wrong["question_id"], eligible)
+            conn.commit()
+            shared = repo.save_provider_config(
+                admin["id"], "llm", "Shared", "fixture-shared", "synthetic-worker-key",
+                self.endpoint, True,
+            )
+            ops.select(repo, admin, {"purpose": "diagnosis", "selection": "paused"})
+            self.assertIsNone(diagnosis.run_once(path))
+            self.assertEqual(0, conn.execute("select attempts from diagnostic_jobs").fetchone()[0])
+            self.assertEqual([], self.calls)
+            ops.select(repo, admin, {"purpose": "diagnosis", "selection": "follow"})
+            self.assertIsNotNone(diagnosis.run_once(path))
+            self.assertEqual("model:fixture-shared", conn.execute("select source from diagnostic_cards").fetchone()[0])
+            self.assertEqual(("success", shared["key_version"]), tuple(conn.execute(
+                "select outcome,key_version from provider_usage_events where request_type='diagnosis'"
+            ).fetchone()))
+            self.assertEqual([("POST", "/v1/chat/completions")], self.calls)
