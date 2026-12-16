@@ -3,6 +3,7 @@ import io
 import json
 import sqlite3
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -81,6 +82,54 @@ class VerifiedPaperTests(unittest.TestCase):
             return p.state.get('publication')
         finally:
             p.close()
+
+    def test_gaokao_runner_requires_arm_at_publication(self):
+        p = workflow.Pipeline(self.run)
+        self.addCleanup(p.close)
+        # Recreate the checkpoint immediately before the final content advancement.
+        p.state['paper']['title'] = '2023年高考物理试卷（合成）'
+        p.state['stage'] = 'watchdog_content'
+        del p.state['verified_publication']
+        p.save()
+        before = tuple(p.conn.iterdump())
+        before_question_count = p.conn.execute('select count(*) from questions').fetchone()[0]
+        run_args = ['--run', str(self.run)]
+
+        def invoke(entry, *args):
+            with redirect_stdout(io.StringIO()) as output:
+                status = entry(list(args) + run_args)
+            return status, output.getvalue()
+
+        status, output = invoke(workflow.main, 'run', '--steps', '2', '--interval', '0')
+        after = json.loads(p.path.read_text())
+        self.assertEqual((status, after['stage'], 'publish' in after['actions'],
+                          p.conn.execute('select count(*) from questions').fetchone()[0]),
+                         (2, 'publish', False, before_question_count), output)
+        self.assertEqual(json.loads((self.run / 'STOP.json').read_text())['reason'],
+                         'verified_publication_arm_required')
+        self.assertEqual(tuple(p.conn.iterdump()), before)
+
+        self.assertEqual(invoke(workflow.main, 'resume', '--reason', 'Arm before publishing'), (None, 'resumed\n'))
+        status, output = invoke(verified_paper.main, 'arm')
+        self.assertEqual((status, json.loads(output)['status']), (0, 'armed'))
+        self.assertEqual(tuple(p.conn.iterdump()), before)
+        self.assertEqual(invoke(workflow.main, 'run', '--steps', '1', '--interval', '0')[0], 0)
+        after = json.loads(p.path.read_text())
+        self.assertEqual(after['stage'], 'generate_tags')
+        self.assertEqual(len(after['publication']['published']), 20)
+        self.assertEqual(p.conn.execute('select count(*) from verified_paper_undo').fetchone()[0], 1)
+
+    def test_gaokao_run_directory_requires_arm_with_generic_title(self):
+        controlled = self.run.with_name('gaokao-synthetic')
+        self.run.rename(controlled)
+        p = workflow.Pipeline(controlled)
+        self.addCleanup(p.close)
+        del p.state['verified_publication']
+        before = tuple(p.conn.iterdump())
+        with self.assertRaisesRegex(workflow.Halt, 'verified_publication_arm_required'):
+            p.tick()
+        self.assertNotIn('publish', p.state['actions'])
+        self.assertEqual(tuple(p.conn.iterdump()), before)
 
     def test_exact_source_restore_and_single_batch_rollback(self):
         p = workflow.Pipeline(self.run)

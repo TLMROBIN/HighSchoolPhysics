@@ -1722,6 +1722,12 @@ class Pipeline:
         elif stage == 'watchdog_content':
             finished = self.watchdog_one()
         elif stage == 'publish':
+            # Cover existing controlled runs as well as dated gaokao manifests copied to another directory.
+            if (not self.state.get('verified_publication')
+                    and (self.directory.name.startswith('gaokao-')
+                         or re.search(r'20[0-9]{2}\s*年\s*(?:新?高考|普通高等学校招生全国统一考试)',
+                                      self.state['paper']['title']))):
+                raise Halt('verified_publication_arm_required')
             items = self.validate_inventory()
             if set(self.state.get('watchdog_content_done', [])) != set(self.state['sample']):
                 raise Halt('watchdog_not_complete')
