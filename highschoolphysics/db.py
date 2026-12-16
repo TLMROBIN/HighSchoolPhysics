@@ -1260,6 +1260,15 @@ def _initialize_legacy_schema(conn):
         create index if not exists idx_provider_usage_config_time
         on provider_usage_events(provider_config_id, created_at);
 
+        create index if not exists idx_admin_audit_school_time
+        on audit_events(school_id, created_at);
+
+        create index if not exists idx_admin_provider_usage_school_time
+        on provider_usage_events(school_id, created_at);
+
+        create index if not exists idx_admin_accounts_school_sort
+        on users(school_id, role, username, id);
+
         create index if not exists idx_provider_budget_windows_config
         on provider_budget_windows(provider_config_id, window_type, window_start);
 

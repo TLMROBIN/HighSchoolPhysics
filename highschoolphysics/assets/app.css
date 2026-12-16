@@ -1333,6 +1333,8 @@ select {
 
 .admin-tab-panel { display: none; }
 .admin-tab-panel.is-active { display: block; }
+.workspace-grid > [data-admin-section][data-state="loaded"],
+[data-admin-expand] > [data-admin-section][data-state="loaded"] { display: contents; }
 
 .admin-app-compact .workspace-grid {
   gap: 16px;

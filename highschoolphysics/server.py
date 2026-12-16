@@ -33,6 +33,7 @@ from .errors import (
     InvalidRequest,
     PasswordChangeRequired,
     PermissionDenied,
+    ResourceNotFound,
 )
 from .exporting import build_wrong_book_html
 from .exam_import import import_bundle, get_asset, stage_chunk, staged_bundle
@@ -53,7 +54,7 @@ from .question_export import (
 from .question_content import visible_question_asset_ids
 
 
-ASSET_VERSION = "20261216-webview83-v1"
+ASSET_VERSION = "20261216-admin-sections-v1"
 QUESTION_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
@@ -2392,13 +2393,13 @@ def render_admin_user_rows(items, class_groups):
     )
 
 
-def render_admin_app(user, dashboard):
-    taxonomy_summary = dashboard["taxonomy_summary"]
-    taxonomy_sources = dashboard["taxonomy_sources"]
+def _admin_view_values(user, dashboard):
+    taxonomy_summary = dashboard.get("taxonomy_summary", {})
+    taxonomy_sources = dashboard.get("taxonomy_sources", [])
     _mastery_trend, _mastery_grade_columns = _render_admin_mastery_analytics(
         dashboard.get("mastery_analytics", {"grades": [], "trends": []})
     )
-    taxonomy_nodes = dashboard["knowledge_nodes"]
+    taxonomy_nodes = dashboard.get("knowledge_nodes", [])
     taxonomy_node_by_id = {item["id"]: item for item in taxonomy_nodes}
     source_title_by_key = {
         item["source_key"]: item["title"] for item in taxonomy_sources
@@ -2414,20 +2415,15 @@ def render_admin_app(user, dashboard):
             current = taxonomy_node_by_id.get(current["parent_id"])
         return current["id"] if current and current.get("level") == 1 else ""
 
-    user_page_size = 12
-    all_user_items = dashboard["user_management"]
-    user_total = len(all_user_items)
-    user_total_pages = max(1, -(-user_total // user_page_size))
-    user_page_end = min(user_page_size, user_total)
-    # Only the first page is rendered into the initial HTML; the account
-    # table used to embed every user (hundreds of KB), which made /admin
-    # slow to transfer and parse. Other pages are fetched on demand via
-    # /api/admin/users.
+    page = dashboard.get("user_page", {"rows": [], "total": 0, "total_pages": 1})
+    user_total = page["total"]
+    user_total_pages = page["total_pages"]
+    user_page_end = len(page["rows"])
     user_rows = render_admin_user_rows(
-        all_user_items[:user_page_size],
+        page["rows"],
         dashboard.get("class_groups", []),
     )
-    active_ontology = dashboard["active_ontology_version"] or {
+    active_ontology = dashboard.get("active_ontology_version", None) or {
         "id": "",
         "version_label": "未发布",
         "status": "missing",
@@ -2435,11 +2431,11 @@ def render_admin_app(user, dashboard):
     ontology_rows = "".join(
         "<tr><td>%s</td><td>%s</td><td>%s</td></tr>"
         % (escape(item["version_label"]), escape(item["status"]), escape(item["source_summary"]))
-        for item in dashboard["ontology_versions"]
+        for item in dashboard.get("ontology_versions", [])
     )
     publish_options = "".join(
         "<option value='%s'>%s / %s</option>" % (escape(item["id"]), escape(item["version_label"]), escape(item["status"]))
-        for item in dashboard["ontology_versions"]
+        for item in dashboard.get("ontology_versions", [])
         if item["status"] in ("draft", "review")
     )
     if not publish_options:
@@ -2490,7 +2486,7 @@ def render_admin_app(user, dashboard):
             escape(item["target_name"]),
             "启用" if item["enabled"] else "停用",
         )
-        for item in dashboard["knowledge_edges"]
+        for item in dashboard.get("knowledge_edges", [])
     )
     ability_rows = "".join(
         "<tr><td>%s</td><td>%s</td></tr>"
@@ -2498,11 +2494,11 @@ def render_admin_app(user, dashboard):
             escape(item["name"]),
             "启用" if item["enabled"] else "停用",
         )
-        for item in dashboard["ability_tags"]
+        for item in dashboard.get("ability_tags", [])
     )
     ability_options = "".join(
         "<option value='%s'>%s %s</option>" % (escape(item["id"]), escape(item["stable_code"]), escape(item["name"]))
-        for item in dashboard["ability_tags"]
+        for item in dashboard.get("ability_tags", [])
     )
     literacy_options = "".join(
         "<option value='%s'>%s %s</option>" % (
@@ -2510,7 +2506,7 @@ def render_admin_app(user, dashboard):
             escape(item["stable_code"]),
             escape(item["name"]),
         )
-        for item in dashboard["literacy_tags"]
+        for item in dashboard.get("literacy_tags", [])
     )
     literacy_parent_options = "<option value=''>顶级素养</option>" + "".join(
         "<option value='%s'>%s %s</option>" % (
@@ -2518,7 +2514,7 @@ def render_admin_app(user, dashboard):
             escape(item["stable_code"]),
             escape(item["name"]),
         )
-        for item in dashboard["literacy_tags"]
+        for item in dashboard.get("literacy_tags", [])
         if item["level"] == 1
     )
     literacy_rows = "".join(
@@ -2534,7 +2530,7 @@ def render_admin_app(user, dashboard):
             ),
             "启用" if item["enabled"] else "停用",
         )
-        for item in dashboard["literacy_tags"]
+        for item in dashboard.get("literacy_tags", [])
     )
     source_rows = "".join(
         "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
@@ -2550,20 +2546,10 @@ def render_admin_app(user, dashboard):
     default_nodes = [
         item for item in taxonomy_nodes if item.get("is_default")
     ]
-    level_counts = {
+    level_counts = dashboard.get("level_counts") or {
         level: sum(1 for item in default_nodes if item["level"] == level)
         for level in (1, 2, 3)
     }
-    llm_rows = "".join(
-        "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
-        % (
-            escape(item["provider_name"]),
-            escape(item["model_name"]),
-            escape(item["key_masked"] or "后端保存"),
-            escape(item["last_test_status"] or ""),
-        )
-        for item in dashboard["llm_provider_configs"]
-    )
     audit_rows = "".join(
         "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
         % (
@@ -2572,22 +2558,22 @@ def render_admin_app(user, dashboard):
             escape(item["action"]),
             escape(item["resource_type"]),
         )
-        for item in dashboard["audit_events"][-12:]
+        for item in dashboard.get("audit_events", [])[-12:]
     )
     parse_rows = "".join(
         "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
         % (escape(item["file_name"]), escape(item["parser"]), escape(item["status"]), escape(item["failure_reason"]))
-        for item in dashboard["document_parse_tasks"]
+        for item in dashboard.get("document_parse_tasks", [])
     )
     privacy_rows = "".join(
         "<tr><td>%s</td><td>%s</td><td>%s</td></tr>"
         % (escape(item["basis"]), escape(item["retention_policy"]), escape(item["status"]))
-        for item in dashboard["privacy_consent_records"]
+        for item in dashboard.get("privacy_consent_records", [])
     )
     identity_rows = "".join(
         "<tr><td>%s</td><td>%s</td><td>%s</td></tr>"
         % (escape(item["provider_name"]), escape(item["issuer"]), escape(item["enabled"]))
-        for item in dashboard["auth_provider_configs"]
+        for item in dashboard.get("auth_provider_configs", [])
     )
     if not identity_rows:
         identity_rows = "<tr><td>local</td><td>内置账号</td><td>1</td></tr>"
@@ -2604,17 +2590,6 @@ def render_admin_app(user, dashboard):
     )
     if not pdf_export_rows:
         pdf_export_rows = "<tr><td colspan='5'>暂无 PDF 导出任务</td></tr>"
-    reset_user_options = "".join(
-        "<option value='%s'>%s / %s / %s</option>"
-        % (
-            escape(item["id"]),
-            escape(item["username"]),
-            escape(item["display_name"]),
-            escape(item["role"]),
-        )
-        for item in dashboard["user_management"]
-        if item["status"] == "active" and item["id"] != user["id"]
-    )
     export_options_json = escape(
         dumps(
             {
@@ -2656,43 +2631,8 @@ def render_admin_app(user, dashboard):
             detail=escape(item.get("detail") or ""),
             checked_at=escape(item.get("checked_at") or "尚未记录管理员检查"),
         )
-        for item in dashboard["production_readiness"]["runtime_checks"]
+        for item in dashboard.get("production_readiness", {}).get("runtime_checks", [])
     )
-    provider_rows = "".join(
-        """
-        <tr>
-          <td>{kind}</td><td>{name}</td><td>{model}</td>
-          <td>{enabled}</td><td>{secret}</td>
-          <td>{daily} 次/日，{monthly} 分/月，{per_call} 分/次</td>
-          <td>{test}</td>
-        </tr>
-        """.format(
-            kind=escape(item["provider_kind"]),
-            name=escape(item["provider_name"]),
-            model=escape(item.get("model_name") or "—"),
-            enabled="启用" if item.get("enabled") else "停用",
-            secret=escape(item.get("secret_masked") or "未保存"),
-            daily=escape(item.get("daily_call_limit", 0)),
-            monthly=escape(item.get("monthly_budget_cents", 0)),
-            per_call=escape(item.get("per_call_max_cents", 0)),
-            test=escape(item.get("last_test_status") or "未测试"),
-        )
-        for item in dashboard.get("provider_configs", [])
-    )
-    if not provider_rows:
-        provider_rows = "<tr><td colspan='7'>暂无 Provider 配置</td></tr>"
-    provider_options = "".join(
-        "<option value='%s'>%s / %s / %s</option>"
-        % (
-            escape(item["id"]),
-            escape(item["provider_kind"]),
-            escape(item["provider_name"]),
-            escape(item.get("model_name") or "默认模型"),
-        )
-        for item in dashboard.get("provider_configs", [])
-    )
-    if not provider_options:
-        provider_options = "<option value=''>先保存 Provider 配置</option>"
     llm_provider_options = "".join(
         "<option value='%s'>%s / %s</option>" % (
             escape(item["id"]), escape(item["provider_name"]), escape(item.get("model_name") or "默认模型")
@@ -2735,19 +2675,58 @@ def render_admin_app(user, dashboard):
     if not provider_usage_rows:
         provider_usage_rows = "<tr><td colspan='5'>暂无 Provider 调用记录</td></tr>"
 
-    body = """
-<section class="admin-app admin-app-compact">
-  <div id="action-status" class="action-status" aria-live="polite" hidden>等待操作</div>
-  <nav class="admin-tab-nav" role="tablist" aria-label="管理员分区">
-    <button type="button" role="tab" class="is-active" data-admin-tab="overview" aria-selected="true">概览</button>
-    <button type="button" role="tab" data-admin-tab="accounts" aria-selected="false">账号</button>
-    <button type="button" role="tab" data-admin-tab="ontology" aria-selected="false">本体</button>
-    <button type="button" role="tab" data-admin-tab="operations" aria-selected="false">运营</button>
-    <button type="button" role="tab" data-admin-tab="system" aria-selected="false">系统</button>
-  </nav>
+    return dict(
+        user_rows=user_rows,
+        user_total=user_total,
+        user_total_pages=user_total_pages,
+        user_page_start=1 if user_total else 0,
+        user_page_end=user_page_end,
+        user_next_disabled="disabled" if user_total_pages <= 1 else "",
+        knowledge_total=taxonomy_summary.get("knowledge", {}).get("total", 0),
+        volume_total=level_counts[1],
+        chapter_total=level_counts[2],
+        section_total=level_counts[3],
+        ability_total=taxonomy_summary.get("abilities", {}).get("total", 0),
+        ability_active=taxonomy_summary.get("abilities", {}).get("active", 0),
+        literacy_total=taxonomy_summary.get("literacy", {}).get("total", 0),
+        literacy_active=taxonomy_summary.get("literacy", {}).get("active", 0),
+        source_total=len(taxonomy_sources),
+        taxonomy_version=escape(taxonomy_summary.get("version", "")),
+        source_rows=source_rows,
+        runtime_health_rows=runtime_health_rows,
+        llm_provider_options=llm_provider_options,
+        mineru_provider_options=mineru_provider_options,
+        diagnosis_panel=dashboard.get("diagnosis_panel", ""),
+        llm_provider_rows=provider_rows_for("llm"),
+        mineru_provider_rows=provider_rows_for("mineru_api"),
+        provider_usage_rows=provider_usage_rows,
+        mastery_trend=_mastery_trend,
+        mastery_grade_columns=_mastery_grade_columns,
+        export_options_json=export_options_json,
+        active_label=escape(active_ontology["version_label"]),
+        active_status=escape(active_ontology["status"]),
+        publish_options=publish_options,
+        ontology_rows=ontology_rows,
+        parent_options=parent_options,
+        node_options=node_options,
+        module_options=module_options,
+        node_rows=node_rows,
+        edge_rows=edge_rows,
+        ability_rows=ability_rows,
+        ability_options=ability_options,
+        literacy_parent_options=literacy_parent_options,
+        literacy_options=literacy_options,
+        literacy_rows=literacy_rows,
+        identity_rows=identity_rows,
+        pdf_export_rows=pdf_export_rows,
+        parse_rows=parse_rows,
+        privacy_rows=privacy_rows,
+        audit_rows=audit_rows,
+    )
 
-  <section class="admin-tab-panel is-active" data-admin-tab-panel="overview" role="tabpanel">
-    <div class="workspace-grid">
+
+_ADMIN_SECTIONS = {
+    'overview': """
       <section class="panel span-2 taxonomy-overview">
         <div class="panel-head">
           <div>
@@ -2772,26 +2751,9 @@ def render_admin_app(user, dashboard):
           </div>
         </details>
       </section>
-      <section class="panel span-2 runtime-health-panel">
-        <div class="panel-head">
-          <div>
-            <h2>生产化就绪度</h2>
-            <p class="explain">检查 OCR、文档解析、PDF、SSO 和密钥加密能力是否真实可用。</p>
-          </div>
-          <form data-admin-form="runtime-check">
-            <button type="submit">重新检查</button>
-          </form>
-        </div>
-        <div class="runtime-health-grid">{runtime_health_rows}</div>
-      </section>
-      {mastery_trend}
-      <section class="panel mastery-overview-panel"><h2>掌握分析</h2><p class="explain">管理员视图仅展示按年级聚合的标签掌握度；未分班年级自动隐藏。卡片横向并排，可随年级数量自动扩展。</p>{mastery_grade_columns}</section>
-      <section class="panel privacy-panel"><h2>隐私与留存</h2><table><thead><tr><th>依据</th><th>策略</th><th>状态</th></tr></thead><tbody>{privacy_rows}</tbody></table></section>
-    </div>
-  </section>
-
-  <section class="admin-tab-panel" data-admin-tab-panel="accounts" role="tabpanel" hidden>
-    <div class="workspace-grid">
+      {overview_details}
+    """,
+    'accounts': """
       <section class="panel admin-user-panel">
         <div class="panel-head">
           <div>
@@ -2839,11 +2801,8 @@ def render_admin_app(user, dashboard):
         </form>
         <table><thead><tr><th>Provider</th><th>Issuer</th><th>启用</th></tr></thead><tbody>{identity_rows}</tbody></table>
       </section>
-    </div>
-  </section>
-
-  <section class="admin-tab-panel" data-admin-tab-panel="ontology" role="tabpanel" hidden>
-    <div class="workspace-grid">
+    """,
+    'ontology': """
       <section class="panel admin-panel-fit ontology-release-panel">
         <div class="panel-head"><h2>本体版本发布</h2><span>当前：{active_label} / {active_status}</span></div>
         <div class="ontology-release-grid">
@@ -2986,11 +2945,8 @@ def render_admin_app(user, dashboard):
           </form>
         </div>
       </section>
-    </div>
-  </section>
-
-  <section class="admin-tab-panel" data-admin-tab-panel="operations" role="tabpanel" hidden>
-    <div class="workspace-grid">
+    """,
+    'operations': """
       <section class="panel span-2 provider-ops-panel admin-panel-fit">
         <div class="panel-head">
           <div>
@@ -3049,73 +3005,89 @@ def render_admin_app(user, dashboard):
           <table><thead><tr><th>时间</th><th>请求</th><th>Provider</th><th>估算成本</th><th>结果</th></tr></thead><tbody>{provider_usage_rows}</tbody></table>
         </div>
       </section>
+    """,
+    'system': """
+      <section class="panel span-2 audit-log-panel admin-panel-fit"><div class="panel-head"><h2>审计日志</h2><a class="button-link" href="{base_path}/backup/download">备份导出</a></div><table><thead><tr><th>时间</th><th>操作者</th><th>操作</th><th>资源</th></tr></thead><tbody>{audit_rows}</tbody></table></section>
+    """,
+    'runtime': """
+      <section class="panel span-2 runtime-health-panel">
+        <div class="panel-head">
+          <div>
+            <h2>生产化就绪度</h2>
+            <p class="explain">检查 OCR、文档解析、PDF、SSO 和密钥加密能力是否真实可用。</p>
+          </div>
+          <form data-admin-form="runtime-check">
+            <button type="submit">重新检查</button>
+          </form>
+        </div>
+        <div class="runtime-health-grid">{runtime_health_rows}</div>
+      </section>
+    """,
+    'statistics': """
+      {mastery_trend}
+      <section class="panel mastery-overview-panel"><h2>掌握分析</h2><p class="explain">管理员视图仅展示按年级聚合的标签掌握度；未分班年级自动隐藏。卡片横向并排，可随年级数量自动扩展。</p>{mastery_grade_columns}</section>
+    """,
+    'privacy': """
+      <section class="panel privacy-panel"><h2>隐私与留存</h2><table><thead><tr><th>依据</th><th>策略</th><th>状态</th></tr></thead><tbody>{privacy_rows}</tbody></table></section>
+    """,
+    'task-history': """
       <section class="panel pdf-export-panel admin-panel-fit">
         <h2>PDF 导出任务</h2>
         <p class="explain">错题本和报告 PDF 由 Playwright 服务生成，任务记录文件大小、引擎版本和失败原因。</p>
         <table><thead><tr><th>类型</th><th>状态</th><th>文件</th><th>大小</th><th>引擎</th></tr></thead><tbody>{pdf_export_rows}</tbody></table>
       </section>
       <section class="panel"><h2>解析任务</h2><table><thead><tr><th>文件</th><th>工具</th><th>状态</th><th>原因</th></tr></thead><tbody>{parse_rows}</tbody></table></section>
-    </div>
-  </section>
+    """,
+}
 
-  <section class="admin-tab-panel" data-admin-tab-panel="system" role="tabpanel" hidden>
-    <div class="workspace-grid">
-      <section class="panel span-2 audit-log-panel admin-panel-fit"><div class="panel-head"><h2>审计日志</h2><a class="button-link" href="/backup/download">备份导出</a></div><table><thead><tr><th>时间</th><th>操作者</th><th>操作</th><th>资源</th></tr></thead><tbody>{audit_rows}</tbody></table></section>
-    </div>
-  </section>
-</section>""".format(
-        user_rows=user_rows,
-        user_total=user_total,
-        user_total_pages=user_total_pages,
-        user_page_start=1 if user_total else 0,
-        user_page_end=user_page_end,
-        user_next_disabled="disabled" if user_total_pages <= 1 else "",
-        knowledge_total=taxonomy_summary["knowledge"]["total"],
-        volume_total=level_counts[1],
-        chapter_total=level_counts[2],
-        section_total=level_counts[3],
-        ability_total=taxonomy_summary["abilities"]["total"],
-        ability_active=taxonomy_summary["abilities"]["active"],
-        literacy_total=taxonomy_summary["literacy"]["total"],
-        literacy_active=taxonomy_summary["literacy"]["active"],
-        source_total=len(taxonomy_sources),
-        taxonomy_version=escape(taxonomy_summary["version"]),
-        source_rows=source_rows,
-        reset_user_options=reset_user_options,
-        runtime_health_rows=runtime_health_rows,
-        provider_options=provider_options,
-        provider_rows=provider_rows,
-        llm_provider_options=llm_provider_options,
-        mineru_provider_options=mineru_provider_options,
-        diagnosis_panel=dashboard.get("diagnosis_panel", ""),
-        llm_provider_rows=provider_rows_for("llm"),
-        mineru_provider_rows=provider_rows_for("mineru_api"),
-        provider_usage_rows=provider_usage_rows,
-        mastery_trend=_mastery_trend,
-        mastery_grade_columns=_mastery_grade_columns,
-        export_options_json=export_options_json,
-        active_label=escape(active_ontology["version_label"]),
-        active_status=escape(active_ontology["status"]),
-        publish_options=publish_options,
-        ontology_rows=ontology_rows,
-        parent_options=parent_options,
-        node_options=node_options,
-        module_options=module_options,
-        node_rows=node_rows,
-        edge_rows=edge_rows,
-        ability_rows=ability_rows,
-        ability_options=ability_options,
-        literacy_parent_options=literacy_parent_options,
-        literacy_options=literacy_options,
-        literacy_rows=literacy_rows,
-        identity_rows=identity_rows,
-        pdf_export_rows=pdf_export_rows,
-        llm_rows=llm_rows,
-        parse_rows=parse_rows,
-        privacy_rows=privacy_rows,
-        audit_rows=audit_rows,
+
+def _admin_slot(section, *, label=None):
+    slot = f'<div data-admin-section="{section}" aria-live="polite"></div>'
+    if label is None:
+        return slot
+    return f'<details class="panel span-2" data-admin-expand><summary>{label}</summary>{slot}</details>'
+
+
+def render_admin_section(user, dashboard, section, base_path=""):
+    values = _admin_view_values(user, dashboard)
+    values["base_path"] = escape(base_path)
+    return _ADMIN_SECTIONS[section].format_map(values)
+
+
+def render_admin_app(user, dashboard, *, deferred=False):
+    def markup(section):
+        if deferred:
+            return _admin_slot(section)
+        return render_admin_section(user, dashboard, section)
+
+    values = _admin_view_values(user, dashboard)
+    values["overview_details"] = "".join(
+        _admin_slot(section, label=label) if deferred else markup(section)
+        for section, label in (("runtime", "生产化就绪度"), ("statistics", "掌握分析"), ("privacy", "隐私与留存"))
     )
-    return render_layout("管理员端 - 高中物理闭环系统", user, body, "admin")
+    panels = {"overview": _ADMIN_SECTIONS["overview"].format_map(values)}
+    for section in ("accounts", "ontology", "operations", "system"):
+        panels[section] = markup(section)
+    panels["operations"] += markup("task-history")
+    body = """
+<section class="admin-app admin-app-compact">
+  <div id="action-status" class="action-status" aria-live="polite" hidden>等待操作</div>
+  <nav class="admin-tab-nav" role="tablist" aria-label="管理员分区">
+    <button type="button" role="tab" class="is-active" data-admin-tab="overview" aria-selected="true">概览</button>
+    <button type="button" role="tab" data-admin-tab="accounts" aria-selected="false">账号</button>
+    <button type="button" role="tab" data-admin-tab="ontology" aria-selected="false">本体</button>
+    <button type="button" role="tab" data-admin-tab="operations" aria-selected="false">运营</button>
+    <button type="button" role="tab" data-admin-tab="system" aria-selected="false">系统</button>
+  </nav>
+
+"""
+    for section, content in panels.items():
+        active = section == "overview"
+        classes = "admin-tab-panel is-active" if active else "admin-tab-panel"
+        hidden = "" if active else " hidden"
+        body += (f'<section class="{classes}" data-admin-tab-panel="{section}" role="tabpanel"{hidden}>'
+                 f'<div class="workspace-grid">{content}</div></section>')
+    return render_layout("管理员端 - 高中物理闭环系统", user, body + "</section>", "admin")
 
 
 class PhysicsHandler(BaseHTTPRequestHandler):
@@ -3454,12 +3426,22 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     self._send_json(
                         {"ok": True, "result": {**page_data, "html": rows_html}}
                     )
+            elif path.startswith("/api/admin/sections/"):
+                section = path.removeprefix("/api/admin/sections/")
+                if not user or user["role"] != "admin":
+                    raise PermissionDenied("只有管理员账号才能访问管理员分区")
+                if section not in _ADMIN_SECTIONS or section == "overview":
+                    raise ResourceNotFound("管理员分区不存在")
+                dashboard = PhysicsRepository(conn).admin_dashboard_section(user["id"], section)
+                fragment = render_admin_section(user, dashboard, section, self._base_path())
+                self._send_json({"ok": True, "html": fragment}, no_store=True)
             elif path == "/admin":
                 if not user:
                     self._redirect("/login")
                 elif user["role"] == "admin":
                     repo = PhysicsRepository(conn)
-                    self._send_html(render_admin_app(user, repo.admin_dashboard(user["id"])))
+                    dashboard = repo.admin_dashboard_section(user["id"], "overview")
+                    self._send_html(render_admin_app(user, dashboard, deferred=True), no_store=True)
                 else:
                     self._send_error(HTTPStatus.FORBIDDEN, "只有管理员账号才能进入管理员端。", user=user)
             elif path.startswith("/export/wrong-book/"):

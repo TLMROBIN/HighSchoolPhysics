@@ -245,6 +245,12 @@ class AdminTeacherApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         html = body.decode("utf-8", errors="replace")
         self.assertIn('data-admin-tab-panel="accounts"', html)
+        self.assertNotIn("teacher_compact", html)
+        status, _, body = self.server.request(
+            "GET", "/api/admin/sections/accounts", None, {"Cookie": admin_cookie}
+        )
+        self.assertEqual(status, 200)
+        html = json.loads(body)["html"]
         self.assertIn('data-admin-form="import-teacher"', html)
         self.assertIn("teacher_compact", html)
         self.assertIn('data-action="open-assign-classes"', html)

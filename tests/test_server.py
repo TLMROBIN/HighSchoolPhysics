@@ -674,7 +674,7 @@ class ServerRenderingTests(unittest.TestCase):
         self._seed_bulk_students(20)
         admin = self.auth.login("admin", "admin123", "unit-test").user
         dashboard = self.repo.admin_dashboard()
-        expected_total = len(dashboard["user_management"])
+        expected_total = dashboard["user_page"]["total"]
         self.assertGreater(expected_total, 12)
 
         html = render_admin_app(admin, dashboard)
@@ -985,6 +985,23 @@ class AdminUsersApiHttpTests(unittest.TestCase):
 
     def test_users_api_requires_admin(self):
         status, _, _ = self.server.request("GET", "/api/admin/users")
+        self.assertEqual(status, 403)
+
+    def test_admin_home_survives_independent_operations_failure(self):
+        headers = {"Cookie": self.cookie, "X-Forwarded-Prefix": "/physics"}
+        with patch("highschoolphysics.diagnosis.admin_panel", side_effect=RuntimeError("fixture")):
+            status, _, body = self.server.request("GET", "/admin", headers=headers)
+            self.assertEqual(status, 200)
+            self.assertIn(b'data-admin-section="operations"', body)
+            self.assertNotIn(b'data-admin-form="llm-provider-config"', body)
+            status, _, _ = self.server.request("GET", "/api/admin/sections/operations", headers=headers)
+            self.assertEqual(status, 500)
+            status, _, body = self.server.request("GET", "/api/admin/sections/system", headers=headers)
+            self.assertEqual(status, 200)
+            self.assertIn('href="/physics/backup/download"', json.loads(body)["html"])
+        status, _, _ = self.server.request("GET", "/api/admin/sections/operations", headers=headers)
+        self.assertEqual(status, 200)
+        status, _, _ = self.server.request("GET", "/api/admin/sections/operations")
         self.assertEqual(status, 403)
 
         _, student_cookie, _ = self.server.login("stu_1001", "student123")

@@ -5548,39 +5548,72 @@ class PhysicsRepository:
 
     def admin_dashboard(self, actor_id=None):
         actor_id = actor_id or "user-admin"
-        tables = [
-            "users",
-            "class_groups",
-            "llm_provider_configs",
-            "document_parse_tasks",
-            "export_tasks",
-            "provider_usage_events",
-            "privacy_consent_records",
-            "audit_events",
-            "identity_accounts",
-            "auth_provider_configs",
-        ]
-        dashboard = {table: rows_to_dicts(self.conn.execute("select * from %s" % table).fetchall()) for table in tables}
-        dashboard["user_management"] = self.admin_user_management_rows()
-        dashboard["knowledge_nodes"] = self.all_knowledge_nodes()
-        dashboard["knowledge_edges"] = self.all_knowledge_edges()
-        dashboard["ability_tags"] = self.all_ability_tags()
-        dashboard["literacy_tags"] = self.all_literacy_tags()
-        dashboard["taxonomy_summary"] = self.taxonomy_summary()
-        dashboard["taxonomy_sources"] = self.taxonomy_sources()
-        dashboard["ontology_versions"] = self.ontology_versions()
-        dashboard["active_ontology_version"] = self.active_ontology_version()
-        dashboard["production_readiness"] = self.production_readiness_dashboard(actor_id)
-        dashboard["provider_configs"] = self.provider_configs(actor_id)
-        if actor_id:
-            from .diagnosis import admin_panel
-            dashboard["diagnosis_panel"] = admin_panel(self,self._actor(actor_id))
-        dashboard["mastery_analytics"] = (
-            self.admin_mastery_analytics(actor_id)
-            if actor_id
-            else {"grades": [], "trends": []}
-        )
+        dashboard = {}
+        for section in ("overview", "accounts", "ontology", "runtime", "statistics",
+                        "privacy", "operations", "task-history", "system"):
+            dashboard.update(self.admin_dashboard_section(actor_id, section))
         return dashboard
+
+    def admin_dashboard_section(self, actor_id, section):
+        actor = self._require_admin_actor(actor_id)
+        school_id = actor["school_id"]
+
+        def recent(table, columns, limit):
+            # Keep the existing chronological display, with rowid resolving
+            # inserts within the same timestamp as in the original tables.
+            rows = self.conn.execute(
+                f"select {columns} from {table} where school_id=? "
+                "order by created_at desc, rowid desc limit ?", (school_id, limit),
+            ).fetchall()
+            return rows_to_dicts(reversed(rows))
+
+        if section == "overview":
+            levels = self.conn.execute(
+                "select level, count(*) from knowledge_nodes where is_default=1 group by level"
+            ).fetchall()
+            return {
+                "taxonomy_summary": self.taxonomy_summary(),
+                "taxonomy_sources": self.taxonomy_sources(),
+                "level_counts": {**dict.fromkeys((1, 2, 3), 0), **dict(levels)},
+            }
+        if section == "accounts":
+            return {
+                "user_page": self.admin_user_management_page(actor_id),
+                "class_groups": self.class_groups(actor_id),
+                "auth_provider_configs": recent("auth_provider_configs", "provider_name, issuer, enabled", 25),
+            }
+        if section == "ontology":
+            return {
+                "knowledge_nodes": self.all_knowledge_nodes(),
+                "knowledge_edges": self.all_knowledge_edges(),
+                "ability_tags": self.all_ability_tags(),
+                "literacy_tags": self.all_literacy_tags(),
+                "ontology_versions": self.ontology_versions(),
+                "active_ontology_version": self.active_ontology_version(),
+            }
+        if section == "runtime":
+            return {"production_readiness": self.production_readiness_dashboard(actor_id)}
+        if section == "statistics":
+            return {"mastery_analytics": self.admin_mastery_analytics(actor_id)}
+        if section == "operations":
+            from .diagnosis import admin_panel
+            return {
+                "provider_configs": self.provider_configs(actor_id),
+                "diagnosis_panel": admin_panel(self, actor),
+                "provider_usage_events": recent(
+                    "provider_usage_events", "created_at, request_type, provider_name, estimated_cost_cents, outcome", 8,
+                ),
+            }
+        if section == "task-history":
+            return {
+                "document_parse_tasks": recent("document_parse_tasks", "file_name, parser, status, failure_reason", 25),
+                "export_tasks": recent("export_tasks", "export_type, status, file_name, byte_size, engine_version", 8),
+            }
+        if section == "system":
+            return {"audit_events": recent("audit_events", "created_at, actor_id, action, resource_type", 12)}
+        if section == "privacy":
+            return {"privacy_consent_records": recent("privacy_consent_records", "basis, retention_policy, status", 25)}
+        raise ResourceNotFound("管理员分区不存在")
 
     def taxonomy_sources(self):
         return rows_to_dicts(
@@ -5650,55 +5683,16 @@ class PhysicsRepository:
         page=1,
         page_size=12,
     ):
-        actor = self._actor(actor_id)
-        if actor["role"] != "admin":
-            raise PermissionDenied("Admin role required")
-        rows = self.admin_user_management_rows()
-        query = (query or "").strip().lower()
-        if query:
-            rows = [
-                row
-                for row in rows
-                if query
-                in " ".join(
-                    [
-                        row.get("username") or "",
-                        row.get("display_name") or "",
-                        row.get("role") or "",
-                        row.get("grade") or "",
-                        row.get("class_name") or "",
-                        row.get("status") or "",
-                    ]
-                ).lower()
-            ]
-        if role:
-            rows = [row for row in rows if (row.get("role") or "") == role]
-        if status:
-            rows = [row for row in rows if (row.get("status") or "") == status]
-        total = len(rows)
-        try:
-            page_size = int(page_size)
-        except (TypeError, ValueError):
-            page_size = 12
-        page_size = max(1, min(page_size, 100))
-        total_pages = max(1, -(-total // page_size))
-        try:
-            page = int(page)
-        except (TypeError, ValueError):
-            page = 1
-        page = min(max(1, page), total_pages)
-        start = (page - 1) * page_size
-        return {
-            "rows": rows[start : start + page_size],
-            "total": total,
-            "page": page,
-            "page_size": page_size,
-            "total_pages": total_pages,
-        }
-
-    def admin_user_management_rows(self):
-        rows = self.conn.execute(
-            """
+        actor = self._require_admin_actor(actor_id)
+        predicates = ["school_id = ?"]
+        params = [actor["school_id"]]
+        for column, value in (("role", role), ("status", status)):
+            if value:
+                predicates.append(f"{column} = ?")
+                params.append(value)
+        users = "select * from users where " + " and ".join(predicates)
+        order = " order by role, username, id"
+        projection = """
             select u.id, u.username, u.display_name, u.role, u.status,
                    case
                      when u.role = 'student' then c.grade
@@ -5714,15 +5708,50 @@ class PhysicsRepository:
                      when u.role = 'teacher' then group_concat(distinct tcg.id)
                      else ''
                    end as class_ids
-            from users u
+            from account_users u
             left join class_groups c on c.id = u.class_id
             left join teacher_classes tc on tc.teacher_id = u.id
             left join class_groups tcg on tcg.id = tc.class_id
             group by u.id
-            order by u.role, u.username
+        """
+        query = (query or "").strip().lower()
+        if query:
+            self.conn.create_function("account_search_lower", 1, str.lower, deterministic=True)
+            account_source = f"with account_users as ({users}) select * from ({projection})"
+            account_source += """
+                where instr(account_search_lower(username || ' ' || display_name || ' ' || role
+                  || ' ' || coalesce(grade, '') || ' ' || coalesce(class_name, '') || ' ' || status), ?) > 0
             """
-        ).fetchall()
-        return rows_to_dicts(rows)
+            params.append(query)
+            count_sql = f"select count(*) from ({account_source})"
+        else:
+            count_sql = f"select count(*) from ({users})"
+            account_source = f"with account_users as ({users}{order} limit ? offset ?) {projection}"
+        total = self.conn.execute(count_sql, params).fetchone()[0]
+        try:
+            page_size = int(page_size)
+        except (TypeError, ValueError):
+            page_size = 12
+        page_size = max(1, min(page_size, 100))
+        total_pages = max(1, -(-total // page_size))
+        try:
+            page = int(page)
+        except (TypeError, ValueError):
+            page = 1
+        page = min(max(1, page), total_pages)
+        start = (page - 1) * page_size
+        if query:
+            page_sql = account_source + order + " limit ? offset ?"
+        else:
+            page_sql = f"select * from ({account_source}){order}"
+        rows = self.conn.execute(page_sql, (*params, page_size, start)).fetchall()
+        return {
+            "rows": rows_to_dicts(rows),
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+        }
 
     def import_student(self, actor_id, username, display_name, student_no, class_id, temp_password_hash):
         user_id = "stu-" + uuid.uuid4().hex[:8]

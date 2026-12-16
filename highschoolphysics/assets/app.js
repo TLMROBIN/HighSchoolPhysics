@@ -384,6 +384,9 @@ function activateAdminTab(name) {
     panel.classList.toggle("is-active", isActive);
     if (isActive) {
       panel.removeAttribute("hidden");
+      panel.querySelectorAll("[data-admin-section]:not(details *)").forEach((section) => {
+        if (!section.dataset.state) loadAdminSection(section);
+      });
     } else {
       panel.setAttribute("hidden", "");
     }
@@ -392,6 +395,36 @@ function activateAdminTab(name) {
     history.replaceState(null, "", `#admin=${encodeURIComponent(name)}`);
   }
 }
+
+async function loadAdminSection(section) {
+  if (section.dataset.state === "loading" || section.dataset.state === "loaded") return;
+  section.dataset.state = "loading";
+  section.textContent = "正在加载…";
+  const abort = new AbortController();
+  const timeout = window.setTimeout(() => abort.abort(), 12000);
+  try {
+    const response = await fetch(`api/admin/sections/${section.dataset.adminSection}`, {
+      headers: { Accept: "application/json" },
+      signal: abort.signal,
+    });
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error("section_unavailable");
+    section.innerHTML = data.html;
+    section.dataset.state = "loaded";
+  } catch {
+    section.dataset.state = "failed";
+    section.innerHTML = '<p>此分区暂不可用。</p><button type="button" class="secondary" data-admin-retry>重试</button>';
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
+document.addEventListener("toggle", (event) => {
+  if (event.target.matches("[data-admin-expand][open]")) {
+    const section = event.target.querySelector("[data-admin-section]");
+    if (!section.dataset.state) loadAdminSection(section);
+  }
+}, true);
 
 function initAdminTabFromHash() {
   const match = (location.hash || "").match(/^#admin=([a-z]+)$/);
@@ -1128,6 +1161,12 @@ document.addEventListener("submit", async (event) => {
 });
 
 document.addEventListener("click", async (event) => {
+  const adminRetry = event.target.closest("[data-admin-retry]");
+  if (adminRetry) {
+    loadAdminSection(adminRetry.closest("[data-admin-section]"));
+    return;
+  }
+
   const adminUserPrev = event.target.closest("[data-admin-user-prev]");
   if (adminUserPrev) {
     adminUserPage -= 1;
