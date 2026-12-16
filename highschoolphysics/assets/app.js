@@ -1130,11 +1130,12 @@ document.addEventListener("submit", async (event) => {
       const teacherId = form.dataset.endpoint
         ? ""
         : (panel ? panel.dataset.teacherId : "");
-      const endpoint = form.dataset.endpoint
+      const rawEndpoint = form.dataset.endpoint
         ? form.dataset.endpoint
         : (teacherId
             ? `api/admin/teacher/${teacherId}/assign-classes`
             : "");
+      const endpoint = rawEndpoint.replace(/^\/+(?=api\/)/, "");
       if (!endpoint) {
         setStatus("缺少教师 ID，无法提交。", "error");
         return;
@@ -1153,21 +1154,18 @@ document.addEventListener("submit", async (event) => {
   if (!endpoint || form.dataset.submitting === "1") {
     return;
   }
+  if (formName === "provider-smoke") {
+    await submitProviderSmoke(form, endpoint, event.submitter);
+    return;
+  }
   form.dataset.submitting = "1";
   const buttons = Array.from(form.querySelectorAll('button[type="submit"]'));
   buttons.forEach((button) => { button.disabled = true; });
   try {
     const payload = formPayload(form, event.submitter);
-    setStatus(formName === "provider-smoke" ? "正在执行一次服务商测试…" : "正在提交管理员操作…", "busy");
+    setStatus("正在提交管理员操作…", "busy");
     const response = await postJSON(endpoint, payload);
-    setStatus(response.message || "已保存，页面即将刷新。", response.test_passed === false ? "error" : "success");
-    if (formName === "provider-smoke") {
-      const output = document.createElement("p");
-      output.setAttribute("role", "status");
-      output.textContent = response.message;
-      form.append(output);
-      return;
-    }
+    setStatus(response.message || "已保存，页面即将刷新。", "success");
     reloadSoon();
   } catch (error) {
     setStatus(`操作失败：${error.message}`, "error");
@@ -1175,6 +1173,75 @@ document.addEventListener("submit", async (event) => {
     buttons.forEach((button) => { button.disabled = false; });
   }
 });
+
+function setProviderSmokeInlineStatus(form, message, kind) {
+  const output = form.querySelector("[data-smoke-status]");
+  output.textContent = message;
+  output.dataset.kind = kind;
+  output.hidden = false;
+}
+
+async function submitProviderSmoke(form, endpoint, submitter) {
+  const payload = formPayload(form, submitter);
+  if (payload.confirm_cost !== "1" || !["connection", "structure"].includes(payload.mode)) {
+    return;
+  }
+  // The cards share a ledger. Apply one test readback at a time in this page.
+  if (document.querySelector('[data-admin-form="provider-smoke"][data-submitting="1"]')) {
+    setProviderSmokeInlineStatus(form, "另一项服务商测试正在执行，请稍后重新确认。", "info");
+    form.elements.confirm_cost.checked = false;
+    return;
+  }
+  form.dataset.submitting = "1";
+  const buttons = Array.from(form.querySelectorAll('button[type="submit"]'));
+  buttons.forEach((button) => { button.disabled = true; });
+  setProviderSmokeInlineStatus(form, "正在执行一次服务商测试…", "info");
+  setStatus("正在执行一次服务商测试…", "busy");
+  try {
+    const response = await postJSON(endpoint, payload);
+    if (response.new_request_id) {
+      form.elements.request_id.value = response.new_request_id;
+    }
+    applyProviderSmokeResult(form, response);
+    const kind = response.test_passed ? "success" : "error";
+    setProviderSmokeInlineStatus(form, response.message, kind);
+    setStatus(response.message, kind);
+  } catch (error) {
+    const message = `操作失败：${error.message}`;
+    setProviderSmokeInlineStatus(form, message, "error");
+    setStatus(message, "error");
+  } finally {
+    form.elements.confirm_cost.checked = false;
+    delete form.dataset.submitting;
+    buttons.forEach((button) => { button.disabled = false; });
+  }
+}
+
+function applyProviderSmokeResult(form, response) {
+  const card = form.closest("section.provider-config-section");
+  if (typeof response.recent_test_text === "string") {
+    card.querySelector("[data-provider-recent-test]").textContent = response.recent_test_text;
+  }
+  document.querySelectorAll("section[data-provider-config-id]").forEach((section) => {
+    if (section.dataset.providerConfigId === response.provider_config_id) {
+      section.querySelector("[data-provider-daily-calls]").textContent = String(response.daily_calls);
+    }
+  });
+  const tbody = document.querySelector("[data-provider-ledger-body]");
+  if (!tbody || !response.ledger_rows || !response.ledger_rows.length) {
+    return;
+  }
+  const rows = document.createDocumentFragment();
+  response.ledger_rows.forEach((item) => {
+    const row = document.createElement("tr");
+    ["created_at", "request_type", "provider_name", "estimated_cost_cents", "outcome"].forEach((field) => {
+      row.insertCell().textContent = item[field] == null ? "" : String(item[field]);
+    });
+    rows.appendChild(row);
+  });
+  tbody.textContent = "";
+  tbody.appendChild(rows);
+}
 
 document.addEventListener("click", async (event) => {
   const adminRetry = event.target.closest("[data-admin-retry]");
@@ -1502,9 +1569,13 @@ document.addEventListener("click", async (event) => {
       if (!panel) {
         return;
       }
+      const panelRow = panel.closest("[data-assign-classes-row]");
       const expanded = action.getAttribute("aria-expanded") === "true";
       if (expanded) {
         panel.hidden = true;
+        if (panelRow) {
+          panelRow.hidden = true;
+        }
         action.setAttribute("aria-expanded", "false");
         return;
       }
@@ -1519,6 +1590,9 @@ document.addEventListener("click", async (event) => {
       panel.querySelectorAll('input[type="checkbox"][data-class-id]').forEach((box) => {
         box.checked = initial.indexOf(box.dataset.classId) !== -1;
       });
+      if (panelRow) {
+        panelRow.hidden = false;
+      }
       panel.hidden = false;
       action.setAttribute("aria-expanded", "true");
       if (typeof panel.scrollIntoView === "function") {
@@ -1534,6 +1608,10 @@ document.addEventListener("click", async (event) => {
       );
       if (panel) {
         panel.hidden = true;
+        const panelRow = panel.closest("[data-assign-classes-row]");
+        if (panelRow) {
+          panelRow.hidden = true;
+        }
       }
       if (teacherId) {
         const trigger = document.querySelector(

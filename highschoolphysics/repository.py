@@ -5059,6 +5059,15 @@ class PhysicsRepository:
             })
         return self._provider_config_payload(self._provider_config_row(config_id, school_id))
 
+    def recent_provider_usage_events(self, school_id):
+        rows = self.conn.execute(
+            """select created_at, request_type, provider_name, estimated_cost_cents, outcome
+               from provider_usage_events where school_id=?
+               order by created_at desc, rowid desc limit 8""",
+            (school_id,),
+        ).fetchall()
+        return rows_to_dicts(reversed(rows))
+
     def _provider_usage_totals(self, provider_config_id):
         daily = self.conn.execute(
             """
@@ -5647,9 +5656,7 @@ class PhysicsRepository:
             return {
                 "provider_configs": configs,
                 "provider_settings": render_operations(configs, overview(self, actor), diagnosis_summary),
-                "provider_usage_events": recent(
-                    "provider_usage_events", "created_at, request_type, provider_name, estimated_cost_cents, outcome", 8,
-                ),
+                "provider_usage_events": self.recent_provider_usage_events(school_id),
             }
         if section == "task-history":
             return {

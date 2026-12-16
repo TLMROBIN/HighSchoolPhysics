@@ -64,7 +64,7 @@ from .question_export import (
 from .question_content import visible_question_asset_ids
 
 
-ASSET_VERSION = "20261216-admin-provider-v2"
+ASSET_VERSION = "20261216-admin-provider-v4"
 QUESTION_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
@@ -2309,7 +2309,7 @@ def _render_admin_class_group_checkboxes(class_groups):
     )
 
 
-def _render_admin_user_row_actions(item, class_group_checkbox_list):
+def _render_admin_user_row_actions(item):
     if item.get("role") != "teacher":
         return (
             "<td class=\"admin-user-actions\">"
@@ -2317,9 +2317,6 @@ def _render_admin_user_row_actions(item, class_group_checkbox_list):
             "</td>"
         )
     teacher_id = escape(item["id"])
-    class_ids = [
-        cid for cid in (item.get("class_ids") or "").split(",") if cid
-    ]
     return (
         "<td class=\"admin-user-actions\">"
         "<button type=\"button\" class=\"secondary\" "
@@ -2327,6 +2324,21 @@ def _render_admin_user_row_actions(item, class_group_checkbox_list):
         "aria-expanded=\"false\" aria-controls=\"assign-classes-panel-%s\">"
         "分配班级"
         "</button>"
+        "</td>"
+    ) % (teacher_id, teacher_id)
+
+
+def _render_admin_assign_classes_row(item, class_group_checkbox_list):
+    if item.get("role") != "teacher":
+        return ""
+    teacher_id = escape(item["id"])
+    class_ids = [
+        cid for cid in (item.get("class_ids") or "").split(",") if cid
+    ]
+    return (
+        "<tr class=\"assign-classes-row\" data-assign-classes-row "
+        "data-teacher-id=\"%s\" hidden>"
+        "<td colspan=\"7\">"
         "<div class=\"assign-classes-panel\" "
         "data-assign-classes-panel data-teacher-id=\"%s\" hidden "
         "id=\"assign-classes-panel-%s\">"
@@ -2351,8 +2363,8 @@ def _render_admin_user_row_actions(item, class_group_checkbox_list):
         "</form>"
         "</div>"
         "</td>"
+        "</tr>"
     ) % (
-        teacher_id,
         teacher_id,
         teacher_id,
         teacher_id,
@@ -2372,7 +2384,7 @@ def render_admin_user_rows(items, class_groups):
             "<tr data-admin-user-row data-role='%s' data-status='%s' "
             "data-search-text='%s' data-class-ids='%s'>"
             "<td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td>%s"
-            "</tr>"
+            "</tr>%s"
         )
         % (
             escape(item["role"]),
@@ -2396,7 +2408,8 @@ def render_admin_user_rows(items, class_groups):
             escape(item.get("grade", "")),
             escape(item.get("class_name", "")),
             escape(item.get("status", "")),
-            _render_admin_user_row_actions(item, class_group_checkbox_list),
+            _render_admin_user_row_actions(item),
+            _render_admin_assign_classes_row(item, class_group_checkbox_list),
         )
         for item in items
     )
@@ -2939,7 +2952,7 @@ _ADMIN_SECTIONS = {
         {provider_settings}
         <h3>Provider 调用台账</h3>
         <div class="taxonomy-table-scroll">
-          <table><thead><tr><th>时间</th><th>请求</th><th>Provider</th><th>估算成本</th><th>结果</th></tr></thead><tbody>{provider_usage_rows}</tbody></table>
+          <table><thead><tr><th>时间</th><th>请求</th><th>Provider</th><th>估算成本</th><th>结果</th></tr></thead><tbody data-provider-ledger-body>{provider_usage_rows}</tbody></table>
         </div>
       </section>
     """,

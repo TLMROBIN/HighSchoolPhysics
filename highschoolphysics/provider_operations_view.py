@@ -1,10 +1,9 @@
 """Render school-scoped provider settings without credential material."""
 
 from html import escape
-import re
 from uuid import uuid4
 
-from .provider_operations import NUMBER_FIELDS, PURPOSES, config_token
+from .provider_operations import NUMBER_FIELDS, PURPOSES, config_token, format_latest_text
 from .providers import _MODEL_PURPOSE_KINDS
 
 
@@ -54,7 +53,7 @@ def _editor(kind, config=None):
         <label>完整模型 ID 或管线{model_field}</label>
         <label>服务地址<input name="api_endpoint" value="{_html(row.get('api_endpoint') or ('https://mineru.net' if kind == 'mineru_api' else ''))}" placeholder="https://api.example.com/v1"></label>
         <label>状态<select name="enabled">{_option('0', '停用', enabled)}{_option('1', '启用', enabled)}</select></label>
-        <label><input type="checkbox" name="replace_key" value="1">更换 Key</label>
+        <label class="provider-checkbox-label"><input type="checkbox" name="replace_key" value="1"><span>更换 Key</span></label>
         <label>API Key<input name="secret" type="password" autocomplete="new-password" placeholder="留空保留当前配置的 Key"></label>
         {''.join(labels)}
         <button type="submit">保存配置</button>
@@ -64,23 +63,7 @@ def _editor(kind, config=None):
 
 
 def _latest(record):
-    if not record:
-        return "未观察到"
-    category = record["error_category"]
-    http = re.search(r"(?:^|_)http_(\d{3})$", category)
-    if http:
-        detail = {
-            "401": "密钥无效或失效", "403": "服务商拒绝访问，核对模型与密钥权限",
-            "404": "核对服务地址与模型 ID", "429": "服务商限制请求或额度不足",
-            "503": "服务商或模型暂不可用",
-        }.get(http[1], "服务商拒绝请求")
-        status = f"HTTP {http[1]} · {detail}"
-    else:
-        status = category or "通过"
-    return " · ".join(_html(value) for value in (
-        record["created_at"], record["model_name"], status,
-        "Key " + record["key_version"][:10] if record["key_version"] else "Key 版本未知",
-    ))
+    return _html(format_latest_text(record))
 
 
 def _purpose_card(purpose, info, configs, diagnosis_summary):
@@ -119,9 +102,9 @@ def _purpose_card(purpose, info, configs, diagnosis_summary):
           <dt>最后保存</dt><dd>{_html(row['updated_at'])} UTC</dd>
           <dt>最近成功</dt><dd>{_latest(info.get('success'))}</dd>
           <dt>最近失败</dt><dd>{_latest(info.get('failure'))}</dd>
-          <dt>最近合成测试</dt><dd>{_latest(info.get('test'))}</dd>
+          <dt>最近合成测试</dt><dd data-provider-recent-test>{_latest(info.get('test'))}</dd>
           <dt>今日用量（UTC）</dt><dd>{_html(usage)}</dd>
-          <dt>所用配置预算</dt><dd>{_html(limits)} · 今日台账 {budget['current_daily_calls']} 次</dd>
+          <dt>所用配置预算</dt><dd>{_html(limits)} · 今日台账 <span data-provider-daily-calls>{budget['current_daily_calls']}</span> 次</dd>
         </dl>'''
         checks = ""
         if purpose != "shared":
@@ -129,14 +112,15 @@ def _purpose_card(purpose, info, configs, diagnosis_summary):
               <form class="provider-test-form" data-admin-form="provider-smoke">
                 {_hidden('purpose', purpose)}{_hidden('provider_config_id', row['id'])}
                 {_hidden('key_version', version)}{_hidden('config_token', config_token(row))}{_hidden('request_id', uuid4().hex)}
-                <label><input type="checkbox" name="confirm_cost" value="1" required>允许本次请求，可能产生费用</label>
+                <label class="provider-checkbox-label"><input type="checkbox" name="confirm_cost" value="1" required><span>允许本次请求，可能产生费用</span></label>
                 <button type="submit" name="mode" value="connection">测试服务商连接</button>
                 <button type="submit" name="mode" value="structure">验证固定合成样例</button>
+                <p class="provider-smoke-status" role="status" data-smoke-status hidden></p>
                 <p class="explain">连接测试检查服务商是否接受请求。固定合成样例验证业务结构，不写入学生诊断卡、题库或讲评。</p>
               </form></details>'''
     history = diagnosis_summary if purpose == "diagnosis" else ""
-    return f'''<section class="provider-config-section">
-        <h3>{_html(PURPOSES[purpose])}</h3><p>生效来源 · {_html(info['source'])}</p>
+    return f'''<section class="provider-config-section" data-provider-purpose="{_html(purpose)}" data-provider-config-id="{_html(row.get('id', ''))}">
+        <h3>{_html(PURPOSES[purpose])}</h3><p class="provider-source-line">生效来源 · {_html(info['source'])}</p>
         {stats}{history}
         <form data-admin-form="provider-select" class="provider-test-form">
           {_hidden('purpose', purpose)}<label>切换生效配置<select name="selection" required>{''.join(options)}</select></label>
@@ -149,6 +133,6 @@ def render_operations(configs, summary, diagnosis_summary):
     cards = "".join(_purpose_card(purpose, summary[purpose], configs, diagnosis_summary) for purpose in PURPOSES if purpose in summary)
     editors = "".join(_editor(config["provider_kind"], config) for config in configs if config["provider_kind"] in ("llm", "diagnosis", "mineru_api"))
     new_editors = "".join(_editor(kind) for kind in ("llm", "diagnosis", "mineru_api"))
-    return f'''<h2>各用途的生效服务</h2><div class="provider-ops-grid provider-ops-split">{cards}</div>
+    return f'''<h2>各用途的生效服务</h2><div class="provider-ops-grid provider-ops-cards">{cards}</div>
       <h2>配置记录</h2><p class="explain">各用途可以共用一条配置或单独选择。检查本机配置不会发送网络请求。密钥框留空会沿用该配置的密钥。</p>
-      <div class="provider-ops-grid provider-ops-split">{editors}{new_editors}</div>'''
+      <div class="provider-ops-grid provider-ops-editors">{editors}{new_editors}</div>'''

@@ -256,6 +256,10 @@ class AdminTeacherApiTests(unittest.TestCase):
         self.assertIn('data-action="open-assign-classes"', html)
         self.assertIn('data-admin-form="assign-classes"', html)
         self.assertIn(
+            '<tr class="assign-classes-row" data-assign-classes-row data-teacher-id="%s" hidden><td colspan="7">' % teacher_id,
+            html,
+        )
+        self.assertIn(
             'data-endpoint="/api/admin/teacher/%s/assign-classes"' % teacher_id,
             html,
         )

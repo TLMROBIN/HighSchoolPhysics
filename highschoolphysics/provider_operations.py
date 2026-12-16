@@ -11,6 +11,7 @@ import socket
 import tempfile
 from time import monotonic
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from .errors import InvalidRequest, StateConflict
 from .llm import LLMProviderError, _chat_completions_endpoint, _response_json
@@ -199,6 +200,26 @@ def select(repo, user, payload):
         repo.audit(user["id"], "provider_route_selected", "provider_route", purpose,
                    {"mode": mode, "provider_config_id": config_id})
     return {"message": "生效选择已保存。已有诊断卡继续使用。"}
+
+
+def format_latest_text(record):
+    if not record:
+        return "未观察到"
+    category = record["error_category"]
+    http = re.search(r"(?:^|_)http_(\d{3})$", category)
+    if http:
+        detail = {
+            "401": "密钥无效或失效", "403": "服务商拒绝访问，核对模型与密钥权限",
+            "404": "核对服务地址与模型 ID", "429": "服务商限制请求或额度不足",
+            "503": "服务商或模型暂不可用",
+        }.get(http[1], "服务商拒绝请求")
+        status = f"HTTP {http[1]} · {detail}"
+    else:
+        status = category or "通过"
+    return " · ".join(str(value if value is not None else "") for value in (
+        record["created_at"], record["model_name"], status,
+        "Key " + record["key_version"][:10] if record["key_version"] else "Key 版本未知",
+    ))
 
 
 def overview(repo, user):
@@ -456,4 +477,20 @@ def smoke(repo, user, payload):
             "update provider_smoke_attempts set usage_event_id=? where school_id=? and request_id=?",
             (event["id"], school, request_id),
         )
-    return {"message": detail, "test_passed": success, "request_id": request_id}
+    latest = repo.conn.execute(
+        """select created_at,key_version,model_name,outcome,error_category from provider_usage_events
+           where id=?""",
+        (event["id"],),
+    ).fetchone()
+    budget_after = repo.provider_budget_status(user["id"], cfg["id"])
+    return {
+        "message": detail,
+        "test_passed": success,
+        "request_id": request_id,
+        "new_request_id": uuid4().hex,
+        "purpose": purpose,
+        "provider_config_id": cfg["id"],
+        "recent_test_text": format_latest_text(dict(latest)) if latest else "未观察到",
+        "daily_calls": budget_after["current_daily_calls"],
+        "ledger_rows": repo.recent_provider_usage_events(school),
+    }

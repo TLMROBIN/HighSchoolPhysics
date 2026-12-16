@@ -200,3 +200,42 @@ class ProviderOpsTests(unittest.TestCase):
                 "select outcome,key_version from provider_usage_events where request_type='diagnosis'"
             ).fetchone()))
             self.assertEqual([("POST", "/v1/chat/completions")], self.calls)
+
+    def test_smoke_returns_fresh_status_ledger_and_rotated_request_id_for_success_and_failure(self):
+        cfg = self.config("llm", "tag", daily_call_limit=5)
+        self.select("question_tagging", cfg["id"])
+        req = self.request("question_tagging", "structure")
+        res = ops.smoke(self.repo, self.admin, req)
+        self.assertTrue(res["test_passed"])
+        self.assertNotEqual(req["request_id"], res["new_request_id"])
+        self.assertEqual(32, len(res["new_request_id"]))
+        self.assertEqual("question_tagging", res["purpose"])
+        self.assertEqual(cfg["id"], res["provider_config_id"])
+        self.assertIn("tag", res["recent_test_text"])
+        self.assertIn("通过", res["recent_test_text"])
+        self.assertIn(cfg["key_version"][:10], res["recent_test_text"])
+        self.assertEqual(1, res["daily_calls"])
+        self.assertEqual(1, len(res["ledger_rows"]))
+        self.assertEqual("success", res["ledger_rows"][-1]["outcome"])
+        self.assertEqual("question_tagging_structure_check", res["ledger_rows"][-1]["request_type"])
+
+        with self.assertRaises(StateConflict):
+            ops.smoke(self.repo, self.admin, {**req, "request_id": res["new_request_id"]})
+        self.assertEqual(1, len(self.calls))
+
+        # A structure mismatch still consumes the confirmed request and is shown in the ledger.
+        bad = self.config("llm", "review", daily_call_limit=5)
+        self.select("question_tagging", bad["id"])
+        bad_req = self.request("question_tagging", "structure")
+        bad_res = ops.smoke(self.repo, self.admin, bad_req)
+        self.assertFalse(bad_res["test_passed"])
+        self.assertNotEqual(bad_req["request_id"], bad_res["new_request_id"])
+        self.assertEqual(1, bad_res["daily_calls"])
+        self.assertIn("review", bad_res["recent_test_text"])
+        self.assertEqual("failed", bad_res["ledger_rows"][-1]["outcome"])
+        self.assertEqual(
+            self.repo.admin_dashboard_section(self.admin["id"], "operations")["provider_usage_events"],
+            bad_res["ledger_rows"],
+        )
+        self.assertEqual(2, len(self.calls))
+        self.assertNotIn("synthetic-key-4761", json.dumps(bad_res))
