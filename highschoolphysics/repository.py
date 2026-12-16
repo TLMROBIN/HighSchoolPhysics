@@ -39,7 +39,7 @@ from .providers import (
     ProviderSecretStore,
     budget_status,
     estimate_cost_cents,
-    mask_secret,
+    model_provider,
 )
 from .runtime import check_runtime_capabilities
 from .sso import (
@@ -2233,6 +2233,7 @@ class PhysicsRepository:
             self.record_provider_usage(
                 actor_id=actor_id,
                 provider_config_id=provider["id"],
+                provider_snapshot=provider,
                 request_type="question_tagging",
                 prompt_version="physics-tri-family-tags-v1",
                 input_units=estimated_input,
@@ -2257,6 +2258,7 @@ class PhysicsRepository:
             self.record_provider_usage(
                 actor_id=actor_id,
                 provider_config_id=provider["id"],
+                provider_snapshot=provider,
                 request_type="question_tagging",
                 prompt_version="physics-tri-family-tags-v1",
                 input_units=estimated_input,
@@ -2271,6 +2273,7 @@ class PhysicsRepository:
         self.record_provider_usage(
             actor_id=actor_id,
             provider_config_id=provider["id"],
+            provider_snapshot=provider,
             request_type="question_tagging",
             prompt_version=candidate["prompt_version"],
             input_units=input_units,
@@ -2288,10 +2291,7 @@ class PhysicsRepository:
         from .question_bank import tag_revision
         original_tag_revision = tag_revision(self.conn, question_id)
         self._require_question_bank_actor(actor_id)
-        provider = self.conn.execute(
-            "select 1 from provider_configs where school_id=? and provider_kind='llm' and enabled=1 limit 1",
-            (question["school_id"],),
-        ).fetchone()
+        provider = model_provider(self.conn, question["school_id"], "question_tagging")
         if provider is None:
             return {"question_id": question_id, "status": "skipped", "reason": "llm_provider_not_configured"}
         candidate = self.generate_llm_candidates(actor_id, question_id)
@@ -4839,22 +4839,11 @@ class PhysicsRepository:
         return {"runtime_checks": runtime_checks}
 
     def _mineru_api_runtime_capability(self, actor):
-        row = self.conn.execute(
-            """
-            select *
-            from provider_configs
-            where school_id = ?
-              and provider_kind = 'mineru_api'
-              and enabled = 1
-            order by updated_at desc, created_at desc
-            limit 1
-            """,
-            (actor["school_id"],),
-        ).fetchone()
+        row = model_provider(self.conn, actor["school_id"], "mineru_api")
         if row is None:
             return None
         last_test_status = (row["last_test_status"] or "").strip().lower()
-        checked_at = row["updated_at"] if last_test_status else ""
+        checked_at = row["last_checked_at"] or ""
         if not row["api_endpoint"]:
             return {
                 "capability_id": "mineru-api",
@@ -4919,6 +4908,9 @@ class PhysicsRepository:
         if not config:
             return None
         config.pop("secret_ciphertext", None)
+        config["secret_masked"] = "••••" if row["secret_ciphertext"] else ""
+        from .provider_operations import safe_endpoint_display
+        config["api_endpoint"] = safe_endpoint_display(config.get("api_endpoint"))
         config["enabled"] = bool(config.get("enabled"))
         return config
 
@@ -4962,90 +4954,110 @@ class PhysicsRepository:
         per_call_max_cents=0,
         input_cost_per_1k_cents=0,
         output_cost_per_1k_cents=0,
+        *,
+        edit_id="",
+        managed_edit=False,
     ):
+        from .provider_operations import validate_endpoint
+
         actor = self._require_admin_actor(actor_id)
+        school_id = actor["school_id"]
         provider_kind = (provider_kind or "").strip()
         provider_name = (provider_name or "").strip()
         model_name = (model_name or "").strip()
         if provider_kind not in ("llm", "mineru_api", "diagnosis"):
-            raise ValueError("Unsupported provider_kind: %s" % provider_kind)
-        if not provider_name:
-            raise ValueError("provider_name is required")
-        existing = self.conn.execute(
-            """
-            select *
-            from provider_configs
-            where school_id = ? and provider_kind = ?
-              and provider_name = ? and model_name = ?
-            """,
-            (actor["school_id"], provider_kind, provider_name, model_name),
-        ).fetchone()
-        config_id = existing["id"] if existing else "provider-" + uuid.uuid4().hex[:12]
-        secret_ciphertext = existing["secret_ciphertext"] if existing else ""
-        secret_masked = existing["secret_masked"] if existing else ""
-        if secret:
-            secret_ciphertext = self._provider_secret_store().encrypt(secret)
-            secret_masked = mask_secret(secret)
-        if provider_kind == "mineru_api":
-            # Document uploads select the single enabled MinerU provider for the school.
-            self.conn.execute(
-                "update provider_configs set enabled=0,updated_at=current_timestamp where school_id=? and provider_kind='mineru_api' and id<>?",
-                (actor["school_id"], config_id),
+            raise InvalidRequest("Provider 类型无效")
+        if not provider_name or len(provider_name) > 160 or len(model_name) > 200:
+            raise InvalidRequest("请填写有效的配置名称和模型 ID")
+        with self.conn:
+            if not self.conn.in_transaction:
+                self.conn.execute("begin immediate")
+            same_name = self.conn.execute(
+                """select * from provider_configs where school_id=? and provider_kind=?
+                   and provider_name=? and model_name=?""",
+                (school_id, provider_kind, provider_name, model_name),
+            ).fetchone()
+            existing = self._provider_config_row(edit_id, school_id) if edit_id else (
+                None if managed_edit else same_name
             )
-        self.conn.execute(
-            """
-            insert into provider_configs(
-                id, school_id, provider_kind, provider_name, model_name,
-                api_endpoint, secret_ciphertext, secret_masked, enabled,
-                daily_call_limit, monthly_budget_cents, per_call_max_cents,
-                input_cost_per_1k_cents, output_cost_per_1k_cents,
-                created_by, updated_at
-            ) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,current_timestamp)
-            on conflict(school_id, provider_kind, provider_name, model_name)
-            do update set api_endpoint = excluded.api_endpoint,
-                          secret_ciphertext = excluded.secret_ciphertext,
-                          secret_masked = excluded.secret_masked,
-                          enabled = excluded.enabled,
-                          daily_call_limit = excluded.daily_call_limit,
-                          monthly_budget_cents = excluded.monthly_budget_cents,
-                          per_call_max_cents = excluded.per_call_max_cents,
-                          input_cost_per_1k_cents = excluded.input_cost_per_1k_cents,
-                          output_cost_per_1k_cents = excluded.output_cost_per_1k_cents,
-                          updated_at = current_timestamp
-            """,
-            (
-                config_id,
-                actor["school_id"],
-                provider_kind,
-                provider_name,
-                model_name,
-                api_endpoint or "",
-                secret_ciphertext,
-                secret_masked,
-                1 if enabled else 0,
-                int(daily_call_limit or 0),
-                float(monthly_budget_cents or 0),
-                float(per_call_max_cents or 0),
-                float(input_cost_per_1k_cents or 0),
-                float(output_cost_per_1k_cents or 0),
-                actor_id,
-            ),
-        )
-        self.audit(
-            actor_id,
-            "provider_config_saved",
-            "provider_config",
-            config_id,
-            {
-                "provider_kind": provider_kind,
-                "provider_name": provider_name,
-                "model_name": model_name,
-                "enabled": bool(enabled),
-            },
-        )
-        self.conn.commit()
-        row = self._provider_config_row(config_id, actor["school_id"])
-        return self._provider_config_payload(row)
+            if existing and existing["provider_kind"] != provider_kind:
+                raise InvalidRequest("编辑时不能改变配置类型")
+            if same_name and (not existing or same_name["id"] != existing["id"]):
+                raise StateConflict("已有同名同模型配置，请从对应行编辑")
+            config_id = existing["id"] if existing else "provider-" + uuid.uuid4().hex[:12]
+            ciphertext = existing["secret_ciphertext"] if existing else ""
+            version = existing["key_version"] if existing else ""
+            replaced_at = existing["key_replaced_at"] if existing else None
+            if secret:
+                ciphertext = self._provider_secret_store().encrypt(secret)
+                version = uuid.uuid4().hex
+                replaced_at = self.conn.execute("select current_timestamp").fetchone()[0]
+            if managed_edit:
+                if enabled or api_endpoint:
+                    validate_endpoint(api_endpoint)
+                if enabled:
+                    if not model_name or not ciphertext:
+                        raise InvalidRequest("启用前请填写完整模型 ID、地址及 API Key")
+                    try:
+                        if not self._provider_secret_store().decrypt(ciphertext):
+                            raise ValueError("empty secret")
+                    except Exception:
+                        raise InvalidRequest("已保存密钥不可解密，请选择更换密钥") from None
+                for purpose in ("shared", "diagnosis", "mineru_api"):
+                    if self.conn.execute(
+                        "select 1 from provider_purpose_routes where school_id=? and purpose=?", (school_id, purpose),
+                    ).fetchone():
+                        continue
+                    active = model_provider(self.conn, school_id, purpose)
+                    if purpose == "diagnosis" and active and active["provider_kind"] != "diagnosis":
+                        mode, selected = "follow", None
+                    elif active:
+                        mode, selected = "selected", active["id"]
+                    elif purpose == "diagnosis":
+                        mode, selected = "follow", None
+                    else:
+                        mode, selected = "paused", None
+                    self.conn.execute(
+                        "insert into provider_purpose_routes(school_id,purpose,mode,provider_config_id) values(?,?,?,?)",
+                        (school_id, purpose, mode, selected),
+                    )
+            elif enabled and provider_kind in ("mineru_api", "diagnosis"):
+                self.conn.execute(
+                    "update provider_configs set enabled=0 where school_id=? and provider_kind=? and id<>?",
+                    (school_id, provider_kind, config_id),
+                )
+            reset_check = bool(secret or not existing or api_endpoint != existing["api_endpoint"] or model_name != existing["model_name"])
+            self.conn.execute(
+                """insert into provider_configs(
+                       id,school_id,provider_kind,provider_name,model_name,api_endpoint,
+                       secret_ciphertext,secret_masked,enabled,daily_call_limit,monthly_budget_cents,
+                       per_call_max_cents,input_cost_per_1k_cents,output_cost_per_1k_cents,
+                       created_by,key_version,key_replaced_at,last_test_status,last_test_detail,last_checked_at
+                   ) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   on conflict(id) do update set
+                       provider_name=excluded.provider_name, model_name=excluded.model_name,
+                       api_endpoint=excluded.api_endpoint, secret_ciphertext=excluded.secret_ciphertext,
+                       secret_masked=excluded.secret_masked, enabled=excluded.enabled,
+                       daily_call_limit=excluded.daily_call_limit, monthly_budget_cents=excluded.monthly_budget_cents,
+                       per_call_max_cents=excluded.per_call_max_cents, input_cost_per_1k_cents=excluded.input_cost_per_1k_cents,
+                       output_cost_per_1k_cents=excluded.output_cost_per_1k_cents,
+                       key_version=excluded.key_version, key_replaced_at=excluded.key_replaced_at,
+                       last_test_status=excluded.last_test_status, last_test_detail=excluded.last_test_detail,
+                       last_checked_at=excluded.last_checked_at, updated_at=current_timestamp""",
+                (
+                    config_id, school_id, provider_kind, provider_name, model_name, api_endpoint or "",
+                    ciphertext, "••••" if ciphertext else "", int(bool(enabled)), int(daily_call_limit or 0),
+                    float(monthly_budget_cents or 0), float(per_call_max_cents or 0),
+                    float(input_cost_per_1k_cents or 0), float(output_cost_per_1k_cents or 0), actor_id,
+                    version, replaced_at, "" if reset_check else existing["last_test_status"],
+                    "" if reset_check else existing["last_test_detail"], None if reset_check else existing["last_checked_at"],
+                ),
+            )
+            self.audit(actor_id, "provider_config_saved", "provider_config", config_id, {
+                "provider_kind": provider_kind, "model_name": model_name, "enabled": bool(enabled),
+                "key_version": version, "key_replaced": bool(secret),
+            })
+        return self._provider_config_payload(self._provider_config_row(config_id, school_id))
 
     def _provider_usage_totals(self, provider_config_id):
         daily = self.conn.execute(
@@ -5054,7 +5066,7 @@ class PhysicsRepository:
             from provider_usage_events
             where provider_config_id = ?
               and outcome <> 'blocked'
-              and date(created_at) = date('now')
+              and created_at >= date('now') and created_at < date('now','+1 day')
             """,
             (provider_config_id,),
         ).fetchone()
@@ -5064,7 +5076,7 @@ class PhysicsRepository:
             from provider_usage_events
             where provider_config_id = ?
               and outcome <> 'blocked'
-              and strftime('%Y-%m', created_at) = strftime('%Y-%m', 'now')
+              and created_at >= date('now','start of month') and created_at < date('now','start of month','+1 month')
             """,
             (provider_config_id,),
         ).fetchone()
@@ -5119,9 +5131,13 @@ class PhysicsRepository:
         outcome="success",
         error_category="",
         detail=None,
+        *,
+        provider_snapshot=None,
     ):
         actor = self._actor(actor_id)
-        config = self._provider_config_row(provider_config_id, actor["school_id"])
+        config = provider_snapshot if provider_snapshot is not None else self._provider_config_row(provider_config_id, actor["school_id"])
+        if config["id"] != provider_config_id or config["school_id"] != actor["school_id"]:
+            raise PermissionDenied("Provider usage scope does not match")
         if estimated_cost_cents is None:
             estimated_cost_cents = estimate_cost_cents(
                 input_units,
@@ -5136,8 +5152,8 @@ class PhysicsRepository:
                 id, school_id, provider_config_id, provider_kind,
                 provider_name, model_name, request_type, prompt_version,
                 input_units, output_units, page_count, estimated_cost_cents,
-                outcome, error_category, detail_json, created_by
-            ) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                outcome, error_category, detail_json, created_by, key_version
+            ) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 event_id,
@@ -5156,6 +5172,7 @@ class PhysicsRepository:
                 error_category or "",
                 dumps(detail or {}),
                 actor_id,
+                config["key_version"],
             ),
         )
         for window_type, window_start in (
@@ -5207,6 +5224,8 @@ class PhysicsRepository:
         )
 
     def test_provider_connection(self, actor_id, provider_config_id):
+        from .provider_operations import validate_endpoint
+
         actor = self._require_admin_actor(actor_id)
         row = self._provider_config_row(provider_config_id, actor["school_id"])
         status = "ready"
@@ -5219,12 +5238,18 @@ class PhysicsRepository:
         elif not row["secret_ciphertext"]:
             status = "missing_secret"
             detail = "缺少加密保存的 provider secret。"
-        elif row["provider_kind"] == "mineru_api" and not row["api_endpoint"]:
+        elif not row["api_endpoint"]:
             status = "missing_endpoint"
-            detail = "MinerU API 需要配置 endpoint。"
+            detail = "请配置服务地址。"
         else:
             try:
+                validate_endpoint(row["api_endpoint"])
+                if not row["model_name"]:
+                    raise InvalidRequest("模型 ID 缺失")
                 self._provider_secret_store().decrypt(row["secret_ciphertext"])
+            except InvalidRequest:
+                status = "invalid_configuration"
+                detail = "服务地址或模型 ID 无效。"
             except Exception:
                 status = "failed"
                 detail = "Provider secret 无法解密，请轮换密钥。"
@@ -5232,7 +5257,7 @@ class PhysicsRepository:
             """
             update provider_configs
             set last_test_status = ?, last_test_detail = ?,
-                updated_at = current_timestamp
+                last_checked_at = current_timestamp
             where id = ?
             """,
             (status, detail, provider_config_id),
@@ -5615,9 +5640,13 @@ class PhysicsRepository:
             return {"mastery_analytics": self.admin_mastery_analytics(actor_id)}
         if section == "operations":
             from .diagnosis import admin_panel
+            from .provider_operations import overview
+            from .provider_operations_view import render_operations
+            diagnosis_summary = admin_panel(self, actor)
+            configs = self.provider_configs(actor_id)
             return {
-                "provider_configs": self.provider_configs(actor_id),
-                "diagnosis_panel": admin_panel(self, actor),
+                "provider_configs": configs,
+                "provider_settings": render_operations(configs, overview(self, actor), diagnosis_summary),
                 "provider_usage_events": recent(
                     "provider_usage_events", "created_at, request_type, provider_name, estimated_cost_cents, outcome", 8,
                 ),

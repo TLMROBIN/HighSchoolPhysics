@@ -7,7 +7,7 @@ import os
 from pathlib import Path, PurePosixPath
 import time
 from urllib import error, request
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from zipfile import BadZipFile, ZipFile
 
 from . import AdapterError
@@ -203,7 +203,24 @@ def _first_matching(root, suffix):
     return matches[0] if matches else None
 
 
-def convert_pdf(source_path, work_dir, config, *, timeout_seconds, cancel_event=None):
+def request_upload(base, token, name, data_id, model_version, is_ocr, timeout, api_json=_api_json):
+    created = api_json(
+        base + "/api/v4/file-urls/batch",
+        token,
+        method="POST",
+        payload={
+            "files": [{"name": name, "data_id": data_id, "is_ocr": is_ocr}],
+            "model_version": model_version,
+            "enable_formula": True,
+            "enable_table": True,
+            "language": "ch",
+        },
+        timeout=timeout,
+    )
+    return created.get("data") or {}
+
+
+def convert_pdf(source_path, work_dir, config, *, timeout_seconds, cancel_event=None, transport=None):
     token = config.get("api_token") or config.get("secret")
     if not token:
         raise AdapterError("provider_not_ready", "MinerU API token is not configured")
@@ -217,27 +234,17 @@ def convert_pdf(source_path, work_dir, config, *, timeout_seconds, cancel_event=
         data_id = data_id[:128]
     api_base = config.get("api_endpoint") or API_ORIGIN
     parsed = urlsplit(api_base)
-    if parsed.scheme != "https" or parsed.hostname != "mineru.net" or parsed.path not in ("", "/", "/api/v4"):
+    if transport is None and (parsed.scheme != "https" or parsed.hostname != "mineru.net"
+                              or parsed.path not in ("", "/", "/api/v4")):
         raise AdapterError("invalid_configuration", "MinerU API endpoint must use the official HTTPS API host")
-    base = API_ORIGIN
+    base = api_base if transport is not None else API_ORIGIN
+    api_json, put_source, download_result = transport or (_api_json, _put_source, _download_result)
     deadline = time.monotonic() + max(1, timeout_seconds)
     request_timeout = min(60, max(5, timeout_seconds))
 
     _check_cancel(cancel_event)
-    created = _api_json(
-        base + "/api/v4/file-urls/batch",
-        token,
-        method="POST",
-        payload={
-            "files": [{"name": source_path.name, "data_id": data_id, "is_ocr": bool(config.get("is_ocr", True))}],
-            "model_version": model_version,
-            "enable_formula": True,
-            "enable_table": True,
-            "language": "ch",
-        },
-        timeout=request_timeout,
-    )
-    data = created.get("data") or {}
+    data = request_upload(base, token, source_path.name, data_id, model_version,
+                          bool(config.get("is_ocr", True)), request_timeout, api_json)
     batch_id = data.get("batch_id")
     urls = data.get("file_urls")
     if not isinstance(batch_id, str) or not batch_id or not isinstance(urls, list) or not urls:
@@ -248,13 +255,13 @@ def convert_pdf(source_path, work_dir, config, *, timeout_seconds, cancel_event=
     if not isinstance(upload_url, str):
         raise AdapterError("invalid_adapter_output", "MinerU did not return a valid upload URL")
     _check_cancel(cancel_event)
-    _put_source(upload_url, source_path, request_timeout)
+    put_source(upload_url, source_path, request_timeout)
 
     result = None
     while time.monotonic() < deadline:
         _check_cancel(cancel_event)
-        response = _api_json(
-            base + "/api/v4/extract-results/batch/" + batch_id,
+        response = api_json(
+            base + "/api/v4/extract-results/batch/" + quote(batch_id, safe=""),
             token,
             timeout=request_timeout,
         )
@@ -281,7 +288,7 @@ def convert_pdf(source_path, work_dir, config, *, timeout_seconds, cancel_event=
     if not isinstance(zip_url, str) or not zip_url:
         raise AdapterError("invalid_adapter_output", "MinerU completed without a result archive")
     archive_path = work_dir / "mineru-api-result.zip"
-    _download_result(zip_url, archive_path, request_timeout)
+    download_result(zip_url, archive_path, request_timeout)
     result_root = work_dir / "mineru-api-result"
     result_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     markdown, middle, content = _extract_result(archive_path, result_root)

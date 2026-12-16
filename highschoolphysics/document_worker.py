@@ -19,7 +19,7 @@ from .document_adapters import AdapterError, convert_document
 from .document_ingestion import _store_for_db
 from .document_models import canonical_json
 from .document_store import DocumentStore, DocumentStoreError
-from .providers import ProviderSecretStore
+from .providers import ProviderSecretStore, model_provider
 from .question_splitter import split_document_ir
 
 
@@ -230,14 +230,8 @@ def _read_task_source(db_path, store, task_id, school_id, document_id, work_dir)
 def _mineru_api_config(db_path, school_id, task_id):
     conn = connect(db_path)
     try:
-        provider = conn.execute(
-            """select * from provider_configs
-               where school_id=? and provider_kind='mineru_api' and enabled=1
-                 and secret_ciphertext<>'' and api_endpoint<>''
-               order by updated_at desc,created_at desc limit 1""",
-            (school_id,),
-        ).fetchone()
-        if provider is None:
+        provider = model_provider(conn, school_id, "mineru_api")
+        if provider is None or not provider["secret_ciphertext"] or not provider["api_endpoint"]:
             raise AdapterError("provider_not_ready", "MinerU API is not configured")
         limit = int(provider["daily_call_limit"] or 0)
         if limit > 0:
@@ -247,7 +241,11 @@ def _mineru_api_config(db_path, school_id, task_id):
                      and date(created_at)=date('now')""",
                 (school_id,),
             ).fetchone()[0]
-            if int(today_tasks or 0) > limit:
+            probes = conn.execute(
+                """select count(*) from provider_smoke_attempts where school_id=? and purpose='mineru_api'
+                   and created_at>=date('now') and created_at<date('now','+1 day')""", (school_id,),
+            ).fetchone()[0]
+            if int(today_tasks or 0) + probes > limit:
                 raise AdapterError("provider_daily_limit", "MinerU daily file limit has been reached")
         try:
             token = ProviderSecretStore.for_connection(conn).decrypt(provider["secret_ciphertext"])
@@ -264,7 +262,10 @@ def _mineru_api_config(db_path, school_id, task_id):
             "daily_call_limit": provider["daily_call_limit"],
             "task_id": task_id,
             "created_by": provider["created_by"],
-        }
+        }, {name: provider[name] for name in (
+            "id", "school_id", "provider_name", "provider_kind", "model_name", "key_version",
+            "input_cost_per_1k_cents", "output_cost_per_1k_cents",
+        )}
     finally:
         conn.close()
 
@@ -330,6 +331,23 @@ def _insert_candidates(conn, task_id, school_id, conversion_id, adapter_name, ad
         )
 
 
+def _record_mineru_attempt(db_path, task, provider, *, outcome, category="", pages=0):
+    if provider is None:
+        return
+    from .repository import PhysicsRepository
+    conn = connect(db_path)
+    try:
+        PhysicsRepository(conn).record_provider_usage(
+            task["created_by"], provider["id"], "mineru_api", page_count=pages,
+            outcome=outcome, error_category=category, provider_snapshot=provider,
+            detail={"task_id": task["id"]},
+        )
+    except Exception as exc:
+        LOGGER.warning("mineru_usage_write_failed error_type=%s", type(exc).__name__)
+    finally:
+        conn.close()
+
+
 def process_task(task, db_path=DEFAULT_DB_PATH, document_root=None, converter=None):
     task_id = task["id"]
     token = task["lease_token"]
@@ -350,22 +368,30 @@ def process_task(task, db_path=DEFAULT_DB_PATH, document_root=None, converter=No
             "timeout_seconds": MAX_CONVERSION_SECONDS,
             "cancel_event": heartbeat.cancelled,
         }
+        mineru_provider = None
         if Path(original_name).suffix.lower() in (".pdf", ".doc"):
             if task.get("parser_mode") != "mineru_api":
                 raise AdapterError("mineru_cloud_consent_required", "Cloud upload was not approved for this historical task")
-            converter_options["api_config"] = _mineru_api_config(
+            converter_options["api_config"], mineru_provider = _mineru_api_config(
                 db_path, task["school_id"], task_id
             )
-        output = run_converter(
-            original_path,
-            original_name,
-            store,
-            task["school_id"],
-            task["input_document_id"],
-            conversion_id,
-            work_dir,
-            **converter_options,
-        )
+        try:
+            output = run_converter(
+                original_path,
+                original_name,
+                store,
+                task["school_id"],
+                task["input_document_id"],
+                conversion_id,
+                work_dir,
+                **converter_options,
+            )
+        except Exception as exc:
+            _record_mineru_attempt(db_path, task, mineru_provider, outcome="failed",
+                                   category=exc.code if isinstance(exc, AdapterError) else "conversion_failed")
+            raise
+        _record_mineru_attempt(db_path, task, mineru_provider, outcome="success",
+                               pages=len(output.get("document", {}).get("pages", [])))
         if heartbeat.cancelled.is_set():
             raise AdapterError("cancelled", "Document conversion was cancelled")
         document = output["document"]

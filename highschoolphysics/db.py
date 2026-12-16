@@ -219,6 +219,63 @@ def _migrate_tagging_queue_v13(conn):
         raise
 
 
+def _migrate_admin_provider_operations(conn):
+    feature = "admin_provider_operations"
+    version = conn.execute("select version from app_schema_migrations where feature=?", (feature,)).fetchone()
+    if version:
+        if version[0] != 1:
+            raise RuntimeError("Administrator/provider schema is newer than this application")
+        return
+    try:
+        conn.executescript("""
+        begin immediate;
+        create table if not exists provider_purpose_routes (
+            school_id text not null references schools(id),
+            purpose text not null,
+            mode text not null check(mode in ('selected','follow','paused')),
+            provider_config_id text references provider_configs(id),
+            updated_at text not null default current_timestamp,
+            primary key(school_id,purpose)
+        );
+
+        create table if not exists provider_smoke_attempts (
+            school_id text not null references schools(id),
+            request_id text not null,
+            provider_config_id text not null references provider_configs(id),
+            purpose text not null,
+            mode text not null,
+            usage_event_id text references provider_usage_events(id),
+            created_at text not null default current_timestamp,
+            primary key(school_id,request_id)
+        );
+
+        create index if not exists idx_provider_smoke_config_time
+        on provider_smoke_attempts(provider_config_id,created_at);
+
+        create index if not exists idx_admin_audit_school_time
+        on audit_events(school_id, created_at);
+
+        create index if not exists idx_admin_provider_usage_school_time
+        on provider_usage_events(school_id, created_at);
+
+        create index if not exists idx_provider_usage_config_purpose_time
+        on provider_usage_events(provider_config_id, request_type, created_at);
+
+        create index if not exists idx_admin_accounts_school_sort
+        on users(school_id, role, username, id);
+
+        """)
+        _ensure_column(conn, "provider_configs", "key_version text not null default ''")
+        _ensure_column(conn, "provider_configs", "key_replaced_at text")
+        _ensure_column(conn, "provider_configs", "last_checked_at text")
+        _ensure_column(conn, "provider_usage_events", "key_version text not null default ''")
+        conn.execute("insert or ignore into app_schema_migrations(feature,version) values(?,1)", (feature,))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def initialize_database(conn):
     version = _schema_version(conn)
     if version > SCHEMA_VERSION:
@@ -231,6 +288,7 @@ def initialize_database(conn):
         _initialize_legacy_schema(conn)
     _migrate_document_ingestion_v12(conn)
     _migrate_tagging_queue_v13(conn)
+    _migrate_admin_provider_operations(conn)
     bank_version = conn.execute("select version from app_schema_migrations where feature='question_bank'").fetchone()
     if bank_version and bank_version[0] > 15:
         raise RuntimeError('Question bank schema is newer than this application')
@@ -1258,15 +1316,6 @@ def _initialize_legacy_schema(conn):
 
         create index if not exists idx_provider_usage_config_time
         on provider_usage_events(provider_config_id, created_at);
-
-        create index if not exists idx_admin_audit_school_time
-        on audit_events(school_id, created_at);
-
-        create index if not exists idx_admin_provider_usage_school_time
-        on provider_usage_events(school_id, created_at);
-
-        create index if not exists idx_admin_accounts_school_sort
-        on users(school_id, role, username, id);
 
         create index if not exists idx_provider_budget_windows_config
         on provider_budget_windows(provider_config_id, window_type, window_start);

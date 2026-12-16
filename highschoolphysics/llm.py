@@ -166,7 +166,7 @@ def generate_model_candidate_tags(
     # DeepSeek V4 defaults to thinking; reasoning can exhaust this small
     # tagging budget before any label JSON is produced.
     model_options = {}
-    if model_name.lower().startswith("deepseek-v4"):
+    if model_name.lower().split("/")[-1].startswith("deepseek-v4"):
         model_options["thinking"] = {"type": "disabled"}
     body = json.dumps(
         {

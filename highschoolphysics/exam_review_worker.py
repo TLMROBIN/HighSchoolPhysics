@@ -60,7 +60,7 @@ def generate(repo, cfg, source, actor, db_path):
     body = {'model': cfg['model_name'], 'messages': [{'role': 'system', 'content': prompt},
             {'role': 'user', 'content': user_content if source['assets'] else dumps(payload)}],
             'temperature': .2, 'max_tokens': 5000}
-    if str(cfg['model_name']).lower().startswith('deepseek-v4'):
+    if str(cfg['model_name']).lower().split('/')[-1].startswith('deepseek-v4'):
         body['thinking'] = {'type': 'disabled'}
     req = request.Request(_chat_completions_endpoint(cfg['api_endpoint']), data=dumps(body).encode(),
                           headers={'Authorization': 'Bearer ' + secret, 'Content-Type': 'application/json'}, method='POST')
@@ -78,12 +78,12 @@ def generate(repo, cfg, source, actor, db_path):
         from urllib.error import HTTPError
         code = 'review_http_%s' % exc.code if isinstance(exc, HTTPError) else 'review_provider_failed'
         repo.record_provider_usage(actor['id'], cfg['id'], 'exam_review', VERSION, outcome='failed',
-                                   error_category=code, detail={'message': '讲评调用或内容校验失败'})
+                                   error_category=code, detail={'message': '讲评调用或内容校验失败'}, provider_snapshot=cfg)
         raise LLMProviderError(code, '讲评生成失败；请检查模型、额度及图片输入支持后重试') from exc
     usage = result.get('usage', {})
     repo.record_provider_usage(actor['id'], cfg['id'], 'exam_review', VERSION,
                                input_units=usage.get('prompt_tokens', 0), output_units=usage.get('completion_tokens', 0),
-                               detail={'message': '讲评字段校验通过；未发送学生身份或作答'})
+                               detail={'message': '讲评字段校验通过；未发送学生身份或作答'}, provider_snapshot=cfg)
     return content
 
 

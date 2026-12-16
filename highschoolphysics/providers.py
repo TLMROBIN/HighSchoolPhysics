@@ -2,6 +2,8 @@
 
 import os
 from pathlib import Path
+import sqlite3
+import tempfile
 
 from cryptography.fernet import Fernet
 
@@ -35,13 +37,18 @@ class ProviderSecretStore:
             if path.exists():
                 return cls(path.read_text(encoding="utf-8").strip())
             path.parent.mkdir(parents=True, exist_ok=True)
-            key = cls.generate_key()
-            path.write_text(key + "\n", encoding="utf-8")
+            # Publish the file only after writing it. Concurrent starters must
+            # read the same key and must never overwrite an existing one.
+            with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as temp:
+                temp.write(cls.generate_key() + "\n")
             try:
-                path.chmod(0o600)
-            except OSError:
-                pass
-            return cls(key)
+                try:
+                    os.link(temp.name, path)
+                except FileExistsError:
+                    pass
+                return cls(path.read_text(encoding="utf-8").strip())
+            finally:
+                Path(temp.name).unlink()
         return cls(_ephemeral_key())
 
     def encrypt(self, secret):
@@ -130,22 +137,54 @@ def budget_status(
 # Existing llm rows grant these purposes only. A dedicated legacy diagnosis
 # row retains precedence so enabling the shared config does not replace it.
 _MODEL_PURPOSE_KINDS = {
+    'shared': ('llm',),
     'question_tagging': ('llm',),
     'exam_review': ('llm',),
     'diagnosis': ('diagnosis', 'llm'),
+    'mineru_api': ('mineru_api',),
 }
+
+
+def provider_route(conn, school_id, purpose):
+    try:
+        return conn.execute(
+            "select mode, provider_config_id from provider_purpose_routes where school_id=? and purpose=?",
+            (school_id, purpose),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: provider_purpose_routes":
+            raise
+        # A read-only runtime inspection can precede the additive migration.
+        return None
+
+
+def _enabled_provider(conn, school_id, kinds, config_id=None):
+    marks = ",".join("?" for _ in kinds)
+    config_filter = "and id=?" if config_id is not None else ""
+    params = (school_id, *kinds, *((config_id,) if config_id is not None else ()))
+    return conn.execute(
+        f"""select * from provider_configs where school_id=? and provider_kind in ({marks})
+            and enabled=1 {config_filter}
+            order by updated_at desc, created_at desc, id limit 1""",
+        params,
+    ).fetchone()
 
 
 def model_provider(conn, school_id, purpose, *, config_id=None):
     kinds = _MODEL_PURPOSE_KINDS.get(purpose)
     if not kinds:
         return None
-    marks = ','.join('?' for _ in kinds)
-    config_filter = 'and id=?' if config_id is not None else ''
-    params = (school_id, *kinds, *((config_id,) if config_id is not None else ()), kinds[0])
-    return conn.execute(
-        f"""select * from provider_configs where school_id=? and provider_kind in ({marks})
-            and enabled=1 {config_filter}
-            order by (provider_kind=?) desc, updated_at desc, created_at desc, id limit 1""",
-        params,
-    ).fetchone()
+    route = provider_route(conn, school_id, purpose)
+    if route and route["mode"] == "paused":
+        return None
+    if route and route["mode"] == "selected":
+        row = _enabled_provider(conn, school_id, kinds, route["provider_config_id"])
+    elif purpose == "diagnosis" and not route:
+        row = _enabled_provider(conn, school_id, ("diagnosis",)) or model_provider(conn, school_id, "shared")
+    elif purpose in ("diagnosis", "question_tagging", "exam_review"):
+        row = model_provider(conn, school_id, "shared")
+    else:
+        row = _enabled_provider(conn, school_id, kinds)
+    if row and config_id is not None and row["id"] != config_id:
+        return None
+    return row

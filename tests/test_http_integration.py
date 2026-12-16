@@ -10,6 +10,7 @@ from highschoolphysics.db import connect
 from highschoolphysics.auth import AuthService
 from highschoolphysics.repository import PhysicsRepository
 from highschoolphysics.security import hash_password
+from highschoolphysics.server import ASSET_VERSION
 from tests.http_support import LivePhysicsServer, seed_other_class
 
 
@@ -413,7 +414,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertIn('href="#exam-results"', detail)
         self.assertIn('id="exam-results"', detail)
         self.assertIn('katex.min.js', detail)
-        self.assertIn('app.css?v=20261216-webview83-v1', detail)
+        self.assertIn('app.css?v=' + ASSET_VERSION, detail)
         self.assertIn('learning.js?v=20261216-webview83-v2', detail)
         self.assertIn('data-exam-response-summary', detail)
         self.assertIn('<form class="learning-form" data-action="answers" method="post">', detail)

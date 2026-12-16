@@ -257,6 +257,9 @@ function updateMasterySelection(wrapper, level) {
 }
 
 const ADMIN_FORM_ENDPOINTS = {
+  "provider-manage": "api/admin/provider-manage",
+  "provider-select": "api/admin/provider-select",
+  "provider-smoke": "api/admin/provider-smoke",
   "diagnosis-config": "api/admin/diagnosis-config",
   "diagnosis-test": "api/admin/diagnosis-test",
   "knowledge-node": "api/admin/knowledge-node",
@@ -384,8 +387,8 @@ function activateAdminTab(name) {
     panel.classList.toggle("is-active", isActive);
     if (isActive) {
       panel.removeAttribute("hidden");
-      panel.querySelectorAll("[data-admin-section]:not(details *)").forEach((section) => {
-        if (!section.dataset.state) loadAdminSection(section);
+      panel.querySelectorAll("[data-admin-section]").forEach((section) => {
+        if (!section.dataset.state && !section.closest("[data-admin-expand]")) loadAdminSection(section);
       });
     } else {
       panel.setAttribute("hidden", "");
@@ -1147,16 +1150,29 @@ document.addEventListener("submit", async (event) => {
     return;
   }
   const endpoint = ADMIN_FORM_ENDPOINTS[formName];
-  if (!endpoint) {
+  if (!endpoint || form.dataset.submitting === "1") {
     return;
   }
+  form.dataset.submitting = "1";
+  const buttons = Array.from(form.querySelectorAll('button[type="submit"]'));
+  buttons.forEach((button) => { button.disabled = true; });
   try {
-    setStatus("正在保存管理员配置...", "busy");
-    const response = await postJSON(endpoint, formPayload(form, event.submitter));
-    setStatus(response.message || "已保存，页面即将刷新。", "success");
+    const payload = formPayload(form, event.submitter);
+    setStatus(formName === "provider-smoke" ? "正在执行一次服务商测试…" : "正在提交管理员操作…", "busy");
+    const response = await postJSON(endpoint, payload);
+    setStatus(response.message || "已保存，页面即将刷新。", response.test_passed === false ? "error" : "success");
+    if (formName === "provider-smoke") {
+      const output = document.createElement("p");
+      output.setAttribute("role", "status");
+      output.textContent = response.message;
+      form.append(output);
+      return;
+    }
     reloadSoon();
   } catch (error) {
     setStatus(`操作失败：${error.message}`, "error");
+    delete form.dataset.submitting;
+    buttons.forEach((button) => { button.disabled = false; });
   }
 });
 

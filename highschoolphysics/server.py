@@ -61,7 +61,7 @@ from .question_export import (
 from .question_content import visible_question_asset_ids
 
 
-ASSET_VERSION = "20261216-admin-sections-v1"
+ASSET_VERSION = "20261216-admin-provider-v2"
 QUESTION_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
@@ -2644,34 +2644,6 @@ def _admin_view_values(user, dashboard):
         )
         for item in dashboard.get("production_readiness", {}).get("runtime_checks", [])
     )
-    llm_provider_options = "".join(
-        "<option value='%s'>%s / %s</option>" % (
-            escape(item["id"]), escape(item["provider_name"]), escape(item.get("model_name") or "默认模型")
-        )
-        for item in dashboard.get("provider_configs", []) if item["provider_kind"] == "llm"
-    ) or "<option value=''>先保存大模型 API 配置</option>"
-    mineru_provider_options = "".join(
-        "<option value='%s'>%s / %s</option>" % (
-            escape(item["id"]), escape(item["provider_name"]), escape(item.get("model_name") or "默认管线")
-        )
-        for item in dashboard.get("provider_configs", []) if item["provider_kind"] == "mineru_api"
-    ) or "<option value=''>先保存 MinerU API 配置</option>"
-    def provider_rows_for(kind):
-        rows = []
-        for item in dashboard.get("provider_configs", []):
-            if item["provider_kind"] != kind:
-                continue
-            rows.append(
-                "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-                    escape(item["provider_name"]),
-                    escape(item.get("model_name") or "—"),
-                    "启用" if item.get("enabled") else "停用",
-                    escape(item.get("secret_masked") or "未保存"),
-                    escape(item.get("daily_call_limit", 0)),
-                    escape(item.get("last_test_status") or "未检查"),
-                )
-            )
-        return "".join(rows) or "<tr><td colspan='6'>暂无配置</td></tr>"
     provider_usage_rows = "".join(
         "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
         % (
@@ -2705,11 +2677,7 @@ def _admin_view_values(user, dashboard):
         taxonomy_version=escape(taxonomy_summary.get("version", "")),
         source_rows=source_rows,
         runtime_health_rows=runtime_health_rows,
-        llm_provider_options=llm_provider_options,
-        mineru_provider_options=mineru_provider_options,
-        diagnosis_panel=dashboard.get("diagnosis_panel", ""),
-        llm_provider_rows=provider_rows_for("llm"),
-        mineru_provider_rows=provider_rows_for("mineru_api"),
+        provider_settings=dashboard.get("provider_settings", ""),
         provider_usage_rows=provider_usage_rows,
         mastery_trend=_mastery_trend,
         mastery_grade_columns=_mastery_grade_columns,
@@ -2965,52 +2933,7 @@ _ADMIN_SECTIONS = {
             <p class="explain">大模型 API 和整卷文档解析分别配置、独立检查；MinerU 按页数/账号额度计费的部分由 MinerU 账户侧管理。</p>
           </div>
         </div>
-        <div class="provider-ops-grid provider-ops-split">
-          <section class="provider-config-section">
-            <h3>大模型 API</h3>
-            <p class="explain">管理 Endpoint、模型名、密钥和 token 单价预算。OpenAI 兼容 API 可用于入库完成后的正式标签、有效错题诊断和考试讲评。单独配置诊断模型时优先使用诊断配置。检查配置只在本机验证。</p>
-            <form data-admin-form="llm-provider-config" class="provider-config-form">
-              <label>Provider 名称<input name="provider_name" value="OpenAI Compatible" required></label>
-              <label>模型名称<input name="model_name" value="gpt-4.1-mini" required></label>
-              <label>API Endpoint<input name="api_endpoint" placeholder="https://api.example.com/v1"></label>
-              <label>API Key<input name="secret" type="password" autocomplete="new-password" placeholder="留空保留已存密钥"></label>
-              <label>启用<select name="enabled"><option value="0">停用</option><option value="1">启用</option></select></label>
-              <label>每日调用上限<input name="daily_call_limit" type="number" value="1000" min="0"></label>
-              <label>月预算（分）<input name="monthly_budget_cents" type="number" value="0" min="0"></label>
-              <label>单次上限（分）<input name="per_call_max_cents" type="number" value="0" min="0"></label>
-              <label>输入单价/千单位（分）<input name="input_cost_per_1k_cents" type="number" value="0" min="0" step="0.001"></label>
-              <label>输出单价/千单位（分）<input name="output_cost_per_1k_cents" type="number" value="0" min="0" step="0.001"></label>
-              <button type="submit">保存大模型配置</button>
-            </form>
-            <form data-admin-form="llm-provider-test" class="provider-test-form">
-              <label>大模型配置<select name="provider_config_id">{llm_provider_options}</select></label>
-              <button type="submit">检查配置</button>
-            </form>
-            <div class="taxonomy-table-scroll"><table><thead><tr><th>Provider</th><th>模型</th><th>状态</th><th>API Key</th><th>每日上限</th><th>检查</th></tr></thead><tbody>{llm_provider_rows}</tbody></table></div>
-          </section>
-          {diagnosis_panel}
-          <section class="provider-config-section">
-            <h3>MinerU 文档解析 API</h3>
-            <p class="explain">用于整份 PDF 上传、公式与图像识别。文件将发送到 MinerU 云端；解析走异步任务并返回结构化 ZIP。</p>
-            <form data-admin-form="mineru-provider-config" class="provider-config-form">
-              <label>配置名称<input name="provider_name" value="MinerU 精准解析 API" required></label>
-              <label>模型管线<select name="model_name"><option value="vlm" selected>VLM（建议先用此项对照）</option><option value="pipeline">Pipeline</option></select></label>
-              <label>官方 API 主机<input value="https://mineru.net/api/v4" readonly></label>
-              <input type="hidden" name="api_endpoint" value="https://mineru.net">
-              <label>MinerU Token<input name="secret" type="password" autocomplete="new-password" placeholder="粘贴 API 管理页创建的 Token"></label>
-              <label>启用<select name="enabled"><option value="0">停用</option><option value="1">启用</option></select></label>
-              <label>本系统每日解析文件上限<input name="daily_call_limit" type="number" value="5" min="1"></label>
-              <p class="explain">公式识别开启，语言为中文；扫描 PDF 自动启用 OCR。这里的文件次数上限独立于 MinerU 账号的页数额度。</p>
-              <button type="submit">保存 MinerU 配置</button>
-            </form>
-            <form data-admin-form="mineru-provider-test" class="provider-test-form">
-              <label>MinerU 配置<select name="provider_config_id">{mineru_provider_options}</select></label>
-              <button type="submit">检查密钥配置</button>
-              <p class="explain">此检查验证本地加密配置；真实解析成功以教师上传 PDF 后的任务结果为准。</p>
-            </form>
-            <div class="taxonomy-table-scroll"><table><thead><tr><th>配置</th><th>管线</th><th>状态</th><th>Token</th><th>每日文件上限</th><th>检查</th></tr></thead><tbody>{mineru_provider_rows}</tbody></table></div>
-          </section>
-        </div>
+        {provider_settings}
         <h3>Provider 调用台账</h3>
         <div class="taxonomy-table-scroll">
           <table><thead><tr><th>时间</th><th>请求</th><th>Provider</th><th>估算成本</th><th>结果</th></tr></thead><tbody>{provider_usage_rows}</tbody></table>
@@ -3979,6 +3902,15 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                         "checks": checks,
                     }
                 )
+            elif path in ("/api/admin/provider-manage", "/api/admin/provider-select", "/api/admin/provider-smoke"):
+                self._require_same_origin()
+                from . import provider_operations
+                action = {
+                    "/api/admin/provider-manage": provider_operations.save,
+                    "/api/admin/provider-select": provider_operations.select,
+                    "/api/admin/provider-smoke": provider_operations.smoke,
+                }[path]
+                self._send_json({"ok": True, **action(repo, user, payload)}, no_store=True)
             elif path in ("/api/admin/diagnosis-config", "/api/admin/diagnosis-test"):
                 self._require_same_origin()
                 from . import diagnosis
@@ -4074,7 +4006,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 self._send_json(
                     {
                         "ok": True,
-                        "message": "Provider 配置测试已完成",
+                        "message": config["last_test_detail"],
                         "config": config,
                     }
                 )

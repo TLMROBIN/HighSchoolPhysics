@@ -95,12 +95,9 @@ def _validate_request_key(value):
 
 
 def _has_mineru_provider(conn, school_id):
-    return conn.execute(
-        """select 1 from provider_configs
-           where school_id=? and provider_kind='mineru_api' and enabled=1
-             and secret_ciphertext<>'' and api_endpoint<>'' limit 1""",
-        (school_id,),
-    ).fetchone() is not None
+    from .providers import model_provider
+    row = model_provider(conn, school_id, "mineru_api")
+    return bool(row and row["secret_ciphertext"] and row["api_endpoint"])
 
 
 def create_upload(conn, actor, payload, db_path=None, document_root=None):
@@ -692,10 +689,8 @@ def get_task(conn, actor, task_id):
             published_question_ids.extend(json.loads(publication["question_ids_json"] or "[]"))
         except (TypeError, json.JSONDecodeError):
             continue
-    provider_enabled = conn.execute(
-        "select 1 from provider_configs where school_id=? and provider_kind='llm' and enabled=1 limit 1",
-        (actor["school_id"],),
-    ).fetchone() is not None
+    from .providers import model_provider
+    provider_enabled = model_provider(conn, actor["school_id"], "question_tagging") is not None
     for question_id in published_question_ids:
         if question_id in tagged_question_ids:
             continue
@@ -1691,11 +1686,8 @@ def confirm_candidates(conn, actor, task_id, payload):
         )
         from .question_bank import sync_import_paper
         imported_paper_id = sync_import_paper(conn, task['import_batch_id'], actor)
-        provider = conn.execute(
-            """select 1 from provider_configs
-               where school_id=? and provider_kind='llm' and enabled=1 limit 1""",
-            (actor["school_id"],),
-        ).fetchone()
+        from .providers import model_provider
+        provider = model_provider(conn, actor["school_id"], "question_tagging")
         automatic_tagging = []
         bank_import = conn.execute('select tagging_policy from question_bank_imports where batch_id=?', (task['import_batch_id'],)).fetchone()
         for published in results:

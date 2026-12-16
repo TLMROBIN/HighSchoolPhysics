@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 from urllib.parse import quote
 
+from .providers import model_provider
 from .runtime import CAPABILITY_DEFINITIONS, check_runtime_capabilities
 
 
@@ -23,11 +24,10 @@ def _database_mineru_api_check(check, db_path):
         ).fetchone()
         if table is None:
             return check
-        provider = conn.execute(
-            """select provider_name,model_name,api_endpoint,secret_ciphertext,last_test_status
-               from provider_configs where provider_kind='mineru_api' and enabled=1
-               order by updated_at desc,created_at desc limit 1"""
-        ).fetchone()
+        schools = conn.execute(
+            "select distinct school_id from provider_configs where provider_kind='mineru_api' order by school_id"
+        )
+        provider = next((active for row in schools if (active := model_provider(conn, row["school_id"], "mineru_api"))), None)
     except sqlite3.Error:
         return {**check, "status": "failed", "detail": "Saved MinerU API provider state could not be read"}
     finally:

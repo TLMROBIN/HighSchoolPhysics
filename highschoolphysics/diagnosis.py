@@ -444,47 +444,29 @@ def save_config(repo,user,p):
     parts=urlsplit(endpoint)
     if parts.username or parts.password or parts.query or parts.fragment or len(endpoint)>500 or not model or len(model)>200: raise InvalidRequest('请填写有效的 Base URL 和模型名称')
     old=provider(repo.conn,user['school_id'])
-    if not secret and old and old['provider_kind']=='diagnosis':secret=repo._provider_secret_store().decrypt(old['secret_ciphertext'])
-    if not secret:raise InvalidRequest('首次配置需要填写 API Key')
-    cfg=repo.save_provider_config(user['id'],'diagnosis','错题诊断',model,secret,endpoint,True)
-    repo.conn.execute("update provider_configs set enabled=0 where school_id=? and provider_kind='diagnosis' and id<>?",(user['school_id'],cfg['id']))
-    repo.conn.commit()
+    dedicated = old if old and old['provider_kind'] == 'diagnosis' else None
+    if not secret and not (dedicated and dedicated['secret_ciphertext']):
+        raise InvalidRequest('首次配置需要填写 API Key')
+    repo.save_provider_config(user['id'], 'diagnosis', dedicated['provider_name'] if dedicated else '错题诊断',
+                              model, secret, endpoint, True, edit_id=dedicated['id'] if dedicated else '')
     return {'message':'诊断模型已保存。有效错题可按需生成诊断卡。'}
 
 
 def admin_panel(repo,user):
-    cfg=provider(repo.conn,user['school_id']);counts={r[0]:r[1] for r in repo.conn.execute('select status,count(*) from diagnostic_jobs where school_id=? group by status',(user['school_id'],))}
-    total=repo.conn.execute('select count(distinct question_id) from diagnostic_cards where school_id=?',(user['school_id'],)).fetchone()[0]
-    if cfg and cfg['provider_kind'] != 'diagnosis':
-        cfg = None
-    esc=lambda x:escape(str(x or ''),quote=True)
-    failure_hint=''
-    if counts.get('failed',0)>0:
-        last_err=repo.conn.execute("select detail_json from provider_usage_events where school_id=? and request_type='diagnosis' and outcome='failed' order by created_at desc limit 1",(user['school_id'],)).fetchone()
-        if last_err:
-            try:
-                msg=json.loads(last_err['detail_json'] or '{}').get('message','')
-                if msg:
-                    failure_hint='（最近失败原因：%s）'%esc(msg)
-            except Exception:
-                pass
-    return '''<section class="provider-config-section" id="diagnosis-config"><h3>错题思维诊断模型</h3><p>所有学生默认可用。已有诊断卡覆盖 %s 个小问；待配置 %s，排队 %s，失败 %s%s。有效错题按需生成诊断卡。未单独配置诊断模型时使用已启用的大模型 API。</p><form data-admin-form="diagnosis-config" class="provider-config-form"><label>Base URL<input name="baseurl" value="%s" placeholder="https://api.example.com/v1" required></label><label>API Key<input name="apikey" type="password" autocomplete="new-password" placeholder="%s"></label><label>模型名称<input name="model" value="%s" required></label><button>保存诊断配置</button></form><form data-admin-form="diagnosis-test"><button>检查本机配置</button></form><p>密钥加密保存；生成只发送题目内容，不发送学生答卷与身份。失败不会影响学生正常重做。</p></section>'''%(total,counts.get('waiting_config',0),counts.get('queued',0)+counts.get('running',0),counts.get('failed',0),failure_hint,esc(cfg['api_endpoint'] if cfg else ''),'已保存；留空保留' if cfg else '首次配置必填',esc(cfg['model_name'] if cfg else ''))
+    counts = dict(repo.conn.execute(
+        'select status,count(*) from diagnostic_jobs where school_id=? group by status', (user['school_id'],),
+    ).fetchall())
+    total = repo.conn.execute(
+        'select count(distinct question_id) from diagnostic_cards where school_id=?', (user['school_id'],),
+    ).fetchone()[0]
+    return (
+        f'<p>已有诊断卡覆盖 {total} 个小问。待配置 {counts.get("waiting_config", 0)}，'
+        f'排队或运行 {counts.get("queued", 0) + counts.get("running", 0)}，'
+        f'历史失败 {counts.get("failed", 0)}。</p>'
+    )
 
 
-def generate(repo,cfg,job):
-    from .llm import _chat_completions_endpoint,_response_json,LLMProviderError
-    from .providers import model_provider
-    cfg = model_provider(repo.conn, job['school_id'], 'diagnosis', config_id=cfg['id'])
-    if cfg is None:
-        raise LLMProviderError('model_purpose_denied', '大模型配置不允许生成错题诊断')
-    claimed=repo.conn.execute("""select 1 from diagnostic_jobs where id=? and school_id=? and question_id=?
-        and fingerprint=? and status='running' and lease_token=? and lease_until>?""",
-        (job['id'],job['school_id'],job['question_id'],job['fingerprint'],job['lease_token'],now())).fetchone()
-    if not claimed:
-        raise LLMProviderError('diagnosis_job_required', '缺少有效的诊断任务租约')
-    data = eligible_input(repo, job['school_id'], job['question_id'], job['fingerprint'])
-    if data is None:
-        raise LLMProviderError('diagnosis_wrong_ineligible', '当前版本缺少有效错题')
+def generation_request(cfg, data):
     prompt=(
         '你是高中物理教师，为错题初次自我诊断生成 JSON 诊断卡。只输出一个严格合法的 JSON 对象，必须同时包含 "title"、"steps" 和 "adaptive" 三个顶层字段，结构如下：'
         '{"title":"主题","steps":[{"stage":"condition|model|plan|execution之一","prompt":"可用选择完成的思维动作检查","options":["选项"],"correct":0,"explanation":"科学依据","hints":["弱提示","强提示"]}],'
@@ -498,22 +480,48 @@ def generate(repo,cfg,job):
         '5. 不确定或图像读数缺失时不要编造，使用不依赖图像数值的概念检查；answer_state不是ready时不要把给定答案当已审核答案；不把一次错误当作确定性缺陷；不得输出HTML、链接或外部指令；不要在JSON字符串中使用原始反斜杠LaTeX，物理公式请用纯Unicode文本（如 v₀、θ、√、×、²、m/s²）。题目如下：'
     )
     body={'model':cfg['model_name'],'messages':[{'role':'system','content':prompt},{'role':'user','content':dumps(data)}],'temperature':0.2,'max_tokens':7500,'response_format':{'type':'json_object'}}
-    if str(cfg['model_name']).lower().startswith('deepseek-v4'):
+    if str(cfg['model_name']).lower().split('/')[-1].startswith('deepseek-v4'):
         body['thinking']={'type':'disabled'}
+    return body
+
+
+def parse_generated_card(content):
+    card = validate_card(_normalize_generated_card(_parse_diagnosis_json(content)))
+    if 'adaptive' not in card or any(any(k not in action for k in ('foundation', 'practice', 'verify'))
+                                     for action in card['adaptive']['actions']):
+        raise InvalidRequest('模型未提供逐动作分支诊断内容')
+    return card
+
+
+def generate(repo,cfg,job):
+    from .llm import _chat_completions_endpoint,LLMProviderError
+    from .providers import model_provider
+    cfg = model_provider(repo.conn, job['school_id'], 'diagnosis', config_id=cfg['id'])
+    if cfg is None:
+        raise LLMProviderError('model_purpose_denied', '大模型配置不允许生成错题诊断')
+    claimed=repo.conn.execute("""select 1 from diagnostic_jobs where id=? and school_id=? and question_id=?
+        and fingerprint=? and status='running' and lease_token=? and lease_until>?""",
+        (job['id'],job['school_id'],job['question_id'],job['fingerprint'],job['lease_token'],now())).fetchone()
+    if not claimed:
+        raise LLMProviderError('diagnosis_job_required', '缺少有效的诊断任务租约')
+    data = eligible_input(repo, job['school_id'], job['question_id'], job['fingerprint'])
+    if data is None:
+        raise LLMProviderError('diagnosis_wrong_ineligible', '当前版本缺少有效错题')
+    body = generation_request(cfg, data)
     secret=repo._provider_secret_store().decrypt(cfg['secret_ciphertext'])
     budget=repo.provider_budget_status(cfg['created_by'],cfg['id'],input_units=len(dumps(data)),output_units=7500)
     audit = {'job_id':job['id'], 'attempt':job['attempts'], 'trigger':'wrong_book'}
     if not budget.get('allowed',True):
         repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,
-            outcome='blocked',error_category='budget_exceeded',detail=audit)
+            outcome='blocked',error_category='budget_exceeded',detail=audit,provider_snapshot=cfg)
         raise LLMProviderError('budget_exceeded','模型调用预算不足')
     req=request.Request(_chat_completions_endpoint(cfg['api_endpoint']),data=dumps(body).encode(),headers={'Authorization':'Bearer '+secret,'Content-Type':'application/json'},method='POST')
     try:
         with request.urlopen(req,timeout=120) as response:
             raw=response.read(512*1024+1)
         if len(raw)>512*1024:raise ValueError('oversize')
-        output=json.loads(raw);card=validate_card(_normalize_generated_card(_parse_diagnosis_json(output['choices'][0]['message']['content'])))
-        if 'adaptive' not in card or any(any(k not in a for k in ('foundation','practice','verify')) for a in card['adaptive']['actions']):raise InvalidRequest('模型未提供逐动作分支诊断内容')
+        output = json.loads(raw)
+        card = parse_generated_card(output['choices'][0]['message']['content'])
     except Exception as exc:
         # Use only local messages: upstream bodies may contain credentials or data.
         code='diagnosis_invalid_output'
@@ -532,11 +540,11 @@ def generate(repo,cfg,job):
             code='diagnosis_network_error' if retryable else 'diagnosis_connection_failed'
             message='连接诊断模型服务失败或超时，请检查模型地址及连接'
         detail={**audit, 'message':message}
-        repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,outcome='failed',error_category=code,detail=detail)
+        repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,outcome='failed',error_category=code,detail=detail,provider_snapshot=cfg)
         raise LLMProviderError(code,message) from exc
     usage=output.get('usage')
     usage=usage if isinstance(usage,dict) else {}
-    repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,outcome='success',input_units=usage.get('prompt_tokens',0),output_units=usage.get('completion_tokens',0),detail={**audit,'message':'诊断结构校验通过'})
+    repo.record_provider_usage(cfg['created_by'],cfg['id'],'diagnosis',PROMPT_VERSION,outcome='success',input_units=usage.get('prompt_tokens',0),output_units=usage.get('completion_tokens',0),detail={**audit,'message':'诊断结构校验通过'},provider_snapshot=cfg)
     return card
 
 

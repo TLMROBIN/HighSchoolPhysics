@@ -91,7 +91,7 @@ class DiagnosisTests(unittest.TestCase):
         payload.update(model='model-b',apikey='');diagnosis.save_config(self.repo,self.admin,payload)
         cfg=diagnosis.provider(self.c,self.admin['school_id']);self.assertEqual('secret-test-value',self.repo._provider_secret_store().decrypt(cfg['secret_ciphertext']))
         self.assertEqual(1,self.c.execute("select count(*) from provider_configs where provider_kind='diagnosis' and enabled=1").fetchone()[0])
-        html=render_admin_app(self.admin,self.repo.admin_dashboard(self.admin['id']));self.assertIn('name="baseurl"',html);self.assertNotIn('secret-test-value',html)
+        html=render_admin_app(self.admin,self.repo.admin_dashboard(self.admin['id']));self.assertIn('name="api_endpoint"',html);self.assertNotIn('secret-test-value',html)
         with patch.object(diagnosis.request,'urlopen',side_effect=AssertionError('network')) as call:
             self.assertIn('本机检查',diagnosis.test_config(self.repo,self.admin)['message'])
             call.assert_not_called()
@@ -238,8 +238,8 @@ class DiagnosisTests(unittest.TestCase):
         self.c.execute("update diagnostic_jobs set status='failed',attempts=3 where id=?",(job['id'],))
         self.repo.record_provider_usage(self.admin['id'],cfg['id'],'diagnosis',diagnosis.PROMPT_VERSION,outcome='failed',error_category='diagnosis_http_403',detail={'message':'诊断模型服务返回 HTTP 403：API Key 无权调用此模型'})
         self.c.commit()
-        html=diagnosis.admin_panel(self.repo,self.admin)
-        self.assertIn('最近失败原因：诊断模型服务返回 HTTP 403',html)
+        html=render_admin_app(self.admin,self.repo.admin_dashboard(self.admin['id']))
+        self.assertIn('HTTP 403 · 服务商拒绝访问',html)
         self.assertNotIn('secret-test',html)
 
     def test_generate_repairs_unescaped_latex_and_missing_top_adaptive_fields(self):
