@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
@@ -55,7 +55,8 @@ def ready(seconds, base, expected, legacy):
                 except OSError:
                     pass
         except OSError as exc:
-            last = "socket_unavailable" if isinstance(exc, ConnectionRefusedError) else "connection_unavailable"
+            cause = exc.reason if isinstance(exc, URLError) else exc
+            last = "socket_unavailable" if isinstance(cause, ConnectionRefusedError) else "connection_unavailable"
         except (ValueError, AttributeError):
             last = "invalid_readiness_response"
         time.sleep(min(max(0, deadline - time.monotonic()), 0.25))

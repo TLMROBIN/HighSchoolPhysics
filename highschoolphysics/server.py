@@ -13,8 +13,11 @@ import os
 import secrets
 import sqlite3
 import subprocess
+from threading import Event, Thread
 from time import perf_counter
 from http.cookies import SimpleCookie
+
+_SERVER_LOAD_STARTED = perf_counter()
 
 from .question_difficulty import badge
 from .auth import AuthService, validate_password
@@ -3028,6 +3031,30 @@ class PhysicsHandler(BaseHTTPRequestHandler):
     db_path = DEFAULT_DB_PATH
     demo_mode = False
     release_revision = ""
+    startup_ready = None
+
+    def _respond_while_starting(self):
+        if self.startup_ready is None or self.startup_ready.is_set():
+            return False
+        path = urlparse(self.path).path
+        if path == "/readyz" or path.startswith("/api/"):
+            self._send_json({"status": "starting"}, HTTPStatus.SERVICE_UNAVAILABLE, no_store=True)
+            return True
+        body = (
+            '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>系统正在启动</title><main><h1>系统正在启动</h1>'
+            '<p>请稍等几秒。需要登录时，请从原入口重新发起。</p>'
+            '<a href="' + escape(self._base_path()) + '/login">返回登录入口</a></main></html>'
+        ).encode()
+        self.send_response(HTTPStatus.SERVICE_UNAVAILABLE)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Retry-After", "3")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        return True
 
     def log_message(self, format, *args):
         return
@@ -3042,6 +3069,8 @@ class PhysicsHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
+            if self._respond_while_starting():
+                return
             self._do_GET()
         except DomainError as error:
             self._send_domain_error(error)
@@ -3435,6 +3464,8 @@ class PhysicsHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            if self._respond_while_starting():
+                return
             self._do_POST()
         except json.JSONDecodeError:
             self._send_domain_error(
@@ -5259,7 +5290,7 @@ def run(
     db_path=DEFAULT_DB_PATH,
     demo_mode=False,
 ):
-    last = perf_counter()
+    last = _SERVER_LOAD_STARTED
 
     def milestone(stage):
         nonlocal last
@@ -5267,25 +5298,35 @@ def run(
         print(f"startup stage={stage} elapsed_ms={(now - last) * 1000:.1f}", flush=True)
         last = now
 
-    ensure_database(db_path, demo_mode=demo_mode, milestone=milestone)
-    try:
-        PhysicsHandler.release_revision = subprocess.run(
-            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
-            check=True, capture_output=True, timeout=1, text=True,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        PhysicsHandler.release_revision = ""
+    milestone("module_loaded")
     PhysicsHandler.db_path = db_path
     PhysicsHandler.demo_mode = demo_mode
+    ready = Event()
+    PhysicsHandler.startup_ready = ready
     server = ThreadingHTTPServer((host, port), PhysicsHandler)
     milestone("socket_bound")
-    print("HighSchoolPhysics running at http://%s:%s" % (host, port), flush=True)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
     try:
-        server.serve_forever()
+        ensure_database(db_path, demo_mode=demo_mode, milestone=milestone)
+        try:
+            PhysicsHandler.release_revision = subprocess.run(
+                ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+                check=True, capture_output=True, timeout=1, text=True,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            PhysicsHandler.release_revision = ""
+        ready.set()
+        milestone("startup_ready")
+        print("HighSchoolPhysics running at http://%s:%s" % (host, server.server_port), flush=True)
+        while thread.is_alive():
+            thread.join(1)
     except KeyboardInterrupt:
         pass
     finally:
+        server.shutdown()
         server.server_close()
+        PhysicsHandler.startup_ready = None
 
 
 def main(argv=None):

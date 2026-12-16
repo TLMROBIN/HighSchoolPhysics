@@ -55,9 +55,13 @@ class ReleaseCheckScriptTests(unittest.TestCase):
 
         self.assertIn("https://github.com/TLMROBIN/HighSchoolPhysics.git", script)
         self.assertIn("git fetch --prune", script)
-        self.assertIn("git reset --hard FETCH_HEAD", script)
+        self.assertIn('git reset --keep "$after"', script)
+        self.assertIn('git reset --keep "$BEFORE"', script)
         self.assertIn("python3", script)
-        self.assertIn("urllib.request", script)
+        self.assertIn("hsp_release_probe.py", script)
+        probe = Path("scripts/hsp_release_probe.py").read_text(encoding="utf-8")
+        self.assertIn("urllib.request", probe)
+        self.assertIn('origin + "/readyz"', probe)
 
     def test_remote_auto_update_installs_and_restarts_document_worker(self):
         script = Path("scripts/hsp_remote_auto_update.sh").read_text(encoding="utf-8")

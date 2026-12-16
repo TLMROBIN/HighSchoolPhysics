@@ -152,7 +152,8 @@ bounded() {
 }
 
 wait_for_health() {
-  bounded "$((READY_SECONDS + 2))" "$PYTHON_BIN" "$HELPER" ready "$READY_SECONDS" "$HEALTH_URL" "$1" "$2"
+  local seconds="${3:-$READY_SECONDS}"
+  bounded "$((seconds + 2))" "$PYTHON_BIN" "$HELPER" ready "$seconds" "$HEALTH_URL" "$1" "$2"
 }
 
 validate_rehearsal() {
@@ -262,6 +263,11 @@ main() {
   elif managed_service_available; then
     if ! systemctl --user is-active --quiet "$APP_SERVICE"; then restart=1; fi
   elif ! recorded_server_pid >/dev/null; then
+    restart=1
+  fi
+
+  if [[ "$restart" == "0" ]] && ! wait_for_health "$after" 0 2; then
+    log "active app failed the revision readiness probe; restarting it once"
     restart=1
   fi
 
