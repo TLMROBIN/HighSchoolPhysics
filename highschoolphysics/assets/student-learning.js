@@ -95,12 +95,17 @@
  document.querySelectorAll('.student-filter-drawer').forEach(drawer=>{
   const storageKey='hsp-filter-sidebar-'+drawer.dataset.filterScope;
   const layout=drawer.closest('.student-library-layout'),backdrop=layout.querySelector('.student-filter-backdrop'),summary=drawer.querySelector(':scope>summary');
-  try{const saved=localStorage.getItem(storageKey);drawer.open=!compactFilters.matches&&(saved===null||saved==='open');}catch{drawer.open=!compactFilters.matches;}
-  const sync=()=>{backdrop.hidden=!(drawer.open&&compactFilters.matches);summary.setAttribute('aria-expanded',String(drawer.open));try{localStorage.setItem(storageKey,drawer.open?'open':'closed');}catch{}};
+  const restore=()=>{
+   let expanded=true;
+   try{expanded=localStorage.getItem(storageKey)!=='closed';}catch{}
+   drawer.open=!compactFilters.matches&&expanded;
+  };
+  restore();
+  const sync=()=>{backdrop.hidden=!(drawer.open&&compactFilters.matches);summary.setAttribute('aria-expanded',String(drawer.open));try{if(!compactFilters.matches)localStorage.setItem(storageKey,drawer.open?'open':'closed');}catch{}};
   const close=()=>{drawer.open=false;sync();summary.focus();};
   drawer.addEventListener('toggle',sync);backdrop.addEventListener('click',close);
-  drawer.addEventListener('keydown',e=>{if(e.key==='Escape'&&drawer.open){e.preventDefault();close();}if(e.key==='Tab'&&drawer.open&&compactFilters.matches){const nodes=[summary,...drawer.querySelectorAll('input,select,button,a,details>summary')].filter(n=>n.getClientRects().length&&!n.disabled);const first=nodes[0],last=nodes.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}});
-  compactFilters.addEventListener('change',()=>{if(compactFilters.matches)close();else sync();});sync();
+  drawer.addEventListener('keydown',e=>{if(e.key==='Escape'&&drawer.open){e.preventDefault();close();}if(e.key==='Tab'&&drawer.open&&compactFilters.matches){const nodes=[summary,...drawer.querySelectorAll('input,select,button,a,details>summary')].filter(n=>n.getClientRects().length&&!n.disabled);const first=nodes[0],last=nodes[nodes.length-1];if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}});
+  compactFilters.addEventListener('change',()=>{restore();sync();});sync();
  });
  const showConfirmDialog=({title,body,confirmText='确认',danger=false})=>new Promise(resolve=>{
   if(typeof HTMLDialogElement==='undefined'||!HTMLDialogElement.prototype.showModal){
@@ -273,7 +278,10 @@
      ['mastered','unmastered','deleted','restored','save','reset'].forEach(k=>nextUrl.searchParams.delete(k));
      if(pushHistory&&nextUrl.href!==location.href)history.pushState({wrongPage:res.page,wrongView:currentView},'',nextUrl.toString());
      else if(!pushHistory&&nextUrl.href!==location.href)history.replaceState({wrongPage:res.page,wrongView:currentView},'',nextUrl.toString());
-     if(scrollTop)wrongResults.scrollIntoView({block:'start'});
+     if(scrollTop){
+      wrongResults.scrollIntoView({block:'start'});
+      wrongResults.querySelector('[aria-selected=true]')?.focus({preventScroll:true});
+     }
     }catch(err){
      if(err.name==='AbortError'||seq!==wrongRequestSeq)return;
      let errEl=wrongResults.querySelector('.student-wrong-error');
@@ -332,6 +340,13 @@
     try{localStorage.removeItem(storageKey);}catch{}
     if(compactFilters.matches){const d=wrongFilters.closest('.student-filter-drawer');if(d)d.open=false;}
     loadWrongPage(1,{scrollTop:true,view:'unmastered',save:true,reset:true});
+   });
+   wrongResults.addEventListener('keydown',e=>{
+    if(!e.target.matches('[data-wrong-view]'))return;
+    const tabs=[...wrongResults.querySelectorAll('[data-wrong-view]')];
+    const i=tabs.indexOf(e.target),n=tabs.length;
+    const to={ArrowLeft:(i+n-1)%n,ArrowRight:(i+1)%n,Home:0,End:n-1}[e.key];
+    if(to!==undefined){e.preventDefault();tabs[to].click();}
    });
    wrongResults.addEventListener('click',e=>{
     const link=e.target.closest('a[data-wrong-page]');

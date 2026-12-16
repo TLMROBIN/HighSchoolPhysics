@@ -53,7 +53,7 @@ from .question_export import (
 from .question_content import visible_question_asset_ids
 
 
-ASSET_VERSION = "20261215-question-reports-v1"
+ASSET_VERSION = "20261216-webview83-v1"
 QUESTION_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
@@ -81,6 +81,12 @@ def truthy(value):
 def document_ingestion_enabled():
     value = os.environ.get("HSP_DOCUMENT_INGESTION_ENABLED")
     return False if value is None else truthy(value)
+
+
+def _list_has_math(body):
+    # Plain workbench/list pages have no dynamic questions. Titles can still
+    # contain any of the opening delimiters from question-rendering.js.
+    return any(mark in body for mark in ("$", r"\(", r"\["))
 
 
 def render_layout(title, user, body, active="", question_math=False):
@@ -138,7 +144,7 @@ def render_layout(title, user, body, active="", question_math=False):
         report_dialog=question_reports.dialog_html() if user and user["role"] == "student" else "",
         bank_styles='<link rel="stylesheet" href="/assets/question-bank.css?v=20261202-tag-jump-v1">' if 'data-question-bank' in body else '',
         bank_scripts='<script defer src="/assets/question-bank.js?v=20261202-tag-jump-v1"></script>' if 'data-question-bank' in body else '',
-        review_styles='<link rel="stylesheet" href="/assets/exam-review.css?v=20261015-v2-r1">' if 'data-exam-review' in body else '',
+        review_styles='<link rel="stylesheet" href="/assets/exam-review.css?v=20261216">' if 'data-exam-review=' in body else '',
         review_scripts='<script defer src="/assets/exam-review.js?v=20261015-v2"></script>' if 'data-exam-review' in body else '',
         math_assets=math_assets,
         math_scripts=math_scripts,
@@ -3299,7 +3305,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                         if learning.enabled(conn):
                             body = learning_views.exams(repo, user, aid, self._base_path(),
                                                         class_ids=parse_qs(parsed.query).get('classes'))
-                            self._send_html(render_layout("考试与作答", user, body, "exams", question_math=True))
+                            self._send_html(render_layout("考试与作答", user, body, "exams", question_math=bool(aid) or _list_has_math(body)))
                         else:
                             self._send_html(render_layout("考试与作答", user, render_exams(repo, user, aid), "exams", question_math=True))
                     except PermissionDenied as error:
@@ -3362,7 +3368,11 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                         else ""
                     )
                     if learning.enabled(conn):
-                        self._send_html(render_layout("教师工作台", user, learning_views.teacher(repo, user, parse_qs(parsed.query), document_import_enabled=document_ingestion_enabled()), "teacher", question_math=True))
+                        params = parse_qs(parsed.query)
+                        body = learning_views.teacher(repo, user, params, document_import_enabled=document_ingestion_enabled())
+                        module = (params.get("module") or [""])[0]
+                        math = module not in ("", "exams") or _list_has_math(body)
+                        self._send_html(render_layout("教师工作台", user, body, "teacher", question_math=math))
                     else:
                         teacher_page = render_teacher_app(user, repo.teacher_dashboard(user["id"]))
                         teacher_page = teacher_page.replace("<main>", "<main>%s" % document_entry, 1)

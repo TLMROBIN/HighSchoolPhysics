@@ -897,7 +897,7 @@ def filters(repo,user,module,params,bank=False,*,deleted_total=0):
     return '<aside class="student-filter-sidebar"><details class="student-filter-drawer" data-filter-scope="'+module+'" open><summary aria-label="展开或收起筛选条件" title="筛选条件"><svg class="student-filter-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8Z"/></svg><span class="student-filter-title">筛选条件</span></summary><form method="get" class="student-filters"'+remember+'>'+hidden('module',module)+(hidden('filters','1')+hidden('view',current_view) if remember else '')+'<label>搜索题目<input type="search" name="search" value="'+esc(selected('search'))+'"></label>'+knowledge_picker(catalog['knowledge'],selected('knowledge'))+''.join(
         picker(k,label,[(t['id'],t['path_text']) for t in catalog[k]]) for k,label in KINDS.items() if k!='knowledge')+(picker('cause','我标记的错因',[('unmarked','尚未标记')]+list(CAUSES.items()))+picker('weak_knowledge','我标记的薄弱知识点',[('marked','已主动标记薄弱'),('unmarked','尚未标记薄弱')]+marked_tags_for_student(repo.conn,user)) if module=='wrong' else '')+picker('type','题型',list(TYPES.items()))+picker('level','难度',[(l,l) for l in LEVELS])+(
         picker('batch','导入批次',[(r['id'],r['source_file_name']) for r in repo.conn.execute('select id,source_file_name from question_import_batches where school_id=? order by created_at desc',(user['school_id'],))])+
-        picker('paper','试卷',[(r['id'],r['title']) for r in question_bank.list_papers(repo,user)]) + page_size_picker if bank else '')+'<button>筛选</button><a href="'+esc(reset_url)+'"'+reset_attr+'>重置筛选</a></form>'+trash_entry+'</details></aside>'
+        picker('paper','试卷',[(r['id'],r['title']) for r in question_bank.list_papers(repo,user)]) + page_size_picker if bank else '')+'<div class="student-filter-actions"><button>筛选</button><a href="'+esc(reset_url)+'"'+reset_attr+'>重置筛选</a></div></form>'+trash_entry+'</details></aside>'
 
 
 def first_record(c,w):
@@ -1560,7 +1560,6 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
     if value('restored'):
         parts.append('<p class="student-wrong-status" role="status">已恢复到错题本。</p>')
 
-    mastery_pct = (100.0 * filtered_mastered / filtered_total) if filtered_total else 0.0
     view_tabs = [
         ('unmastered', '待掌握 (%s)' % filtered_unmastered),
         ('mastered', '已掌握 (%s)' % filtered_mastered),
@@ -1573,26 +1572,13 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
         % (esc(_wrong_query_url(params, 1, page_size, view=v_key)), esc(v_key), 'true' if view == v_key else 'false', esc(v_label))
         for v_key, v_label in view_tabs
     )
-    parts.append(
-        '<div class="student-wrong-mastery-bar" data-wrong-mastery-bar>'
-        '<div class="student-wrong-mastery-stats">'
-        '<span class="mastery-stat-lead">当前筛选：</span>'
-        '<span class="mastery-stat-chip is-unmastered">待掌握 <strong data-wrong-stat="unmastered">%s</strong> 题</span>'
-        '<span class="mastery-stat-chip is-mastered">已掌握 <strong data-wrong-stat="mastered">%s</strong> 题<small>（巩固 %s · 自标 %s）</small></span>'
-        '<span class="mastery-stat-chip is-total">合计 <strong data-wrong-stat="total">%s</strong> 题</span>'
-        '</div>'
-        '<div class="student-wrong-mastery-meter" aria-hidden="true"><span style="width:%.2f%%"></span></div>'
-        '<div class="student-wrong-view-tabs" role="tablist" aria-label="错题状态筛选">%s</div>'
-        '</div>'
-        % (filtered_unmastered, filtered_mastered, filtered_auto_mastered, filtered_manual_mastered, filtered_total, mastery_pct, tabs_html)
-    )
-
-    view_name = {'unmastered': '待掌握错题', 'mastered': '已掌握错题', 'all': '全部未删除错题', 'deleted': '已删除错题'}[view]
-    summary_text = (
-        '%s · 共 %s 道 · 第 %s / %s 页（当前显示第 %s–%s 题）' % (view_name, total, page, total_pages, start, end)
-        if total
-        else '%s · 共 0 道' % view_name
-    )
+    view_name = {'unmastered': '待掌握', 'mastered': '已掌握', 'all': '全部未删除', 'deleted': '已删除'}[view]
+    summary_text = '%s %s 题' % (view_name, total)
+    compact = total_pages == 1 and (not filtered_mastered or view == 'deleted')
+    if total_pages > 1:
+        summary_text += ' · 第 %s/%s 页（%s–%s）' % (page, total_pages, start, end)
+    if filtered_mastered and view != 'deleted':
+        summary_text += ' · 已掌握中自动巩固 %s · 手动标记 %s' % (filtered_auto_mastered, filtered_manual_mastered)
     size_options = ''.join(
         '<option value="%s"%s>%s 题/页</option>' % (sz, ' selected' if sz == page_size else '', sz)
         for sz in WRONG_PAGE_SIZES
@@ -1606,9 +1592,10 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
     parts.append(
         '<div class="student-wrong-toolbar">'
         '<div class="student-wrong-summary-row">'
-        '<p class="student-wrong-summary" role="status" aria-live="polite">%s</p>'
-        '<label class="student-page-size">每页<select data-wrong-page-size aria-label="每页显示题数">%s</select></label>'
-        '</div>%s</div>' % (esc(summary_text), size_options, active_html)
+        '<div class="student-wrong-view-tabs" role="tablist" aria-label="错题状态筛选">%s</div>'
+        '<label class="student-page-size"><select data-wrong-page-size aria-label="每页显示题数">%s</select></label>'
+        '</div><p class="student-wrong-summary%s" role="status" aria-live="polite">%s</p>%s</div>'
+        % (tabs_html, size_options, ' compact' if compact else '', esc(summary_text), active_html)
     )
 
     if visible:
@@ -1620,47 +1607,32 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
             title = ('第 %s 题' % g['number']) if g['number'] else ('错题 %s' % idx)
             badge_cls, badge_text = _wrong_card_status_badge(g)
             wrong_tags = tag_links([t for m in g['members'] for t in m.get('tag_list', [])])
+            wrong_id = hidden('wrong_id', g['id'])
             if g.get('is_deleted'):
-                actions_html = (
-                    '<div class="student-wrong-actions">'
-                    + form('wrong-restore', hidden('wrong_id', g['id']) + '<button type="submit" class="secondary">恢复到错题本</button>')
-                    + '</div>'
-                )
-            elif g.get('is_mastered'):
-                if g.get('manually_mastered'):
-                    actions_html = (
-                        '<div class="student-wrong-actions">'
-                        + form('wrong-unmaster', hidden('wrong_id', g['id']) + '<button type="submit" class="secondary">恢复为待掌握</button>')
-                        + form('wrong-delete', hidden('wrong_id', g['id']) + '<button type="submit" class="wrong-action-delete">本题对我没有帮助，我要删除</button>')
-                        + '</div>'
-                    )
-                else:
-                    actions_html = (
-                        '<div class="student-wrong-actions">'
-                        '<a class="button-link secondary" href="app?practice=%s">再次重做</a>' % quote(g['id'])
-                        + form('wrong-delete', hidden('wrong_id', g['id']) + '<button type="submit" class="wrong-action-delete">本题对我没有帮助，我要删除</button>')
-                        + '</div>'
-                    )
+                actions_html = form('wrong-restore', wrong_id + '<button>恢复到错题本</button>')
             else:
-                actions_html = (
-                    '<div class="student-wrong-actions">'
-                    '<a class="button-link" href="app?practice=%s">查看、诊断与重做</a>' % quote(g['id'])
-                    + form('wrong-mastered', hidden('wrong_id', g['id']) + '<button type="submit" class="secondary wrong-action-mastered">本题我已掌握，不需要再复习</button>')
-                    + form('wrong-delete', hidden('wrong_id', g['id']) + '<button type="submit" class="wrong-action-delete">本题对我没有帮助，我要删除</button>')
-                    + '</div>'
-                )
+                if g.get('manually_mastered'):
+                    actions_html = form('wrong-unmaster', wrong_id + '<button class="secondary">恢复为待掌握</button>')
+                else:
+                    label = '再次重做' if g.get('is_mastered') else '查看、诊断与重做'
+                    actions_html = '<a class="button-link" href="app?practice=%s">%s</a>' % (quote(g['id']), label)
+                if not g.get('is_mastered'):
+                    actions_html += form('wrong-mastered', wrong_id + '<button class="secondary wrong-action-mastered" title="本题我已掌握，不需要再复习">标为已掌握</button>')
+                actions_html += form('wrong-delete', wrong_id + '<button class="wrong-action-delete" title="本题对我没有帮助，我要删除">删除</button>')
             parts.append(
-                '<article class="student-wrong"><div class="student-wrong-head"><h3>%s</h3><span class="wrong-status-badge %s">%s</span></div>%s%s%s%s%s%s</article>'
+                '<article class="student-wrong"><div class="student-wrong-head"><h3>%s</h3><span class="wrong-status-badge %s">%s</span></div>%s%s'
+                '<div class="student-wrong-actions">%s</div>%s'
+                '<details class="wrong-notes"><summary>标记错因与薄弱知识点</summary>%s%s</details></article>'
                 % (
                     esc(title),
                     esc(badge_cls),
                     esc(badge_text),
                     wrong_tags,
                     wrong_render(c, w, user, base_path, difficulty_stats=diff_stats),
+                    actions_html,
                     group_first_record(c, g, user),
                     cause_panel(c, user, g, states=cause_states),
                     weak_panel(repo, user, g, catalog_items=catalog_items, variant='wrong'),
-                    actions_html,
                 )
             )
     else:
@@ -1735,17 +1707,23 @@ def page(repo,user,params,base_path=''):
     wid=value('practice')
     if value('review') and not wid and due:wid=due[0]['id']
     map_home = module in ('starmap', 'graph') and not wid and not value('trial')
-    out=['<section class="panel learning student-workspace%s"><header class="student-workspace-heading"><h1>我的学习</h1><details class="student-settings"><summary>关注设置</summary>' % (' student-map-workspace' if map_home else '')]
+    heading = {'wrong': '错题本', 'bank': '题库'}.get(module, '我的学习')
+    out=['<section class="panel learning student-workspace%s"><header class="student-workspace-heading"><h1>%s</h1><details class="student-settings"><summary>关注设置</summary>' % (' student-map-workspace' if map_home else '', heading)]
     from .learning_views import form,hidden
     settings='<fieldset><legend>关注题型</legend>'+''.join('<label><input type="checkbox" name="types" value="%s"%s>%s</label>'%(k,' checked' if k in types else '',v) for k,v in TYPES.items())+'</fieldset>'
     settings+='<fieldset><legend>关注难度</legend>'+''.join('<label><input type="checkbox" name="levels" value="%s"%s>%s</label>'%(l,' checked' if l in levels else '',l) for l in LEVELS)+'</fieldset><p>未选择表示关注全部；仅用于“待复习”自选练习筛选，每日必做任务与错题本仍完整保留。</p><button>保存设置</button>'
     out.append(form('student-preferences',settings)+'</details>')
     _, review_link = _today_badge_info(c, user, all_wrongs, due_all)
-    out.append(review_link + '</header>' if map_home else '</header>' + (review_link if module != 'today' else ''))
+    out.append((review_link if module != 'today' else '') + '</header>')
     modules=(('today','今日任务'),('wrong','错题本'),('starmap','知识星图'),('history','历史测试'),('bank','题库'))
     nav_module = 'starmap' if module == 'graph' else module
-    out.append('<nav class="student-module-nav" aria-label="学习模块">'+''.join('<a href="app?module=%s"%s>%s</a>'%(k,' aria-current="page"' if k==nav_module else '',v) for k,v in modules)+'</nav>')
     back_today = value('back') == 'today'
+    if not back_today:
+        if value('trial'):
+            nav_module = 'bank'
+        elif wid and not value('review'):
+            nav_module = 'wrong'
+    out.append('<nav class="student-module-nav" aria-label="学习模块">'+''.join('<a href="app?module=%s"%s>%s</a>'%(k,' aria-current="page"' if k==nav_module else '',v) for k,v in modules)+'</nav>')
     wk_catalog = None
     if wid or module == 'wrong':
         from .weak_knowledge import catalog as weak_catalog, catalog_script as weak_catalog_script
@@ -1767,7 +1745,6 @@ def page(repo,user,params,base_path=''):
         from .daily import render as daily_render
         out.append(daily_render(repo,user,all_wrongs,due_all,params))
     elif module=='wrong':
-        out.append('<h2>错题本</h2>')
         wrong_data = wrong_book_page_data(repo, user, effective_params, base_path, all_wrongs=all_wrongs, due_count=len(due_all), catalog_items=wk_catalog)
         results_html = '<div class="student-wrong-results" data-wrong-results data-page="%s" data-page-size="%s" data-total-pages="%s" data-view="%s">%s</div>' % (
             wrong_data['page'], wrong_data['page_size'], wrong_data['total_pages'], esc(wrong_data['view']), wrong_data['html']
@@ -1778,12 +1755,12 @@ def page(repo,user,params,base_path=''):
     elif module in ('starmap', 'graph'):
         from .starmap import page as starmap_page
         out.append(starmap_page(repo, user, params))
-    elif module=='bank':out.append('<h2>题库</h2>'+bank(repo,user,params,base_path))
+    elif module=='bank':out.append(bank(repo,user,params,base_path))
     elif module!='home':raise InvalidRequest('学习模块不存在')
     if value('review') and not wid:out.append('<p>当前关注范围内暂无待复习题目，可进入题库试做。</p>')
     if wk_catalog is not None:
         out.append(weak_catalog_script(wk_catalog))
     out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261210-feedback-v1"><script src="assets/diagnosis.js?v=20261215-question-reports-v2" defer></script>')
-    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261210-feedback-v1"><script src="assets/student-learning.js?v=20261210-feedback-v1" defer></script>')
+    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261216-webview83-v1"><script src="assets/student-learning.js?v=20261216-webview83-v1" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()

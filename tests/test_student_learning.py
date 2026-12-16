@@ -689,6 +689,9 @@ class StudentLearningTests(unittest.TestCase):
         before = student_learning.wrong_book_page_data(self.repo, self.user, {}, '')
         self.assertIn('本题对我没有帮助，我要删除', before['html'])
         self.assertIn('本题我已掌握，不需要再复习', before['html'])
+        self.assertLess(before['html'].index('href="app?practice='), before['html'].index('class="wrong-notes"'))
+        self.assertIn('data-wrong-causes=', before['html'])
+        self.assertIn('data-weak-knowledge=', before['html'])
         initial_total = before['filtered_total']
         w = next(item for item in student_learning.wrongs(self.repo, self.user))
         wid = w['id']

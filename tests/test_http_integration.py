@@ -388,6 +388,46 @@ class HttpIntegrationTests(unittest.TestCase):
             },
         )
 
+    def test_exam_workbench_assets_and_review_links(self):
+        from highschoolphysics import learning
+
+        conn = connect(self.server.db_path)
+        self.addCleanup(conn.close)
+        learning.migrate(conn)
+        _, cookie, _ = self.server.login("teacher_li", "teacher123")
+
+        def page(url):
+            status, _, payload = self.server.request("GET", url, headers={"Cookie": cookie})
+            self.assertEqual(status, 200)
+            return payload.decode()
+
+        self.assertNotIn("katex.min.js", page("/teacher"))
+        for path in ("/exams", "/teacher?module=exams"):
+            listing = page(path)
+            self.assertIn("data-exam-search", listing)
+            self.assertIn("未发布", listing)
+            self.assertNotIn("katex.min.js", listing)
+        detail = page("/exams?id=assess-week-1")
+        self.assertIn('href="#exam-pending-reviews"', detail)
+        self.assertIn('id="exam-pending-reviews"', detail)
+        self.assertIn('href="#exam-results"', detail)
+        self.assertIn('id="exam-results"', detail)
+        self.assertIn('katex.min.js', detail)
+        self.assertIn('app.css?v=20261216-webview83-v1', detail)
+        self.assertIn('learning.js?v=20261216-webview83-v2', detail)
+        self.assertIn('data-exam-response-summary', detail)
+        self.assertIn('<form class="learning-form" data-action="answers" method="post">', detail)
+        self.assertIn('<button type="submit" data-preview-answers disabled>', detail)
+        self.assertIn('data-review-create', detail)
+        self.assertIn('exam-review.js', detail)
+        self.assertNotIn('exam-review.css', detail)
+        conn.execute("update assessment_sessions set title=?", (r"力学 \(F=ma\) <练习>",))
+        conn.commit()
+        for path in ("/exams", "/teacher?module=exams"):
+            listing = page(path)
+            self.assertIn("katex.min.js", listing)
+            self.assertIn("&lt;练习&gt;", listing)
+
     def test_teacher_page_excludes_unassigned_class(self):
         self._seed_other_class()
         _, cookie, _ = self.server.login("teacher_li", "teacher123")

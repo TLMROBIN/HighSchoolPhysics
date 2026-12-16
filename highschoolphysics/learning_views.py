@@ -273,7 +273,8 @@ def _teacher_question_groups(repo, user):
 
 
 def form(action, body):
-    return '<form class="learning-form" data-action="%s">%s<div role="status"></div></form>'%(action,body)
+    method = ' method="post"' if action == 'answers' else ''
+    return '<form class="learning-form" data-action="%s"%s>%s<div role="status"></div></form>' % (action, method, body)
 
 def hidden(k,v): return '<input type="hidden" name="%s" value="%s">'%(esc(k),esc(v))
 def select(name, rows, selected=None): return '<select name="%s" required><option value="">请选择</option>%s</select>'%(name,''.join('<option value="%s"%s>%s</option>'%(esc(k),' selected' if k == selected else '',esc(v)) for k,v in rows))
@@ -508,7 +509,7 @@ def question_part_context(c, snapshot_row, school_id):
         return ''
     label = esc(content["child_label"])
     return '<p class="question-part-context"><strong>本次作答对应：%s小问。</strong>完整题干和其他小问一并展示。</p>' % label
-def footer(): return '<link rel="stylesheet" href="assets/learning-responses.css?v=20261008-batch-confirmation-v1"><script src="assets/learning.js?v=20261008-card-delete-v1" defer></script>'
+def footer(): return '<link rel="stylesheet" href="assets/learning-responses.css?v=20261216"><script src="assets/learning.js?v=20261216-webview83-v2" defer></script>'
 def base(user,title="错题与学习记录"):
     if user['role']=='student':
         return '<section class="panel learning"><h1>历史考试与作答</h1><nav><a href="app">学生首页</a> · <a href="app?module=history">历史测试</a></nav><p>这里保留考试首次作答与导入得分，后续练习不会覆盖这些记录。</p>'
@@ -633,16 +634,8 @@ def teacher(repo,user,params,document_import_enabled=False):
         return ''.join(body)+overview()+'</section>'+footer()
     school_classes={row[0] for row in c.execute('select id from class_groups where school_id=?',(user['school_id'],))}
     assessments=[a for a in repo.assessment_overview(user['id']) if a['class_id'] in school_classes]
-    assessment_items=''.join(
-        '<li><a href="exams?id=%s">%s · %s</a></li>' %
-        (quote(a['id']),esc(scope_label(a)),esc(a['title']))
-        for a in assessments
-    )
     if module == "exams":
-        body.append(
-            '<section class="teacher-assessments"><h2>已有周测</h2>%s</section>' %
-            ('<ul class="teacher-assessment-list">%s</ul>' % assessment_items if assessment_items else '<p class="teacher-empty-note">目前还没有已创建的周测。</p>')
-        )
+        body.append(_assessment_list(assessments, '#new-exam'))
 
     nodes=c.execute('select id,name from knowledge_nodes where school_id=? and enabled=1 and deleted_at is null order by level,name',(user['school_id'],)).fetchall()
     abilities=c.execute('select id,name from ability_tags where school_id=? and enabled=1 and deleted_at is null order by name',(user['school_id'],)).fetchall()
@@ -773,7 +766,7 @@ def _exam_missing_records(c, assessment_id, participants, responses, questions):
     students = {p['student_id']: p for p in present}
     question_map = {q['id']: q for q in questions}
     pending = [r for r in responses if r['outcome'] == 'pending' and r['student_id'] in students]
-    body.append('<section id="exam-pending-reviews" class="exam-pending-reviews"><h4>待确认作答（%s项）</h4>' % len(pending))
+    body.append('<section id="exam-pending-reviews" class="exam-pending-reviews" tabindex="-1"><h4>待确认作答（%s项）</h4>' % len(pending))
     if pending:
         body.append('<p>勾选要确认的作答，核对每项答案和结果后批量保存。答题卡点击后展开，核对依据可不填写。</p>')
         items = ['<div class="exam-bulk-toolbar"><label class="exam-check"><input type="checkbox" data-bulk-all>全选</label><span data-bulk-count>已选0项</span></div><ul class="exam-confirm-list">']
@@ -908,13 +901,29 @@ def _exam_tag_charts(groups):
     return ''.join(out) + '</section>'
 
 
+def _assessment_list(rows, create_url):
+    items = []
+    for row in rows:
+        status = '已发布' if row['grading_status'] == 'published' else '未发布'
+        date = (row['scheduled_at'] or '')[:10]
+        items.append('<li><a href="exams?id=%s"><time>%s</time><strong>%s</strong><span>%s</span>%s</a></li>' % (
+            quote(row['id']), esc(date), esc(row['title']), esc(scope_label(row)), status))
+    search = ('<input type="search" data-exam-search aria-label="搜索考试" placeholder="名称、班级、日期或发布状态">'
+              '<span role="status"></span>') if items else ''
+    listing = ('<ul class="teacher-assessment-list">%s</ul>' % ''.join(items)) if items else '<p>暂无考试。</p>'
+    return ('<section class="teacher-assessments"><header><h2>考试记录</h2>%s'
+            '<a class="button-link" href="%s">新建考试</a></header>%s</section>') % (search, esc(create_url), listing)
+
+
 def exams(repo,user,aid=None,base_path="",class_ids=None):
-    c=repo.conn;staff=user['role'] in ('teacher','admin');body=[base(user)]
-    if staff: body.append(navigation('exams'))
+    c=repo.conn;staff=user['role'] in ('teacher','admin')
+    body = ['<section class="panel learning">', navigation('exams')] if staff else [base(user)]
     if not aid:
-        rows=repo.assessment_overview(user['id']) if staff else [dict(r) for r in c.execute("select a.*,c.name class_name from assessment_sessions a join class_groups c on c.id=a.class_id join assessment_participants p on p.assessment_id=a.id where p.student_id=? and p.status='present' and a.grading_status='published'",(user['id'],))]
-        body.append('<h2>周测记录</h2><ul>'+''.join('<li><a href="exams?id=%s">%s · %s</a></li>'%(quote(a['id']),esc(scope_label(a)),esc(a['title'])) for a in rows)+'</ul>')
-        if staff: body.append('<p><a href="/teacher?module=exams#new-exam">新建考试</a></p>')
+        if staff:
+            body.append(_assessment_list(repo.assessment_overview(user['id']), '/teacher?module=exams#new-exam'))
+        else:
+            rows = [dict(r) for r in c.execute("select a.*,c.name class_name from assessment_sessions a join class_groups c on c.id=a.class_id join assessment_participants p on p.assessment_id=a.id where p.student_id=? and p.status='present' and a.grading_status='published'",(user['id'],))]
+            body.append('<h2>周测记录</h2><ul class="student-records">'+''.join('<li><a href="exams?id=%s">%s · %s</a></li>'%(quote(a['id']),esc(scope_label(a)),esc(a['title'])) for a in rows)+'</ul>')
         return ''.join(body)+'</section>'+footer()
     a=repo.assessment_detail(user['id'],aid)
     if not staff and a['grading_status']!='published':
@@ -922,10 +931,10 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         raise PermissionDenied('尚未发布')
     if not staff:
         body[0]=body[0].replace('class="panel learning"','class="panel learning student-exam-workspace"',1)
-    body.append('<h2>%s</h2>'%esc(a['title']))
     if staff:
-        from .exam_review_views import entry_panel as review_entry
-        body.append(review_entry(repo,user,aid,class_ids))
+        body.append('<h1>%s</h1>' % esc(a['title']))
+    else:
+        body.append('<h2>%s</h2>' % esc(a['title']))
     qs=c.execute('''select s.*,q.original_question_number,
                            binding.revision_id as content_revision_id,
                            binding.child_key as content_child_key,
@@ -954,11 +963,22 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         from student_responses r join users u on u.id=r.student_id
         left join class_groups c on c.id=u.class_id
         where r.assessment_id=?''' + response_filter + ' order by c.name,u.display_name', exam_args)]
-    if staff and a['grading_status']!='published':
+    published = a['grading_status'] == 'published'
+    if staff:
+        from .exam_review_views import entry_panel as review_entry
+        links = ['<strong>已发布</strong>' if published else '<strong>未发布</strong>']
+        if not published:
+            present_ids = {p['student_id'] for p in participants if p['status'] == 'present'}
+            pending = sum(r['student_id'] in present_ids and r['outcome'] == 'pending' for r in rs)
+            links.append('<a href="#exam-pending-reviews">待确认作答（%s）</a>' % pending)
+        links.append('<a href="#exam-results">逐题统计</a>')
+        body.append('<nav class="exam-jumps" aria-label="考试操作">%s</nav>' % ''.join(links))
+        body.append(review_entry(repo,user,aid,class_ids))
+    if staff and not published:
         body.append('<p>考试范围：%s · 默认范围内全部学生参加考试（%s 人）。</p>' % (esc(scope_label(a)),sum(p['status']=='present' for p in participants)))
         body.append('<h3>作答情况导入</h3><div class="response-import-entries"><section class="response-import-entry"><h4>表格文件导入</h4><p>支持 CSV / XLSX。列名：学生姓名、题号、学生答案、得分；可增加满分、班级、结果。实验题和解答题可以只填得分。仅得分记录如需判定对错，请同时填写满分；没有满分时保留得分并待复核。重名学生请填写班级或学号。</p>')
         numbering='<label>题号对应方式<select name="numbering"><option value="position">作答序号（下方小问序号）</option><option value="paper">原卷题号与小问标签</option></select></label>'
-        body.append(form('answers',hidden('assessment_id',aid)+hidden('source_type','answers')+hidden('source_name','教师表格导入')+numbering+'<label>选择表格文件<input type="file" class="answers-file" accept=".csv,.xlsx"></label><button type="button" data-response-template>下载 CSV 模板</button><label>表格内容<textarea name="csv" rows="6" placeholder="学生姓名,题号,学生答案,得分,满分,班级&#10;张三,1,A,,,"></textarea></label><button>预览表格</button><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>确认保存</button>'))
+        body.append(form('answers',hidden('assessment_id',aid)+hidden('source_type','answers')+hidden('source_name','教师表格导入')+numbering+'<label>选择表格文件<input type="file" class="answers-file" accept=".csv,.xlsx"></label><button type="button" data-response-template>下载 CSV 模板</button><label>表格内容<textarea name="csv" rows="6" placeholder="学生姓名,题号,学生答案,得分,满分,班级&#10;张三,1,A,,,"></textarea></label><button type="submit" data-preview-answers disabled>预览表格</button><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>确认保存</button>'))
         from .providers import model_provider
         scan_enabled = model_provider(c,user['school_id'],'answer_card_vision') is not None
         body.append('</section><section class="response-import-entry"><h4>答题卡扫描件导入</h4>')
@@ -971,13 +991,13 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         body.append('</section></div>')
         body.append(_unmatched_answer_cards(c, aid))
         body.append(_student_answer_cards(c, aid))
-        expected=sum(p['status']=='present' for p in participants)*len(qs)
-        actual=sum(r['student_id'] in {p['student_id'] for p in participants if p['status']=='present'} for r in rs)
-        body.append('<p>应有 %s 条，已录入 %s 条，待确认 %s 条。缺失不能当作空白。</p>'%(expected,actual,sum(r['outcome']=='pending' for r in rs)))
+        expected=len(present_ids)*len(qs)
+        actual=sum(r['student_id'] in present_ids for r in rs)
+        body.append('<p data-exam-response-summary>应有 %s 条，已录入 %s 条，待确认 %s 条。缺失不能当作空白。</p>'%(expected,actual,sum(r['outcome']=='pending' for r in rs)))
         body.append(_exam_missing_records(c, aid, participants, rs, qs))
         body.append(form('publish',hidden('assessment_id',aid)+'<button>发布作答结果到错题本</button>'))
     groups=defaultdict(lambda:dict(total=0,wrong=0,blank=0,students=set(),affected=set()))
-    if staff and a['grading_status']=='published':
+    if staff and published:
         body.append(_exam_non_submission_records(c, aid, participants, editable=False))
     present=[p for p in participants if p['status']=='present' and (staff or p['student_id']==user['id'])]
     if staff:
@@ -987,7 +1007,7 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         selected={r['id'] for r in classes} if class_ids is None else set(class_ids) & {r['id'] for r in classes}
         present=[p for p in present if p['class_id'] in selected]
         tag_nav = '<nav class="exam-tag-tabs" aria-label="标签统计模块"><h3>标签统计</h3>'+''.join('<button type="button" data-tag-tab="%s" aria-controls="exam-tags-%s" aria-pressed="%s">%s</button>' % (kind,kind,'true' if kind=='knowledge' else 'false',title) for kind,title in (('knowledge','知识点'),('ability','能力'),('literacy','素养')))+'</nav>'
-        body.append('<div class="exam-results-layout"><aside class="exam-results-sidebar" aria-label="题目正确率">'+tag_nav+'<h3>题目正确率</h3><form method="get" action="exams" class="exam-stat-filter">'+hidden('id',aid)+hidden('classes','__none__')+'<fieldset><legend>统计班级（可多选）</legend><div class="exam-class-picker">')
+        body.append('<div class="exam-results-layout"><aside id="exam-results" class="exam-results-sidebar" aria-label="题目正确率">'+tag_nav+'<h3>题目正确率</h3><form method="get" action="exams" class="exam-stat-filter">'+hidden('id',aid)+hidden('classes','__none__')+'<fieldset><legend>统计班级（可多选）</legend><div class="exam-class-picker">')
         for cls in classes:
             body.append('<label><input type="checkbox" name="classes" value="%s"%s>%s</label>' % (esc(cls['id']),' checked' if cls['id'] in selected else '',esc(cls['name'])))
         body.append('</div></fieldset><div class="exam-filter-actions"><button type="button" data-exam-select-all>全选班级</button><button type="submit">更新统计</button></div></form><p>当前实到 %s 人。多选题正确率按全对1、漏选0.5、错选和空白0统计；其他题按正确人数 / 已确认作答统计。缺失、待确认不计入。</p><nav class="exam-question-nav" aria-label="按题目查看作答">' % len(present))
@@ -1055,7 +1075,7 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         body.append('<article class="assessment-question-group"%s><details class="assessment-question-details"%s><summary><h3>测评题目 %02d · 原卷题号 第%s题 · %s个小问</h3><span>%s</span></summary>%s'%(
             '' if staff else ' id="student-exam-group-%s" hidden' % first['position'],
             " open" if staff and group_index == 0 else "", group_index + 1, esc(question_number), len(question_group),
-            '展开题干与作答分布' if staff else '题目、正确答案与解析及首次作答', group_preview
+            '题干与作答分布' if staff else '题目、正确答案与解析及首次作答', group_preview
         ))
         for q in question_group:
             content=snapshot_content(c,q['id'],user['school_id'])

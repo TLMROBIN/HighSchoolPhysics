@@ -27,12 +27,12 @@ def entry_panel(repo, user, aid, class_ids=None):
     packs = repo.conn.execute('''select id,created_at from exam_review_packages where assessment_id=? and school_id=?
         order by created_at desc,id desc limit 5''', (aid, user['school_id'])).fetchall()
     links = ''.join('<li><a href="/exam-review?id=%s">讲评资料 · %s</a></li>' % (quote(x['id']), esc(x['created_at'][:19].replace('T', ' ')+' UTC')) for x in packs)
-    return '''<section class="exam-review-entry" data-exam-review-create>
-        <h3>考试讲评资料</h3><p>按班级整理原题、统计与讲评，调整顺序后可直接演示，也可下载交给办公助手。</p>
-        <form data-review-create data-assessment-id="%s"><fieldset><legend>讲评班级</legend><div class="review-options">%s</div></fieldset>
+    return '''<details class="exam-review-entry" data-exam-review-create>
+        <summary>考试讲评资料</summary>
+        <form data-review-create data-assessment-id="%s"><fieldset><legend>讲评班级</legend><div class="exam-class-picker">%s</div></fieldset>
         <label>课堂时长（分钟）<input name="minutes" type="number" min="1" max="180" value="45" required></label>
-        <details><summary>课堂展示内容</summary><div class="review-options">%s</div></details>
-        <button type="submit">生成讲评资料草稿</button><p role="status" aria-live="polite"></p></form>%s</section>''' % (
+        <details><summary>课堂展示内容</summary><div class="exam-class-picker">%s</div></details>
+        <button type="submit">生成讲评资料草稿</button><p role="status" aria-live="polite"></p></form>%s</details>''' % (
             esc(aid), options, toggles, '<details><summary>最近生成的资料</summary><ul>'+links+'</ul></details>' if links else '')
 
 

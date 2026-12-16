@@ -52,7 +52,7 @@
   panel.querySelectorAll('[data-chart-scroll]').forEach(button=>button.addEventListener('click',()=>{box.scrollBy({left:(button.dataset.chartScroll==='left'?-1:1)*box.clientWidth*.7,behavior:'smooth'});}));
   new ResizeObserver(update).observe(box);update();
  });
- document.querySelectorAll('[data-card-viewer]').forEach(viewer=>{
+ const bindCardViewers=scope=>scope.querySelectorAll('[data-card-viewer]').forEach(viewer=>{
   const viewport=viewer.querySelector('.review-card-viewport'),img=viewport.querySelector('img'),output=viewer.querySelector('[data-viewer-scale]');
   let scale=1,base=1,x=0,y=0,drag=null;
   const paint=()=>{img.style.transform=`translate(${x}px,${y}px) scale(${scale})`;output.textContent=Math.round(scale/base*100)+'%';};
@@ -70,6 +70,7 @@
   viewport.addEventListener('keydown',e=>{if(e.key==='+'||e.key==='=')zoom(1.25);else if(e.key==='-')zoom(.8);else if(e.key==='ArrowLeft')x+=30;else if(e.key==='ArrowRight')x-=30;else if(e.key==='ArrowUp')y+=30;else if(e.key==='ArrowDown')y-=30;else return;e.preventDefault();paint();});
   new ResizeObserver(()=>{if(scale===base)fit();}).observe(viewport);
  });
+ bindCardViewers(document);
  const request=async(action,p)=>{const r=await fetch('api/learning/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});const d=await r.json();if(!r.ok||d.ok===false)throw Error(d.error?.message||d.message||'提交失败，请重试');return d.result||d;};
  const fileBase64=file=>new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=()=>reject(Error('文件读取失败'));reader.readAsDataURL(file);});
  const upload=async(action,p)=>{const text=JSON.stringify(p);if(new TextEncoder().encode(text).length<700000)return request(action,p);let uploadId='';const size=200000,total=Math.ceil(text.length/size);for(let index=0;index<total;index++){const result=await request('response-upload-chunk',{upload_id:uploadId,index,total,text:text.slice(index*size,(index+1)*size)});uploadId=result.upload_id;}return request(action,{upload_id:uploadId});};
@@ -84,7 +85,8 @@
   const filterStudents=()=>{
    const current=studentSelect.value,query=search.value.trim().toLocaleLowerCase();
    const matches=panels.filter(panel=>(!classFilter.value||panel.dataset.className===classFilter.value)&&panel.dataset.studentName.toLocaleLowerCase().includes(query));
-   studentSelect.replaceChildren(new Option(matches.length?'请选择学生':'没有匹配的学生',''));
+   studentSelect.options.length=0;
+   studentSelect.add(new Option(matches.length?'请选择学生':'没有匹配的学生',''));
    matches.forEach(panel=>studentSelect.add(new Option(panel.dataset.studentName+' · '+panel.dataset.className,panel.dataset.studentId)));
    if(matches.some(panel=>panel.dataset.studentId===current))studentSelect.value=current;
    else if(query&&matches.length===1)studentSelect.value=matches[0].dataset.studentId;
@@ -97,14 +99,87 @@
   const linked=panels.find(panel=>'#'+panel.id===location.hash);
   if(linked){studentSelect.value=linked.dataset.studentId;showStudent();}
  });
- document.querySelectorAll('.learning-form').forEach(f=>{
-  const all=f.querySelector('[data-bulk-all]');if(!all)return;
-  const items=[...f.querySelectorAll('[data-bulk-item]')],count=f.querySelector('[data-bulk-count]'),button=f.querySelector('[data-bulk-submit]');
-  const update=()=>{const selected=items.filter(i=>i.checked).length;all.checked=selected===items.length;all.indeterminate=selected>0&&selected<items.length;count.textContent='已选'+selected+(f.dataset.action==='missing-students-batch'?'人':'项');button.disabled=selected===0;};
-  all.addEventListener('change',()=>{items.forEach(i=>{i.checked=all.checked;});update();});items.forEach(i=>i.addEventListener('change',update));update();
+ const updateBulkSelection=form=>{
+  const all=form.querySelector('[data-bulk-all]');
+  const items=[...form.querySelectorAll('[data-bulk-item]')];
+  const selected=items.filter(item=>item.checked).length;
+  all.checked=selected===items.length;
+  all.indeterminate=selected>0&&selected<items.length;
+  form.querySelector('[data-bulk-count]').textContent='已选'+selected+(form.dataset.action==='missing-students-batch'?'人':'项');
+  form.querySelector('[data-bulk-submit]').disabled=selected===0||form.hasAttribute('data-awaiting-review-refresh');
+ };
+ document.querySelectorAll('.learning-form').forEach(form=>{
+  const all=form.querySelector('[data-bulk-all]');if(!all)return;
+  form.addEventListener('change',event=>{
+   if(event.target===all)form.querySelectorAll('[data-bulk-item]').forEach(item=>{item.checked=all.checked;});
+   if(event.target===all||event.target.matches('[data-bulk-item]'))updateBulkSelection(form);
+  });
+  updateBulkSelection(form);
  });
+ const refreshBatchReview=async(form,url)=>{
+  const result=await fetch(url,{cache:'no-store'});
+  if(!result.ok)throw Error('刷新失败');
+  const page=new DOMParser().parseFromString(await result.text(),'text/html');
+  const pendingId='#exam-pending-reviews';
+  const freshSection=page.querySelector(pendingId);
+  if(!freshSection)throw Error('刷新后未找到待确认作答');
+  let section=form.closest(pendingId);
+  const freshList=freshSection.querySelector('.exam-confirm-list');
+  if(freshList){
+   // Keep the live fields and event listeners of responses that are still pending.
+   const list=form.querySelector('.exam-confirm-list');
+   const rows=new Map([...list.children].map(row=>[row.dataset.responseId,row]));
+   list.textContent='';
+   [...freshList.children].forEach(row=>{
+    const current=rows.get(row.dataset.responseId);
+    if(current&&current.dataset.decisionId===row.dataset.decisionId)list.append(current);
+    else {list.append(row);bindCardViewers(row);}
+   });
+   section.querySelector('h4').textContent=freshSection.querySelector('h4').textContent;
+   form.removeAttribute('data-awaiting-review-refresh');
+   updateBulkSelection(form);
+  }else{
+   section.replaceWith(freshSection);
+   section=freshSection;
+  }
+  for(const selector of ['.exam-jumps a[href="#exam-pending-reviews"]','[data-exam-response-summary]']){
+   const current=document.querySelector(selector),fresh=page.querySelector(selector);
+   if(current&&fresh)current.textContent=fresh.textContent;
+  }
+  const stats=new Map([...page.querySelectorAll('.exam-question-nav [data-exam-question]')].map(link=>[link.getAttribute('href'),link]));
+  document.querySelectorAll('.exam-question-nav [data-exam-question]').forEach(link=>{
+   const fresh=stats.get(link.getAttribute('href'));
+   if(fresh)link.innerHTML=fresh.innerHTML;
+  });
+  section.scrollIntoView({block:'start'});
+  section.focus({preventScroll:true});
+ };
+ const savedResultLink=(form,url)=>{
+  const action=form.dataset.action;
+  const link=document.createElement('a');
+  link.href=url||location.href;
+  link.textContent=['answers','scan-upload','response-review','response-review-batch','missing-students-batch','response-correct','publish'].includes(action)?' 刷新查看已保存结果':' 查看创建结果';
+  if(action==='response-review-batch'){
+   form.setAttribute('data-awaiting-review-refresh','');
+   link.addEventListener('click',async event=>{
+    event.preventDefault();
+    if(link.hasAttribute('aria-busy'))return;
+    link.setAttribute('aria-busy','true');
+    try{
+     await refreshBatchReview(form,link.href);
+     form.querySelector('[role=status]').textContent='已刷新待确认作答';
+    }catch(error){
+     link.textContent=' 刷新失败，重试查看已保存结果';
+    }finally{
+     link.removeAttribute('aria-busy');
+    }
+   });
+  }
+  return link;
+ };
  document.querySelectorAll('.learning-form').forEach(f=>{
  const action=f.dataset.action, status=f.querySelector('[role=status]');
+ const previewButton=f.querySelector('[data-preview-answers]');
  if(action==='question'){
   const fill=f.querySelector('[data-fill-rule]'),quantity=f.querySelector('[data-quantity-rule]');
   const updateRule=()=>{if(!fill)return;const enabled=f.elements.question_type.value==='fill';fill.hidden=!enabled;fill.disabled=!enabled;const numeric=enabled&&f.elements.fill_match.value==='numeric_quantity';quantity.hidden=!numeric;quantity.querySelectorAll('input,select').forEach(input=>input.disabled=!numeric);};
@@ -116,7 +191,7 @@
  const showScanProgress=(d)=>{const box=f.querySelector('.scan-progress');if(!box)return;box.hidden=false;const p=d.progress||{};const bar=box.querySelector('progress');if(typeof p.percent==='number')bar.value=Math.max(0,Math.min(100,p.percent));else bar.removeAttribute('value');box.dataset.state=d.status||'running';box.querySelector('.scan-progress-label').textContent=d.status==='failed'?'识别失败':(d.already_saved?'识别结果已保存':(p.label||'正在识别'));box.querySelector('.scan-progress-count').textContent=p.total_pages?('已完成 '+p.processed_pages+' / '+p.total_pages+' 页'+(p.current_page&&d.status==='running'?' · 当前第 '+p.current_page+' 页':'')+(typeof p.percent==='number'?' · '+p.percent+'%':'')):'等待获取总页数';};
 
  const previewOutput=f.querySelector('.response-preview');
- const renderPreview=d=>{if(!previewOutput)return;previewOutput.replaceChildren();if(d.records){const table=document.createElement('table');const head=table.insertRow();['学生 / 作答序号','原始答案','规范答案','规则建议','外部结果','得分 / 满分','有效结果 / 异常'].forEach(x=>{const th=document.createElement('th');th.textContent=x;head.append(th);});d.records.forEach(r=>{const row=table.insertRow();[r.student_name+' / '+r.number,r.raw_answer||(r.score_only?'未导入答案（仅得分）':'空白'),r.normalized_answer||(r.score_only?'未导入答案（仅得分）':'空白'),outcomeLabel(r.proposed_outcome),r.supplied_outcome?outcomeLabel(r.supplied_outcome):'未提供',r.score==null?'—':String(r.score)+(r.max_score==null?'':' / '+r.max_score),outcomeLabel(r.outcome)+' '+reasonLabel(r.category)].forEach(x=>row.insertCell().textContent=x);});const scroll=document.createElement('div');scroll.style.overflowX='auto';scroll.append(table);previewOutput.append(scroll);}if(d.impact){const impact=d.impact;[['首次答案',impact.initial_answer],['原有效答案 → 新答案',impact.old_answer+' → '+impact.new_answer],['原结果 → 新结果',outcomeLabel(impact.old_outcome)+' → '+outcomeLabel(impact.new_outcome)],['其他有效错误来源',impact.other_wrong_sources],['复习影响',impact.practice],['统计影响',impact.statistics]].forEach(([label,value])=>{const line=document.createElement('p');line.textContent=label+'：'+value;previewOutput.append(line);});}};
+ const renderPreview=d=>{if(!previewOutput)return;previewOutput.textContent='';if(d.records){const table=document.createElement('table');const head=table.insertRow();['学生 / 作答序号','原始答案','规范答案','规则建议','外部结果','得分 / 满分','有效结果 / 异常'].forEach(x=>{const th=document.createElement('th');th.textContent=x;head.append(th);});d.records.forEach(r=>{const row=table.insertRow();[r.student_name+' / '+r.number,r.raw_answer||(r.score_only?'未导入答案（仅得分）':'空白'),r.normalized_answer||(r.score_only?'未导入答案（仅得分）':'空白'),outcomeLabel(r.proposed_outcome),r.supplied_outcome?outcomeLabel(r.supplied_outcome):'未提供',r.score==null?'—':String(r.score)+(r.max_score==null?'':' / '+r.max_score),outcomeLabel(r.outcome)+' '+reasonLabel(r.category)].forEach(x=>row.insertCell().textContent=x);});const scroll=document.createElement('div');scroll.style.overflowX='auto';scroll.append(table);previewOutput.append(scroll);}if(d.impact){const impact=d.impact;[['首次答案',impact.initial_answer],['原有效答案 → 新答案',impact.old_answer+' → '+impact.new_answer],['原结果 → 新结果',outcomeLabel(impact.old_outcome)+' → '+outcomeLabel(impact.new_outcome)],['其他有效错误来源',impact.other_wrong_sources],['复习影响',impact.practice],['统计影响',impact.statistics]].forEach(([label,value])=>{const line=document.createElement('p');line.textContent=label+'：'+value;previewOutput.append(line);});}};
  const draftKey='hsp-learning-'+action+'-'+(f.elements.wrong_id?.value||f.elements.assessment_id?.value||'');
  const payload=()=>{const p={};for(const [k,v]of new FormData(f)){if(v instanceof File)continue;if(k in p)p[k]=[].concat(p[k],v);else p[k]=v;}return p;};
  let key=globalThis.crypto?.randomUUID?.()||('request-'+Date.now()+'-'+Math.random().toString(36).slice(2));let image='';
@@ -124,104 +199,33 @@
   try{let d=JSON.parse(sessionStorage.getItem(draftKey)||'null');if(d){key=d.request_key;f.querySelectorAll('[name=answer]').forEach(e=>{if(e.type==='checkbox'||e.type==='radio')e.checked=[].concat(d.answer||[]).includes(e.value);else e.value=d.answer||'';});}}catch{}
   f.addEventListener('input',()=>sessionStorage.setItem(draftKey,JSON.stringify({...payload(),request_key:key})));
  }
- f.addEventListener('input',()=>{if(['answers','scan-upload','response-correct','response-review','response-review-batch'].includes(action)){previewToken='';key=globalThis.crypto?.randomUUID?.()||('request-'+Date.now()+'-'+Math.random().toString(36).slice(2));f.querySelector('.confirm-answers')?.setAttribute('hidden','');previewOutput?.replaceChildren();const progress=f.querySelector('.scan-progress');if(progress)progress.hidden=true;scanJobId='';}});
- const run=async(confirm=false)=>{if(action==='submit')sessionStorage.setItem(draftKey,JSON.stringify({...payload(),request_key:key}));if(action==='assessment'&&!f.elements.paper_id?.value&&!JSON.parse(f.dataset.paperQuestionOrder||'[]').length){status.textContent='先从题库中选择至少一道完整题目。';return;}const buttons=f.querySelectorAll('button');buttons.forEach(b=>b.disabled=true);const scanInput=f.querySelector('.response-scan-files');if(scanInput)scanInput.disabled=true;status.textContent='处理中…';try{const requestPayload=payload();if(action==='response-review-batch'){requestPayload.records=[...f.querySelectorAll('[data-review-row]')].filter(row=>row.querySelector('[data-bulk-item]').checked).map(row=>({response_id:row.dataset.responseId,expected_decision_id:row.dataset.decisionId,answer:row.querySelector('[name=answer]').value,outcome:row.querySelector('[name=outcome]').value}));delete requestPayload.answer;delete requestPayload.outcome;if(!requestPayload.records.length)throw Error('请勾选要确认的作答');if(requestPayload.records.some(r=>!r.outcome))throw Error('请为每条已勾选作答选择核对后的结果');}if(action==='missing-students-batch'&&!requestPayload.student_ids)throw Error('请勾选要确认缺缴的学生');if(action==='assessment')requestPayload.questions=JSON.parse(f.dataset.paperQuestionOrder||'[]');let d;if(fileBusy||scanBusy)throw Error('文件正在处理，请稍候');if(action==='scan-upload'){if(confirm){d=await request('answers',{assessment_id:requestPayload.assessment_id,scan_job_id:scanJobId,confirm:true,preview_token:previewToken});}else{const files=[...f.querySelector('.response-scan-files').files];if(!files.length||files.length>30||files.reduce((sum,file)=>sum+file.size,0)>20*1024*1024)throw Error('请选择最多30个文件，总大小不超过20MB');scanBusy=true;showScanProgress({progress:{label:'上传扫描件'}});try{scanFiles=await Promise.all(files.map(async file=>({name:file.name,data:await fileBase64(file)})));d=await upload('scan-upload',{assessment_id:requestPayload.assessment_id,files:scanFiles,request_key:key});scanJobId=d.job_id;sessionStorage.setItem('hsp-scan-'+requestPayload.assessment_id,scanJobId);await pollScan();return;}finally{scanBusy=false;if(scanInput)scanInput.disabled=false;buttons.forEach(button=>button.disabled=false);}}}else{d=await upload(action,{...requestPayload,image,request_key:key,confirm,preview_token:previewToken});}status.textContent=d.message||(d.outcome?({'correct':'本次正确','wrong':'需再练','blank':'空白','pending':'待教师确认'}[d.outcome]+' · '+(d.purpose==='verify'?'独立验证':'学习练习，不计验证次数')):'已保存');if(d.preview){previewToken=d.preview_token;renderPreview(d);const confirmButton=f.querySelector('.confirm-answers');if(confirmButton)confirmButton.hidden=false;}else if(action==='submit'){sessionStorage.removeItem(draftKey);const a=document.createElement('a');a.href='app';a.textContent=' 返回首页，查看下一题';status.append(a);f.querySelectorAll('input,textarea,button').forEach(e=>e.disabled=true);return;}else{if(action==='scan-upload')sessionStorage.removeItem('hsp-scan-'+f.elements.assessment_id.value);f.querySelector('.confirm-answers')?.setAttribute('hidden','');const a=document.createElement('a');a.href=d.url||location.href;a.textContent=['answers','scan-upload','response-review','response-review-batch','missing-students-batch','response-correct','publish'].includes(action)?' 刷新查看已保存结果':' 查看创建结果';status.append(a);}}catch(e){status.textContent=e.message+'；输入已保留，可重试。';}if(scanInput)scanInput.disabled=false;buttons.forEach(b=>b.disabled=false);};
+ f.addEventListener('input',()=>{if(['answers','scan-upload','response-correct','response-review','response-review-batch'].includes(action)){previewToken='';key=globalThis.crypto?.randomUUID?.()||('request-'+Date.now()+'-'+Math.random().toString(36).slice(2));f.querySelector('.confirm-answers')?.setAttribute('hidden','');if(previewOutput)previewOutput.textContent='';const progress=f.querySelector('.scan-progress');if(progress)progress.hidden=true;scanJobId='';}});
+ const run=async(confirm=false)=>{if(f.hasAttribute('data-awaiting-review-refresh'))return;if(action==='submit')sessionStorage.setItem(draftKey,JSON.stringify({...payload(),request_key:key}));if(action==='assessment'&&!f.elements.paper_id?.value&&!JSON.parse(f.dataset.paperQuestionOrder||'[]').length){status.textContent='先从题库中选择至少一道完整题目。';return;}const buttons=f.querySelectorAll('button');buttons.forEach(b=>b.disabled=true);const scanInput=f.querySelector('.response-scan-files');if(scanInput)scanInput.disabled=true;status.textContent='处理中…';try{const requestPayload=payload();if(action==='response-review-batch'){requestPayload.records=[...f.querySelectorAll('[data-review-row]')].filter(row=>row.querySelector('[data-bulk-item]').checked).map(row=>({response_id:row.dataset.responseId,expected_decision_id:row.dataset.decisionId,answer:row.querySelector('[name=answer]').value,outcome:row.querySelector('[name=outcome]').value}));delete requestPayload.answer;delete requestPayload.outcome;if(!requestPayload.records.length)throw Error('请勾选要确认的作答');if(requestPayload.records.some(r=>!r.outcome))throw Error('请为每条已勾选作答选择核对后的结果');}if(action==='missing-students-batch'&&!requestPayload.student_ids)throw Error('请勾选要确认缺缴的学生');if(action==='assessment')requestPayload.questions=JSON.parse(f.dataset.paperQuestionOrder||'[]');let d;if(fileBusy||scanBusy)throw Error('文件正在处理，请稍候');if(action==='scan-upload'){if(confirm){d=await request('answers',{assessment_id:requestPayload.assessment_id,scan_job_id:scanJobId,confirm:true,preview_token:previewToken});}else{const files=[...f.querySelector('.response-scan-files').files];if(!files.length||files.length>30||files.reduce((sum,file)=>sum+file.size,0)>20*1024*1024)throw Error('请选择最多30个文件，总大小不超过20MB');scanBusy=true;showScanProgress({progress:{label:'上传扫描件'}});try{scanFiles=await Promise.all(files.map(async file=>({name:file.name,data:await fileBase64(file)})));d=await upload('scan-upload',{assessment_id:requestPayload.assessment_id,files:scanFiles,request_key:key});scanJobId=d.job_id;sessionStorage.setItem('hsp-scan-'+requestPayload.assessment_id,scanJobId);await pollScan();return;}finally{scanBusy=false;if(scanInput)scanInput.disabled=false;buttons.forEach(button=>button.disabled=false);}}}else{d=await upload(action,{...requestPayload,image,request_key:key,confirm,preview_token:previewToken});}status.textContent=d.message||(d.outcome?({'correct':'本次正确','wrong':'需再练','blank':'空白','pending':'待教师确认'}[d.outcome]+' · '+(d.purpose==='verify'?'独立验证':'学习练习，不计验证次数')):'已保存');if(d.preview){previewToken=d.preview_token;renderPreview(d);const confirmButton=f.querySelector('.confirm-answers');if(confirmButton)confirmButton.hidden=false;}else if(action==='submit'){sessionStorage.removeItem(draftKey);const a=document.createElement('a');a.href='app';a.textContent=' 返回首页，查看下一题';status.append(a);f.querySelectorAll('input,textarea,button').forEach(e=>e.disabled=true);return;}else{if(action==='scan-upload')sessionStorage.removeItem('hsp-scan-'+f.elements.assessment_id.value);f.querySelector('.confirm-answers')?.setAttribute('hidden','');status.append(savedResultLink(f,d.url));}}catch(e){status.textContent=e.message+'；输入已保留，可重试。';}if(scanInput)scanInput.disabled=false;buttons.forEach(b=>b.disabled=false);if(action==='response-review-batch')updateBulkSelection(f);};
  const pollScan=async()=>{for(;;){const d=await request('scan-status',{assessment_id:f.elements.assessment_id.value,job_id:scanJobId});showScanProgress(d);if(d.status==='failed'){sessionStorage.removeItem('hsp-scan-'+f.elements.assessment_id.value);throw Error(d.error||'识别失败');}if(d.status==='completed'){previewToken=d.preview_token;renderPreview(d);f.querySelector('.confirm-answers').hidden=!!d.already_saved;if(d.already_saved)sessionStorage.removeItem('hsp-scan-'+f.elements.assessment_id.value);status.textContent=d.message;return;}status.textContent=d.status==='queued'?'扫描任务等待识别…':'正在识别学生、提取答案与自动批改…';await new Promise(resolve=>setTimeout(resolve,5000));}};
  if(action==='scan-upload'){scanJobId=sessionStorage.getItem('hsp-scan-'+f.elements.assessment_id.value)||'';if(scanJobId){scanBusy=true;f.querySelector('.response-scan-files').disabled=true;f.querySelectorAll('button').forEach(button=>button.disabled=true);pollScan().catch(error=>status.textContent=error.message).finally(()=>{scanBusy=false;f.querySelector('.response-scan-files').disabled=false;f.querySelectorAll('button').forEach(button=>button.disabled=false);});}}
  f.querySelector('[data-response-template]')?.addEventListener('click',()=>{const data='\ufeff学生姓名,题号,学生答案,得分,满分,班级,结果\r\n';const url=URL.createObjectURL(new Blob([data],{type:'text/csv;charset=utf-8'}));const link=document.createElement('a');link.href=url;link.download='作答情况导入模板.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);});
  f.querySelector('.question-image')?.addEventListener('change',async e=>{try{const file=e.target.files[0];if(!file)return;const bitmap=await createImageBitmap(file),canvas=document.createElement('canvas');const scale=Math.min(1,1500/bitmap.width);canvas.width=bitmap.width*scale;canvas.height=bitmap.height*scale;canvas.getContext('2d').drawImage(bitmap,0,0,canvas.width,canvas.height);image=canvas.toDataURL('image/png').split(',')[1];if(image.length>850000){image='';throw Error('图片较大，请裁剪到单题后再上传');}status.textContent='原题图已准备好';}catch(e){status.textContent=e.message;}});
  f.addEventListener('submit',e=>{e.preventDefault();const deletion=f.querySelector('[data-delete-unmatched-card]');if(deletion){if(!window.confirm('确定删除 '+deletion.dataset.deleteUnmatchedCard+' 的待匹配答题卡及其未关联作答？'))return;run(true);}else run();});f.querySelector('.confirm-answers')?.addEventListener('click',()=>run(true));f.querySelector('.answers-file')?.addEventListener('change',async e=>{const file=e.target.files[0];if(!file)return;fileBusy=true;status.textContent='正在读取表格…';try{if(file.size>8*1024*1024)throw Error('表格文件需小于8MB');const d=await upload('answers-file',{file_name:file.name,file_data:await fileBase64(file)});f.elements.csv.value=d.csv;f.elements.csv.dispatchEvent(new Event('input',{bubbles:true}));status.textContent='表格已读取，请预览';}catch(error){status.textContent=error.message;}finally{fileBusy=false;}});
+ if(previewButton)previewButton.disabled=false;
  });
- document.querySelectorAll('.response-history').forEach(button=>button.addEventListener('click',async()=>{const out=button.nextElementSibling;try{const d=await request('response-history',{response_id:button.dataset.id});out.replaceChildren();d.evidence.forEach(e=>{const p=document.createElement('p');p.textContent='原始证据：'+(e.raw_answer??'历史未保留')+(e.imported_score==null?'':' · 得分：'+e.imported_score+(e.imported_max_score==null?'':' / '+e.imported_max_score))+' · 来源：'+(e.source_name||({legacy:'历史证据',teacher_correction:'教师更正',manual_import:'人工录入'}[e.extraction_method]||e.extraction_method))+' · 行：'+(e.source_row||'未记录');out.append(p);if(e.source_asset_id){const link=document.createElement('a');link.href='exam-media?id='+encodeURIComponent(e.source_asset_id);link.textContent='查看原答题图';out.append(link);}});d.decisions.forEach(r=>{const p=document.createElement('p');p.textContent=new Date(r.created_at).toLocaleString('zh-CN')+' · '+r.answer+' · '+({correct:'正确',wrong:'错误',blank:'空白',pending:'待确认'}[r.outcome]||r.outcome)+' · '+({legacy:'历史确认',rule:'规则核对',external_rule_agreement:'外部与规则一致',teacher_review:'教师复核',teacher_correction:'教师更正'}[r.method]||r.method)+' · '+r.reason;out.append(p);});}catch(e){out.textContent=e.message;}}));
- document.querySelectorAll('.teacher-paper-builder').forEach(form=>{
-  const cards=[...form.querySelectorAll('[data-question-card]')];
-  const filters=form.querySelector('[data-question-filters]');
-  const basket=form.querySelector('[data-paper-basket]');
-  const preview=form.querySelector('[data-paper-preview]');
-  const selectedCount=form.querySelector('[data-paper-selection-count]');
-  const filterCount=form.querySelector('[data-question-filter-count]');
-  const pageInfo=form.querySelector('[data-question-page-info]');
-  const pagePrev=form.querySelector('[data-question-page-prev]');
-  const pageNext=form.querySelector('[data-question-page-next]');
-  const pageSize=12;
-  let currentPage=1;
-  const order=[];
-  const byKey=new Map(cards.map(card=>[card.dataset.groupKey,card]));
-  const idsFor=card=>{try{return JSON.parse(card.dataset.questionIds||'[]');}catch{return[];}};
-  const toggleCard=(card,selected)=>{
-   const toggle=card.querySelector('[data-group-toggle]');
-   if(!toggle||toggle.disabled)return;
-   toggle.checked=selected;
-   card.classList.toggle('is-selected',selected);
-   card.querySelectorAll('.question-pick-hidden-ids input[name="questions"]').forEach(input=>input.disabled=!selected);
-   const index=order.indexOf(card.dataset.groupKey);
-   if(selected&&index<0)order.push(card.dataset.groupKey);
-   if(!selected&&index>=0)order.splice(index,1);
-  };
-  const renderOrder=()=>{
-   if(!basket||!preview)return;
-   basket.replaceChildren();preview.replaceChildren();
-   if(!order.length){
-    form.dataset.paperQuestionOrder='[]';
-    const empty=document.createElement('li');empty.className='paper-basket-empty';empty.textContent='选择左侧整题后会显示在这里。';basket.append(empty);
-    const note=document.createElement('p');note.textContent='添加题目后显示预览。';preview.append(note);
-    selectedCount.textContent='尚未选择题目';return;
+ document.querySelectorAll('.response-history').forEach(button=>button.addEventListener('click',async()=>{const out=button.nextElementSibling;try{const d=await request('response-history',{response_id:button.dataset.id});out.textContent='';d.evidence.forEach(e=>{const p=document.createElement('p');p.textContent='原始证据：'+(e.raw_answer??'历史未保留')+(e.imported_score==null?'':' · 得分：'+e.imported_score+(e.imported_max_score==null?'':' / '+e.imported_max_score))+' · 来源：'+(e.source_name||({legacy:'历史证据',teacher_correction:'教师更正',manual_import:'人工录入'}[e.extraction_method]||e.extraction_method))+' · 行：'+(e.source_row||'未记录');out.append(p);if(e.source_asset_id){const link=document.createElement('a');link.href='exam-media?id='+encodeURIComponent(e.source_asset_id);link.textContent='查看原答题图';out.append(link);}});d.decisions.forEach(r=>{const p=document.createElement('p');p.textContent=new Date(r.created_at).toLocaleString('zh-CN')+' · '+r.answer+' · '+({correct:'正确',wrong:'错误',blank:'空白',pending:'待确认'}[r.outcome]||r.outcome)+' · '+({legacy:'历史确认',rule:'规则核对',external_rule_agreement:'外部与规则一致',teacher_review:'教师复核',teacher_correction:'教师更正'}[r.method]||r.method)+' · '+r.reason;out.append(p);});}catch(e){out.textContent=e.message;}}));
+ document.querySelectorAll('[data-exam-search]').forEach(search=>{
+  const rows=[...search.closest('section').querySelectorAll('li')];
+  const status=search.nextElementSibling;
+  const filter=()=>{
+   const term=search.value.trim().toLowerCase();
+   let count=0;
+   for(const row of rows){
+    row.hidden=!row.textContent.toLowerCase().includes(term);
+    if(!row.hidden)count++;
    }
-   form.dataset.paperQuestionOrder=JSON.stringify(order.flatMap(key=>{const card=byKey.get(key);return card?idsFor(card):[];}));
-   let questionCount=0;
-   order.forEach((key,index)=>{
-    const card=byKey.get(key);if(!card)return;
-    const childCount=Number(card.dataset.childCount||1);questionCount+=childCount;
-    const item=document.createElement('li');item.className='paper-basket-item';
-    const title=document.createElement('span');title.textContent=`${card.dataset.title} · ${childCount} 个小问`;item.append(title);
-    const controls=document.createElement('div');controls.className='paper-basket-controls';
-    [['up','上移',index===0],['down','下移',index===order.length-1],['remove','移除',false]].forEach(([action,label,disabled])=>{
-     const button=document.createElement('button');button.type='button';button.dataset.basketAction=action;button.dataset.groupKey=key;button.textContent=label;button.disabled=disabled;controls.append(button);
-    });
-    const difficulty=card.querySelector('.question-difficulty-list');if(difficulty)item.append(difficulty.cloneNode(true));
-    item.append(controls);basket.append(item);
-    const section=document.createElement('section');section.className='paper-preview-question';
-    const heading=document.createElement('h4');heading.textContent=`试卷第 ${index+1} 题 · ${card.dataset.title}`;section.append(heading);
-    const content=card.querySelector('[data-question-preview-body]');if(content)section.append(content.cloneNode(true));
-    preview.append(section);
-   });
-   selectedCount.textContent=`已选 ${order.length} 道大题 · ${questionCount} 个评分小问`;
-   if(window.renderMathInElement)window.renderMathInElement(preview,{delimiters:[{left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false},{left:'\\[',right:'\\]',display:true},{left:'\\(',right:'\\)',display:false}],throwOnError:false,trust:false,ignoredTags:['script','noscript','style','textarea','pre','code']});
+   status.textContent=term?(count?count+' 场':'无匹配，试试其他关键词'):'';
   };
-  const matches=(card,name,value)=>{
-   if(!value)return true;
-   if(name==='search')return(card.dataset.search||'').includes(value.toLocaleLowerCase());
-   const field={knowledge:'knowledgeIds',ability:'abilityIds',literacy:'literacyIds',type:'typeIds'}[name];
-   return field?(` ${card.dataset[field]||''} `).includes(` ${value} `):true;
-  };
-  const applyFilters=()=>{
-   const values={};filters?.querySelectorAll('[data-question-filter]').forEach(input=>values[input.dataset.questionFilter]=input.value.trim());
-   const matching=cards.filter(card=>Object.entries(values).every(([name,value])=>matches(card,name,value)));
-   const pageCount=Math.max(1,Math.ceil(matching.length/pageSize));
-   currentPage=Math.min(currentPage,pageCount);
-   const start=(currentPage-1)*pageSize;
-   const end=start+pageSize;
-   cards.forEach(card=>{const matchIndex=matching.indexOf(card);card.hidden=matchIndex<start||matchIndex>=end;});
-   if(filterCount)filterCount.textContent=`显示 ${matching.length} / ${cards.length} 道大题`;
-   if(pageInfo)pageInfo.textContent=`第 ${currentPage} / ${pageCount} 页`;
-   if(pagePrev)pagePrev.disabled=currentPage<=1;
-   if(pageNext)pageNext.disabled=currentPage>=pageCount;
-  };
-  cards.forEach(card=>card.querySelector('[data-group-toggle]')?.addEventListener('change',event=>{toggleCard(card,event.target.checked);renderOrder();}));
-  filters?.querySelectorAll('[data-question-filter]').forEach(input=>input.addEventListener(input.type==='search'?'input':'change',()=>{currentPage=1;applyFilters();}));
-  filters?.querySelector('[data-question-filter-reset]')?.addEventListener('click',()=>{filters.querySelectorAll('[data-question-filter]').forEach(input=>input.value='');currentPage=1;applyFilters();});
-  pagePrev?.addEventListener('click',()=>{if(currentPage>1){currentPage-=1;applyFilters();}});
-  pageNext?.addEventListener('click',()=>{currentPage+=1;applyFilters();});
-  basket?.addEventListener('click',event=>{
-   const button=event.target.closest('[data-basket-action]');if(!button)return;
-   const index=order.indexOf(button.dataset.groupKey);if(index<0)return;
-   if(button.dataset.basketAction==='remove'){const card=byKey.get(button.dataset.groupKey);if(card)toggleCard(card,false);}
-   else if(button.dataset.basketAction==='up'&&index>0)[order[index-1],order[index]]=[order[index],order[index-1]];
-   else if(button.dataset.basketAction==='down'&&index<order.length-1)[order[index+1],order[index]]=[order[index],order[index+1]];
-   renderOrder();
+  search.addEventListener('input',filter);
+  search.addEventListener('keydown',e=>{
+   if(e.key==='Enter'&&!e.isComposing)rows.find(row=>!row.hidden)?.querySelector('a').focus();
   });
-  form.querySelector('[data-clear-paper-selection]')?.addEventListener('click',()=>{cards.forEach(card=>toggleCard(card,false));renderOrder();});
-  applyFilters();renderOrder();
+  filter();
  });
  document.querySelectorAll('.learning-solution').forEach(b=>b.addEventListener('click',async()=>{const out=b.nextElementSibling;try{let d=await request('solution',{wrong_id:b.dataset.id});if(d.solution_html){out.innerHTML=d.solution_html;if(window.renderMathInElement)window.renderMathInElement(out,{delimiters:[{left:'$$',right:'$$',display:true},{left:'$',right:'$',display:false},{left:'\\[',right:'\\]',display:true},{left:'\\(',right:'\\)',display:false}],throwOnError:false,trust:false,ignoredTags:['script','noscript','style','textarea','pre','code']});}else{out.textContent=d.message+'；标准答案：'+JSON.stringify(d.answer)+'；解析：'+d.analysis;}}catch(e){out.textContent=e.message;}}));
 })();
