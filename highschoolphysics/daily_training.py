@@ -311,15 +311,24 @@ def _effective(conn, aid):
 
 
 def _plan_responses(batch, aid, directory, sources, card_receipt, issues):
-    from .daily_training_cards import build_records
+    from .daily_training_cards import build_records, snapshot_units
 
     conn, repo, actor = batch.conn, batch.repo, batch.actor
-    exam = responses.assessment(repo, actor, aid)
-    if exam["grading_status"] == "published":
-        raise StateConflict("已发布考试不能使用日常训练入口")
-    baseline = responses.context_hash(conn, aid, include_roster_state=True)
-    records, assets, roster_hash = build_records(batch, aid, sources, directory, card_receipt, issues)
-    existing = _effective(conn, aid)
+    conn.execute("begin")
+    try:
+        exam = responses.assessment(repo, actor, aid)
+        if exam["grading_status"] == "published":
+            raise StateConflict("已发布考试不能使用日常训练入口")
+        snapshot_inputs = responses.assessment_snapshot_inputs(conn, aid)
+        baseline = responses.context_hash(conn, aid, include_roster_state=True, snapshot_inputs=snapshot_inputs)
+        existing = _effective(conn, aid)
+    finally:
+        conn.rollback()
+    units = snapshot_units(snapshot_inputs, actor["school_id"])
+    records, assets, roster_hash = build_records(batch, aid, sources, directory, card_receipt, issues, units=units)
+    snapshots, contents = snapshot_inputs
+    snapshots = {snapshot["id"]: snapshot for snapshot in snapshots}
+    versions = {}
     checkpoints = read_json(directory / "saved.json", {})
     changed, unchanged = [], 0
     for pair, record in records.items():
@@ -330,9 +339,11 @@ def _plan_responses(batch, aid, directory, sources, card_receipt, issues):
                     or current["batch_id"] != previous["batch"]):
                 issues.append(dict(student_id=pair[0], snapshot_id=pair[1], code="existing_result_conflict"))
                 continue
-            snapshot = conn.execute("select * from question_version_snapshots where id=?", (pair[1],)).fetchone()
-            version = responses.snapshot_decision(conn, snapshot, actor["school_id"], record["answer"])["answer_version"]
-            if previous["record"] == responses.digest(record) and current["answer_version"] == version:
+            snapshot_id = pair[1]
+            if snapshot_id not in versions:
+                content = contents[snapshot_id]  # build_records only emits verified units for this school.
+                versions[snapshot_id] = responses.snapshot_answer_version(snapshots[snapshot_id], content)
+            if previous["record"] == responses.digest(record) and current["answer_version"] == versions[snapshot_id]:
                 unchanged += 1
                 continue
         changed.append(record)
@@ -472,9 +483,11 @@ def apply_plan(batch, token):
             saved = responses.import_answers(batch.repo, batch.actor, dict(
                 payload, confirm=True, preview_token=preview["preview_token"]),
                 grade_choice_points=True, expected_context=exam["baseline"])
+            batch.conn.execute("begin")
             persisted = _effective(batch.conn, aid)
             checkpoints = read_json(directory / "saved.json", {})
             by_pair = {(row["student_id"], row["snapshot_id"]): row for row in payload["records"]}
+            verified_assets = set()
             for row in preview["records"]:
                 pair = row["student_id"], row["snapshot_id"]
                 actual = persisted.get(pair)
@@ -484,13 +497,17 @@ def apply_plan(batch, token):
                                 answer_version=row["answer_version"])
                 if not actual or any(actual[k] != v for k, v in expected.items()):
                     raise StateConflict("作答、证据或判定回读不一致")
-                asset = batch.conn.execute(
-                    "select png from exam_assets where id=? and assessment_id=? and student_id=?",
-                    (row["source_asset_id"], aid, pair[0])).fetchone()
-                if not asset or batch_key("card-daily", aid, pair[0], hashlib.sha256(asset[0]).hexdigest()) != row["source_asset_id"]:
-                    raise StateConflict("原图回读不一致")
+                asset_key = (row["source_asset_id"], aid, pair[0])
+                if asset_key not in verified_assets:
+                    asset = batch.conn.execute(
+                        "select png from exam_assets where id=? and assessment_id=? and student_id=? and school_id=?",
+                        (*asset_key, batch.actor["school_id"])).fetchone()
+                    if not asset or batch_key("card-daily", aid, pair[0], hashlib.sha256(asset[0]).hexdigest()) != asset_key[0]:
+                        raise StateConflict("原图回读不一致")
+                    verified_assets.add(asset_key)
                 checkpoints[key("record", *pair)] = dict(decision=actual["effective_decision_id"],
                                                           batch=saved["batch_id"], record=responses.digest(by_pair[pair]))
+            batch.conn.rollback()
             atomic_json(directory / "saved.json", checkpoints)
             result.append(dict(assessment=aid, records=len(by_pair), replay=bool(saved.get("already_saved"))))
         except (InvalidRequest, StateConflict, OSError) as exc:

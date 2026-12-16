@@ -5,6 +5,7 @@ and decisions are append-only; published initial_answer and snapshots stay fixed
 """
 import base64
 import csv
+from collections import defaultdict
 import hashlib
 import io
 import json
@@ -16,7 +17,7 @@ from datetime import datetime, timezone
 from .db import _execute_sqlite_script, _ensure_column
 from .errors import InvalidRequest, PermissionDenied, StateConflict
 from .outcomes import VERSION, decide
-from .question_content import snapshot_content
+from .question_content import snapshot_content, snapshot_contents_bulk
 from .repository import dumps, loads
 
 
@@ -156,7 +157,17 @@ def assessment(repo, user, aid):
     return result
 
 
-def context_hash(conn, aid, *, include_roster_state=False):
+def assessment_snapshot_inputs(conn, aid):
+    snapshots = [dict(r) for r in conn.execute(
+        "select * from question_version_snapshots where assessment_id=? order by id", (aid,))]
+    content = snapshot_contents_bulk(conn, [s["id"] for s in snapshots])
+    return snapshots, content
+
+
+def context_hash(conn, aid, *, include_roster_state=False, snapshot_inputs=None):
+    if snapshot_inputs is None:
+        snapshot_inputs = assessment_snapshot_inputs(conn, aid)
+    snapshots, content = snapshot_inputs
     roster_fields = ",u.class_id,u.status" if include_roster_state else ""
     return digest({
         "decision_rule_version": VERSION,
@@ -164,10 +175,10 @@ def context_hash(conn, aid, *, include_roster_state=False):
         "participants": [dict(r) for r in conn.execute(f"""select p.student_id,p.status,u.username,u.display_name,u.student_no{roster_fields}
                             from assessment_participants p join users u on u.id=p.student_id
                             where p.assessment_id=? order by p.student_id""",(aid,))],
-        "snapshots": [dict(r) for r in conn.execute("select * from question_version_snapshots where assessment_id=? order by id",(aid,))],
+        "snapshots": snapshots,
         "bindings": [dict(r) for r in conn.execute("""select b.* from snapshot_content_bindings b join
                             question_version_snapshots s on s.id=b.snapshot_id where s.assessment_id=? order by b.snapshot_id""",(aid,))],
-        "content": [snapshot_content(conn,r["id"]) for r in conn.execute("select id from question_version_snapshots where assessment_id=? order by id",(aid,))],
+        "content": [content.get(s["id"]) for s in snapshots],
         "responses": [dict(r) for r in conn.execute("select id,effective_decision_id,outcome,final_answer from student_responses where assessment_id=? order by id",(aid,))],
     })
 
@@ -194,14 +205,19 @@ def set_choice_rate_policy(repo, user, aid, policy, reason):
 
 def snapshot_decision(conn, s, school_id, answer):
     content = snapshot_content(conn, s["id"], school_id)
-    result=decide(loads(s["grading_rule_json"],{}), answer, loads(s["options_json"],{}),
-                  verified=content is None or content["answer_state"] == "verified")
-    result["answer_version"]=digest([s["id"],s["grading_rule_json"],s["options_json"],content])
+    rule, options = loads(s["grading_rule_json"], {}), loads(s["options_json"], {})
+    result = decide(rule, answer, options, verified=content is None or content["answer_state"] == "verified")
+    result["answer_version"] = snapshot_answer_version(s, content)
     return result
 
 
-def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False):
-    a = assessment(repo,user,p["assessment_id"])
+def snapshot_answer_version(snapshot, content):
+    return digest([snapshot["id"], snapshot["grading_rule_json"], snapshot["options_json"], content])
+
+
+def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False, *, a=None, snapshot_inputs=None):
+    if a is None:
+        a = assessment(repo, user, p["assessment_id"])
     if a["grading_status"] == "published":
         raise StateConflict("已发布的首次作答不可覆盖；请使用结果更正")
     source_type = p.get("source_type", "answers")
@@ -242,13 +258,24 @@ def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False):
     students=[dict(r) for r in conn.execute("""select u.* from users u join assessment_participants p
                     on p.student_id=u.id where p.assessment_id=? and p.status='present' and u.school_id=?""",
                     (a["id"],user["school_id"]))]
-    snapshots=[dict(r) for r in conn.execute("select * from question_version_snapshots where assessment_id=?",(a["id"],))]
+    snapshots, contents = snapshot_inputs if snapshot_inputs is not None else assessment_snapshot_inputs(conn, a["id"])
+    metadata = {r["id"]: r for r in conn.execute(
+        """select q.id,q.original_question_number,q.bank_type from questions q
+           where q.id in (select question_id from question_version_snapshots where assessment_id=?)""", (a["id"],))}
+    by_id, by_position, by_paper_number = {}, defaultdict(list), defaultdict(list)
     for item in snapshots:
-        content=snapshot_content(conn,item['id'],user['school_id'])
-        original=conn.execute('select original_question_number from questions where id=?',(item['question_id'],)).fetchone()[0]
-        item['paper_number']=str((content or {}).get('document',{}).get('number') or original or item['position'])
-        child=(content or {}).get('child_label','')
-        if child: item['paper_number'] += str(child)
+        content = contents.get(item["id"])
+        if content is not None and content["school_id"] != user["school_id"]:
+            content = None
+        original = metadata[item["question_id"]]["original_question_number"]
+        paper_number = str((content or {}).get("document", {}).get("number") or original or item["position"])
+        paper_number += str((content or {}).get("child_label") or "")
+        rule, options = loads(item["grading_rule_json"], {}), loads(item["options_json"], {})
+        inputs = item, content, rule, options, snapshot_answer_version(item, content)
+        by_id[item["id"]] = [inputs]
+        by_position[str(item["position"])].append(inputs)
+        by_paper_number[paper_number].append(inputs)
+    assets = {}
     prepared=[]
     seen=set()
     for index,row in enumerate(raw_rows,1):
@@ -266,13 +293,15 @@ def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False):
         if len(matches)!=1:
             raise InvalidRequest("第 %s 条学生身份不唯一或不在纳入名单：%s" % (index,label))
         u=matches[0]
-        ss=[s for s in snapshots if (row.get("snapshot_id") and s["id"]==row["snapshot_id"]) or
-            (not row.get("snapshot_id") and str(s["position"])==str(row.get("number","")))]
-        if not row.get('snapshot_id') and p.get('numbering') == 'paper':
-            ss=[s for s in snapshots if s['paper_number']==str(row.get('number',''))]
-        if len(ss)!=1:
+        if row.get("snapshot_id"):
+            snapshot_id = row["snapshot_id"]
+            ss = by_id.get(snapshot_id, []) if isinstance(snapshot_id, str) else []
+        else:
+            numbers = by_paper_number if p.get("numbering") == "paper" else by_position
+            ss = numbers.get(str(row.get("number", "")), [])
+        if len(ss) != 1:
             raise InvalidRequest("第 %s 条作答序号不存在或不唯一" % index)
-        s=ss[0]
+        s, content, rule, options, answer_version = ss[0]
         key=(u["id"],s["id"])
         if key in seen:
             raise InvalidRequest("第 %s 条学生题号重复" % index)
@@ -295,8 +324,6 @@ def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False):
                 if not math.isfinite(maximum) or maximum <= 0 or score is None or score > maximum: raise ValueError()
         except (TypeError,ValueError):
             raise InvalidRequest('第 %s 条得分/满分无效' % index)
-        content=snapshot_content(conn,s['id'],user['school_id'])
-        rule=loads(s['grading_rule_json'],{})
         confirmed_blank = row.get('answer_blank') is True
         if confirmed_blank and (answer.strip() or score != 0 or maximum is None):
             raise InvalidRequest('明确空白记录需提供空答案、0分和满分')
@@ -310,8 +337,10 @@ def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False):
         score_with_answer=score is not None and maximum is not None and bool(answer.strip())
         if score_only and rule.get('bank_type') not in ('experiment','solution') and kind not in ('experiment','structured','short_answer'):
             # Some imported experimental subquestions retain a fill rule.
-            bank_kind=conn.execute('select bank_type from questions where id=?',(s['question_id'],)).fetchone() if not rule.get('bank_type') or rule.get('bank_type')=='unknown' else [rule['bank_type']]
-            if not bank_kind or bank_kind[0] not in ('experiment','solution'):
+            bank_kind = rule.get("bank_type")
+            if not bank_kind or bank_kind == "unknown":
+                bank_kind = metadata[s["question_id"]]["bank_type"]
+            if bank_kind not in ("experiment", "solution"):
                 raise InvalidRequest('第 %s 条只有实验题和解答题可以仅导入得分' % index)
         if score_with_answer and kind not in ('experiment','solution','structured','short_answer'):
             raise InvalidRequest('第 %s 条仅实验题和解答题可同时导入手写答案与得分' % index)
@@ -321,7 +350,7 @@ def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False):
             raise InvalidRequest("非空答案不可标为空白")
         if not score_only and not answer.strip() and supplied in ("correct","wrong"):
             raise InvalidRequest("空答案不能标为正确或错误；请补录原始答案")
-        decision=snapshot_decision(conn,s,user["school_id"],answer)
+        decision = decide(rule, answer, options, verified=content is None or content["answer_state"] == "verified")
         proposed=decision["outcome"]
         if score_only or score_with_answer:
             proposed = ('correct' if score == maximum else 'wrong') if maximum is not None else 'pending'
@@ -360,14 +389,20 @@ def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False):
             score, maximum = graded["score"], graded["max_score"]
         asset=row.get("source_asset_id")
         if asset:
-            asset_row=conn.execute("select * from exam_assets where id=?",(asset,)).fetchone()
+            if not isinstance(asset, (str, int, float)):
+                raise InvalidRequest("原图标识无效")
+            asset_key = (type(asset), asset)
+            if asset_key not in assets:
+                assets[asset_key] = conn.execute(
+                    "select school_id,student_id,assessment_id from exam_assets where id=?", (asset,)).fetchone()
+            asset_row = assets[asset_key]
             if not asset_row or asset_row["school_id"]!=user["school_id"] or asset_row["student_id"]!=u["id"] or asset_row["assessment_id"]!=a["id"]:
                 raise PermissionDenied("原图必须属于当前学生和测评")
         prepared.append(dict(student_id=u["id"],student_name=u["display_name"],snapshot_id=s["id"],
                              question_id=s["question_id"],number=s["position"],raw_answer=answer,
                              normalized_answer=decision["normalized_answer"],proposed_outcome=proposed,
                              supplied_outcome=supplied,outcome=effective,category=category,method=method,
-                             reason_code=decision["reason_code"],rule_version=VERSION,answer_version=decision["answer_version"],source_asset_id=asset,
+                             reason_code=decision["reason_code"],rule_version=VERSION,answer_version=answer_version,source_asset_id=asset,
                              source_row=row.get("source_row",index),score=score,max_score=maximum,
                              extraction_method=row.get('extraction_method','manual_import'),
                              extraction_confidence=row.get('extraction_confidence'),score_only=score_only,
@@ -400,11 +435,13 @@ def import_answers(repo,user,p,trusted_scan=False, *, grade_choice_points=False,
             if old["status"] in ("saved","published"):
                 conn.rollback()
                 return dict(message="该批次已保存，未重复写入",batch_id=old["id"],already_saved=True)
-        ch=context_hash(conn,a["id"], include_roster_state=grade_choice_points)
+        snapshot_inputs = assessment_snapshot_inputs(conn, a["id"])
+        ch = context_hash(conn, a["id"], include_roster_state=grade_choice_points, snapshot_inputs=snapshot_inputs)
         if expected_context is not None and ch != expected_context:
             raise StateConflict("预览后的考试快照、名单或作答已变更")
         a,source_type,source_name,source_reason,records=_prepare(
-            repo,user,p,trusted_scan=trusted_scan,grade_choice_points=grade_choice_points)
+            repo,user,p,trusted_scan=trusted_scan,grade_choice_points=grade_choice_points,
+            a=a,snapshot_inputs=snapshot_inputs)
         if p.get("confirm") is True:
             if not old or p.get("preview_token")!=old["id"] or old["context_hash"]!=ch:
                 raise StateConflict("预览已失效或尚未预览；请重新核对后保存")

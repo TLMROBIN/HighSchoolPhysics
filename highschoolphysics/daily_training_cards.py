@@ -12,7 +12,6 @@ from . import response_workflow as responses
 from .choice_answers import CHOICE_TYPES
 from .errors import InvalidRequest, StateConflict
 from .ingestion_pipeline import atomic_json, digest_file
-from .question_content import snapshot_contents_bulk
 from .repository import loads
 from .response_scans import _pages
 
@@ -71,14 +70,13 @@ def render_cards(folder, sources, directory, issues):
     return pages
 
 
-def snapshot_units(conn, aid, school_id):
-    rows = [dict(row) for row in conn.execute(
-        """select s.*,q.original_question_number from question_version_snapshots s
-           join questions q on q.id=s.question_id where s.assessment_id=? order by s.position""", (aid,))]
-    content = snapshot_contents_bulk(conn, [row["id"] for row in rows], school_id)
+def snapshot_units(snapshot_inputs, school_id):
+    rows, content = snapshot_inputs
     units = []
-    for row in rows:
+    for row in sorted(rows, key=lambda row: row["position"]):
         binding = content.get(row["id"])
+        if binding and binding["school_id"] != school_id:
+            binding = None
         if not binding or binding["answer_state"] != "verified":
             continue
         doc = binding["document"]
@@ -155,11 +153,10 @@ def _participants(conn, aid, school, class_ids):
         if row["class_id"] in class_ids]
 
 
-def build_records(batch, aid, sources, directory, receipt, issues):
+def build_records(batch, aid, sources, directory, receipt, issues, *, units):
     from PIL import Image
 
     conn, actor = batch.conn, batch.actor
-    units = snapshot_units(conn, aid, actor["school_id"])
     if not units:
         raise StateConflict("没有可批改的已核验考试快照")
     roster = _participants(conn, aid, actor["school_id"], batch.scope)
