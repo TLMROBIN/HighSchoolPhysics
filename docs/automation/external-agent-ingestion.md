@@ -79,3 +79,18 @@
 Agent 对照原卷、答案页、转换底稿和当前候选单独提交内容抽查，项目校验页码、预览与原件哈希、当前题文版本、抽查范围和必填检查项。标签抽查复核实际准备采纳的启用标签与设问的关联。发现明确矛盾时保留具体观察供修正。
 
 MinerU API 只提供文件解析底稿，受现有独立配置控制。后续识别核对、视觉、纠错、内容和标签抽查沿用 Agent 回执。正式题库标签生成可在入库成功后从题库入口另行授权。
+
+## 已转换单卷的离线答案预览
+
+在已迁移的本地 SQLite 副本及配套文档存储上，先经整卷确认，再用已有的试卷任务和答案任务预览原题号匹配。默认查找数据库旁的 `documents/`，也可用 `HSP_DOCUMENT_ROOT` 指定副本文档目录。
+
+```bash
+python3 -m highschoolphysics.answer_preview \
+  --db /path/to/local/school.sqlite3 --actor teacher-id \
+  --paper-task paper-task-id --answer-task answer-task-id \
+  --work /path/to/private/paper-preview --timeout-seconds 120
+```
+
+每对试卷和答案复用同一个独立的 `0700` 工作目录。并发调用会返回 `runner_already_active`。查看 `status.json` 的 `state` 与耗时。超时退出码为 2，子进程退出后才释放锁，该卷保留待复核。可以增大时限后复跑，也可以先继续其他卷。只有当本次状态为 `complete` 且指纹与 `answer-preview.json` 一致时才使用其中的建议。此前成功的结果可能留在目录中。复跑重新核验教师权限、整卷确认、转换内容、候选版本与发布状态，并在输入和程序指纹一致时复用成功结果。
+
+操作只读本地库和已有转换文件，输出候选、问题码与证据定位。更正和保存仍使用正式确认入口及复核版本。Web 预览继续展示题面、解析和图片。

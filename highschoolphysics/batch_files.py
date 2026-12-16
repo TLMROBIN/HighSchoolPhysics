@@ -60,4 +60,4 @@ def locked(directory):
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise Halt('runner_already_active') from exc
-        yield
+        yield stream

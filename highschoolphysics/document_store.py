@@ -83,10 +83,11 @@ def _validate_docx_container(path):
 
 
 class DocumentStore:
-    def __init__(self, root=None):
+    def __init__(self, root=None, *, create=True):
         selected = root or os.environ.get("HSP_DOCUMENT_ROOT")
         self.root = Path(selected or "data/documents").expanduser().resolve()
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if create:
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def _path(self, *parts):
         candidate = self.root.joinpath(*parts).resolve()
