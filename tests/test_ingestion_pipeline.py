@@ -222,6 +222,20 @@ class PipelineTests(unittest.TestCase):
                 p.repo.generate_llm_candidates(self.actor,question_id)
         p.conn.rollback()
 
+    def test_attach_historical_receipt_skips_grouping_and_rendering(self):
+        self.advance("attach_answers")
+        pipeline = workflow.Pipeline(self.run)
+        self.addCleanup(pipeline.close)
+        with patch("highschoolphysics.question_rendering.render_question", side_effect=AssertionError("rendered")):
+            pipeline.tick()
+        actions = pipeline.state["actions"]
+        self.assertEqual(2, len(actions["attach_answers"]["payload"]["mappings"]))
+        with patch.object(workflow.ingestion, "_answer_groups", side_effect=AssertionError("regrouped")):
+            result = workflow.ingestion.attach_answers(
+                pipeline.conn, pipeline.actor, pipeline.state["paper_task"], actions["attach_answers"]["payload"], self.db)
+        self.assertEqual(2, len(result["attached"]))
+
+
     def test_end_to_end_and_restart_every_step(self):
         self.advance('complete')
         p = workflow.Pipeline(self.run)

@@ -726,8 +726,11 @@ def _paper_asset_ids(conn, school_id, original_paper_id, created_by=None):
 
 
 def _answer_groups(conn, actor, answer_task_id, db_path=None, document_root=None):
-    from .question_splitter import _question_starts, split_document_ir
+    keys = _answer_group_keys(conn, actor, answer_task_id)
+    return _split_answer_groups(answer_task_id, *_answer_group_inputs(_store_for_db(db_path, document_root), keys))
 
+
+def _answer_group_keys(conn, actor, answer_task_id):
     answer_task = _task_for_actor(conn, actor, answer_task_id)
     if answer_task["status"] not in ("parsed", "partially_parsed") or not answer_task["conversion_id"]:
         raise IngestionError("answer_task_not_ready", "答案文件尚未转换完成", 409)
@@ -743,22 +746,37 @@ def _answer_groups(conn, actor, answer_task_id, db_path=None, document_root=None
     ).fetchone()
     if conversion is None:
         raise IngestionError("answer_conversion_unavailable", "答案文件转换结果不可用", 424)
+    return conversion["layout_key"], file_row["storage_key"]
+
+
+def _answer_group_inputs(store, keys):
+    layout_key, source_key = keys
     try:
-        layout = json.loads(
-            _store_for_db(db_path, document_root).read(
-                conversion["layout_key"], max_bytes=100 * 1024 * 1024
-            ).decode("utf-8")
-        )
-    except (DocumentStoreError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = store.read(layout_key, max_bytes=100 * 1024 * 1024)
+    except DocumentStoreError as exc:
         raise IngestionError("answer_conversion_unavailable", "答案文件转换结果无法读取", 424) from exc
-    if file_row["storage_key"].lower().endswith(".docx"):
+    source = None
+    if source_key.lower().endswith(".docx"):
+        try:
+            source = store.read(source_key, max_bytes=50 * 1024 * 1024)
+        except (DocumentStoreError, ValueError, OSError, KeyError):
+            pass
+    return raw, source
+
+
+def _split_answer_groups(answer_task_id, raw, source):
+    from .question_splitter import _question_starts, split_document_ir
+
+    try:
+        layout = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise IngestionError("answer_conversion_unavailable", "答案文件转换结果无法读取", 424) from exc
+    if source is not None:
         from .document_adapters.docx_native import restore_cached_docx_scripts
         try:
-            source = _store_for_db(db_path, document_root).read(file_row["storage_key"], max_bytes=50 * 1024 * 1024)
             layout = restore_cached_docx_scripts(layout, source)
         except (DocumentStoreError, ValueError, OSError, KeyError):
-            # Missing legacy source should not make an otherwise readable answer
-            # conversion unusable; teachers can still edit its Markdown.
+            # Legacy conversions remain usable when source scripts cannot be restored.
             pass
     blocks = layout.get("blocks") if isinstance(layout, dict) else None
     if not isinstance(blocks, list):
@@ -948,8 +966,7 @@ def _select_answer_candidate(entries, document):
     return matched[0] if len(matched) == 1 else None
 
 
-def attach_answers(conn, actor, paper_task_id, payload, db_path=None, document_root=None, base_path=""):
-    """Preview exact question-number matches, then attach selected answers for review."""
+def _answer_attachment_tasks(conn, actor, paper_task_id, answer_task_id):
     _require_teacher(actor)
     paper_task = _task_for_actor(conn, actor, paper_task_id)
     if paper_task["status"] not in ("parsed", "partially_parsed"):
@@ -960,7 +977,6 @@ def attach_answers(conn, actor, paper_task_id, payload, db_path=None, document_r
     ).fetchone()
     if paper_file is None or paper_file["role"] != "paper":
         raise IngestionError("invalid_paper_task", "答案必须关联到原试卷任务", 422)
-    answer_task_id = payload.get("answer_task_id")
     if not isinstance(answer_task_id, str) or not answer_task_id:
         raise IngestionError("answer_task_required", "请选择答案文件任务", 400)
     answer_task = _task_for_actor(conn, actor, answer_task_id)
@@ -968,9 +984,11 @@ def attach_answers(conn, actor, paper_task_id, payload, db_path=None, document_r
         raise ResourceNotFound("答案文件与当前原卷不匹配")
     if not _paper_review_confirmed(conn, actor, paper_task_id):
         raise IngestionError("paper_review_required", "请先确认整卷题目无误，再核对答案解析", 409)
-    from .question_rendering import render_question, render_markdown
-    groups = _answer_groups(conn, actor, answer_task_id, db_path, document_root)
-    items = conn.execute(
+    return paper_task, answer_task
+
+
+def _answer_attachment_items(conn, actor, paper_task_id):
+    return conn.execute(
         """select item.id,item.question_number,item.document_json,item.review_revision,item.disposition,
                   publication.revision_id as published_revision_id
            from parsed_question_items item
@@ -979,17 +997,20 @@ def attach_answers(conn, actor, paper_task_id, payload, db_path=None, document_r
            order by item.item_index,item.id""",
         (paper_task_id, actor["school_id"]),
     ).fetchall()
+
+
+def _answer_attachment_matches(items, groups, paper_task_id, answer_task_id, base_path="", *, include_html=False):
     by_number = {}
     for item in items:
         document = loads(item["document_json"], {})
         number = str(document.get("number") or item["question_number"] or "").strip()
-        by_number.setdefault(number, []).append(item)
+        by_number.setdefault(number, []).append((item, document))
     proposals = []
     issues = []
     for number, answer_entries in sorted(groups.items(), key=lambda pair: int(pair[0])):
         targets = by_number.get(number, [])
         if len(targets) == 1 and len(answer_entries) != 1:
-            selected = _select_answer_candidate(answer_entries, loads(targets[0]["document_json"], {}))
+            selected = _select_answer_candidate(answer_entries, targets[0][1])
             if selected is not None:
                 answer_entries = [selected]
         if len(answer_entries) != 1:
@@ -998,8 +1019,7 @@ def attach_answers(conn, actor, paper_task_id, payload, db_path=None, document_r
         if len(targets) != 1:
             issues.append({"answer_number": number, "code": "question_match_not_unique", "count": len(targets)})
             continue
-        target = targets[0]
-        document = loads(target["document_json"], {})
+        target, document = targets[0]
         if target["published_revision_id"]:
             issues.append({"answer_number": number, "item_id": target["id"], "code": "published_question_immutable"})
             continue
@@ -1007,114 +1027,136 @@ def attach_answers(conn, actor, paper_task_id, payload, db_path=None, document_r
             issues.append({"answer_number": number, "item_id": target["id"], "code": "existing_answer_preserved"})
             continue
         entry = answer_entries[0]
-        proposals.append({
+        proposal = {
             "item_id": target["id"],
             "question_number": number,
             "answer_number": number,
             "expected_revision": target["review_revision"],
             "answer_markdown": entry["markdown"],
-            "question_html": render_question(document, asset_url=lambda aid: "%s/api/documents/assets/%s?task_id=%s" % (base_path.rstrip("/"), aid, paper_task_id)),
-            "answer_html": render_markdown(entry["markdown"], asset_url=lambda aid: "%s/api/documents/assets/%s?task_id=%s" % (base_path.rstrip("/"), aid, answer_task_id)),
             "source_spans": entry["source_spans"],
             "asset_refs": entry["asset_refs"],
-        })
-    preview = {"paper_task_id": paper_task_id, "answer_task_id": answer_task_id, "matches": proposals, "issues": issues}
+        }
+        if include_html:
+            from .question_rendering import render_question, render_markdown
+
+            proposal.update({
+                "question_html": render_question(document, asset_url=lambda aid: "%s/api/documents/assets/%s?task_id=%s" % (base_path.rstrip("/"), aid, paper_task_id)),
+                "answer_html": render_markdown(entry["markdown"], asset_url=lambda aid: "%s/api/documents/assets/%s?task_id=%s" % (base_path.rstrip("/"), aid, answer_task_id)),
+            })
+        proposals.append(proposal)
+    return proposals, issues
+
+
+def attach_answers(conn, actor, paper_task_id, payload, db_path=None, document_root=None, base_path="", *, include_html=True):
+    """Preview exact question-number matches, then attach selected answers for review."""
+    answer_task_id = payload.get("answer_task_id")
+    paper_task, _ = _answer_attachment_tasks(conn, actor, paper_task_id, answer_task_id)
     mappings = payload.get("mappings")
-    if mappings is None:
-        return {"preview": True, **preview}
-    if not isinstance(mappings, list) or not mappings:
-        raise IngestionError("empty_answer_mapping", "至少选择一条待核验的答案匹配", 422)
-    request_key = _validate_request_key(payload.get("request_key"))
-    clean_mappings = []
-    proposal_by_item = {entry["item_id"]: entry for entry in proposals}
-    seen = set()
-    for mapping in mappings:
-        if not isinstance(mapping, dict) or not isinstance(mapping.get("item_id"), str) or not isinstance(mapping.get("answer_number"), str) or not isinstance(mapping.get("expected_revision"), int) or isinstance(mapping.get("expected_revision"), bool):
-            raise IngestionError("invalid_answer_mapping", "答案匹配需要候选、题号和复核版本", 422)
-        if mapping["item_id"] in seen:
-            raise IngestionError("invalid_answer_mapping", "同一题目不能重复关联答案", 422)
-        clean = {"item_id": mapping["item_id"], "answer_number": mapping["answer_number"], "expected_revision": mapping["expected_revision"]}
-        if "answer_markdown" in mapping:
-            if not isinstance(mapping["answer_markdown"], str) or not mapping["answer_markdown"].strip() or len(mapping["answer_markdown"]) > 100000:
-                raise IngestionError("invalid_answer_content", "答案与解析内容不能为空或过长", 422)
-            clean["answer_markdown"] = mapping["answer_markdown"]
-        clean_mappings.append(clean)
-        seen.add(mapping["item_id"])
-    request_hash = hashlib.sha256(canonical_json({"paper_task_id": paper_task_id, "answer_task_id": answer_task_id, "mappings": clean_mappings}).encode()).hexdigest()
-    cached = _operation_result(conn, actor, "attach_answers", request_key, request_hash)
-    if cached is not None:
-        return cached
-    for mapping in clean_mappings:
-        proposal = proposal_by_item.get(mapping["item_id"])
-        if proposal is None or proposal["answer_number"] != mapping["answer_number"] or proposal["expected_revision"] != mapping["expected_revision"]:
-            raise IngestionError("answer_mapping_changed", "所选映射与当前预览不一致，请重新预览", 409)
-    conn.execute("begin immediate")
-    cached = _operation_result(conn, actor, "attach_answers", request_key, request_hash)
-    if cached is not None:
-        conn.rollback()
-        return cached
-    applied = []
-    known_assets = _paper_asset_ids(conn, actor["school_id"], paper_task["original_paper_id"], paper_task["created_by"])
-    for mapping in clean_mappings:
-        proposal = proposal_by_item[mapping["item_id"]]
-        row = conn.execute(
-            "select document_json,review_revision,conversion_id from parsed_question_items where id=? and parse_task_id=? and school_id=? and disposition='active'",
-            (mapping["item_id"], paper_task_id, actor["school_id"]),
-        ).fetchone()
-        if row is None or row["review_revision"] != mapping["expected_revision"]:
-            conn.rollback()
-            raise IngestionError("revision_conflict", "题目在答案匹配期间发生变化，请重新预览", 409)
-        publication = conn.execute("select 1 from import_item_publications where parsed_item_id=?", (mapping["item_id"],)).fetchone()
-        document = loads(row["document_json"], {})
-        if publication or document.get("answer_state") != "missing" or document.get("answer_md"):
-            conn.rollback()
-            raise StateConflict("已有答案或已入库题目不能由附件覆盖")
-        for asset_id in proposal["asset_refs"]:
-            if asset_id not in known_assets:
-                conn.rollback()
-                raise IngestionError("answer_asset_unavailable", "答案资源不属于当前原卷", 422)
-        document["answer_md"] = mapping.get("answer_markdown", proposal["answer_markdown"])
-        document["answer_state"] = "needs_review"
-        child_answer_sections = _split_child_answer_markdown(document["answer_md"])
-        if document.get("children"):
-            for child in document["children"]:
-                part_label = _normalize_part_label(child.get("label"))
-                answer_part = child_answer_sections.get(part_label)
-                if answer_part:
-                    child["answer_md"] = answer_part
-                    child["answer_state"] = "needs_review"
-                    child["source_spans"] = list(child.get("source_spans", [])) + proposal["source_spans"]
-            if not child_answer_sections and len(document["children"]) == 1:
-                document["children"][0]["answer_md"] = document["answer_md"]
-                document["children"][0]["answer_state"] = "needs_review"
-                document["children"][0]["source_spans"] = list(document["children"][0].get("source_spans", [])) + proposal["source_spans"]
-        document["asset_refs"] = sorted(set(document.get("asset_refs", [])) | set(proposal["asset_refs"]))
-        document["source_spans"] = list(document.get("source_spans", [])) + proposal["source_spans"]
-        answer_issue = {"code": "attached_answer_requires_review", "severity": "review", "field": "answer_md", "message": "独立答案文件已匹配；请对照原文件核验答案与解析"}
-        issues = list(document.get("issues", []))
-        if answer_issue not in issues:
-            issues.append(answer_issue)
-        document["issues"] = issues
-        try:
-            document = validate_question_document(document, known_asset_ids=known_assets)
-        except Exception as exc:
-            conn.rollback()
-            raise IngestionError("invalid_answer_content", "附件答案无法合并到可编辑题目内容", 422) from exc
-        answer_json = json.dumps({"markdown": document["answer_md"], "state": document["answer_state"], "grading_rule": document.get("grading_rule")}, ensure_ascii=False)
-        conn.execute(
-            """update parsed_question_items set document_json=?,answer_json=?,issues_json=?,review_revision=review_revision+1,
-                      review_status='needs_review',updated_by=?,updated_at=? where id=? and review_revision=?""",
-            (json.dumps(document, ensure_ascii=False, sort_keys=True), answer_json, json.dumps(issues, ensure_ascii=False, sort_keys=True), actor["id"], _now(), mapping["item_id"], mapping["expected_revision"]),
-        )
-        applied.append({"item_id": mapping["item_id"], "question_number": mapping["answer_number"], "review_revision": mapping["expected_revision"] + 1, "answer_state": "needs_review"})
-    result = {"paper_task_id": paper_task_id, "answer_task_id": answer_task_id, "attached": applied, "issues": issues}
-    conn.execute(
-        "insert into content_operation_keys(school_id,actor_id,operation,request_key,request_hash,result_json) values(?,?,?,?,?,?)",
-        (actor["school_id"], actor["id"], "attach_answers", request_key, request_hash, json.dumps(result, ensure_ascii=False)),
+    if mappings is not None:
+        if not isinstance(mappings, list) or not mappings:
+            raise IngestionError("empty_answer_mapping", "至少选择一条待核验的答案匹配", 422)
+        request_key = _validate_request_key(payload.get("request_key"))
+        clean_mappings = []
+        seen = set()
+        for mapping in mappings:
+            if not isinstance(mapping, dict) or not isinstance(mapping.get("item_id"), str) or not isinstance(mapping.get("answer_number"), str) or not isinstance(mapping.get("expected_revision"), int) or isinstance(mapping.get("expected_revision"), bool):
+                raise IngestionError("invalid_answer_mapping", "答案匹配需要候选、题号和复核版本", 422)
+            if mapping["item_id"] in seen:
+                raise IngestionError("invalid_answer_mapping", "同一题目不能重复关联答案", 422)
+            clean = {"item_id": mapping["item_id"], "answer_number": mapping["answer_number"], "expected_revision": mapping["expected_revision"]}
+            if "answer_markdown" in mapping:
+                if not isinstance(mapping["answer_markdown"], str) or not mapping["answer_markdown"].strip() or len(mapping["answer_markdown"]) > 100000:
+                    raise IngestionError("invalid_answer_content", "答案与解析内容不能为空或过长", 422)
+                clean["answer_markdown"] = mapping["answer_markdown"]
+            clean_mappings.append(clean)
+            seen.add(mapping["item_id"])
+        request_hash = hashlib.sha256(canonical_json({"paper_task_id": paper_task_id, "answer_task_id": answer_task_id, "mappings": clean_mappings}).encode()).hexdigest()
+        cached = _operation_result(conn, actor, "attach_answers", request_key, request_hash)
+        if cached is not None:
+            _answer_group_keys(conn, actor, answer_task_id)
+            return cached
+    groups = _answer_groups(conn, actor, answer_task_id, db_path, document_root)
+    items = _answer_attachment_items(conn, actor, paper_task_id)
+    proposals, issues = _answer_attachment_matches(
+        items, groups, paper_task_id, answer_task_id, base_path,
+        include_html=include_html and mappings is None,
     )
-    _audit(conn, actor, "document_answers_attached", "document_parse_task", paper_task_id, {"answer_task_id": answer_task_id, "item_ids": [entry["item_id"] for entry in applied], "count": len(applied)})
-    conn.commit()
-    return result
+    if mappings is None:
+        return {"preview": True, "paper_task_id": paper_task_id, "answer_task_id": answer_task_id,
+                "matches": proposals, "issues": issues}
+
+    conn.execute("begin immediate")
+    try:
+        cached = _operation_result(conn, actor, "attach_answers", request_key, request_hash)
+        if cached is not None:
+            conn.rollback()
+            return cached
+        proposal_by_item = {entry["item_id"]: entry for entry in proposals}
+        for mapping in clean_mappings:
+            proposal = proposal_by_item.get(mapping["item_id"])
+            if proposal is None or proposal["answer_number"] != mapping["answer_number"] or proposal["expected_revision"] != mapping["expected_revision"]:
+                raise IngestionError("answer_mapping_changed", "所选映射与当前预览不一致，请重新预览", 409)
+        applied = []
+        known_assets = _paper_asset_ids(conn, actor["school_id"], paper_task["original_paper_id"], paper_task["created_by"])
+        for mapping in clean_mappings:
+            proposal = proposal_by_item[mapping["item_id"]]
+            row = conn.execute(
+                "select document_json,review_revision,conversion_id from parsed_question_items where id=? and parse_task_id=? and school_id=? and disposition='active'",
+                (mapping["item_id"], paper_task_id, actor["school_id"]),
+            ).fetchone()
+            if row is None or row["review_revision"] != mapping["expected_revision"]:
+                raise IngestionError("revision_conflict", "题目在答案匹配期间发生变化，请重新预览", 409)
+            publication = conn.execute("select 1 from import_item_publications where parsed_item_id=?", (mapping["item_id"],)).fetchone()
+            document = loads(row["document_json"], {})
+            if publication or document.get("answer_state") != "missing" or document.get("answer_md"):
+                raise StateConflict("已有答案或已入库题目不能由附件覆盖")
+            for asset_id in proposal["asset_refs"]:
+                if asset_id not in known_assets:
+                    raise IngestionError("answer_asset_unavailable", "答案资源不属于当前原卷", 422)
+            document["answer_md"] = mapping.get("answer_markdown", proposal["answer_markdown"])
+            document["answer_state"] = "needs_review"
+            child_answer_sections = _split_child_answer_markdown(document["answer_md"])
+            if document.get("children"):
+                for child in document["children"]:
+                    part_label = _normalize_part_label(child.get("label"))
+                    answer_part = child_answer_sections.get(part_label)
+                    if answer_part:
+                        child["answer_md"] = answer_part
+                        child["answer_state"] = "needs_review"
+                        child["source_spans"] = list(child.get("source_spans", [])) + proposal["source_spans"]
+                if not child_answer_sections and len(document["children"]) == 1:
+                    document["children"][0]["answer_md"] = document["answer_md"]
+                    document["children"][0]["answer_state"] = "needs_review"
+                    document["children"][0]["source_spans"] = list(document["children"][0].get("source_spans", [])) + proposal["source_spans"]
+            document["asset_refs"] = sorted(set(document.get("asset_refs", [])) | set(proposal["asset_refs"]))
+            document["source_spans"] = list(document.get("source_spans", [])) + proposal["source_spans"]
+            answer_issue = {"code": "attached_answer_requires_review", "severity": "review", "field": "answer_md", "message": "独立答案文件已匹配；请对照原文件核验答案与解析"}
+            issues = list(document.get("issues", []))
+            if answer_issue not in issues:
+                issues.append(answer_issue)
+            document["issues"] = issues
+            try:
+                document = validate_question_document(document, known_asset_ids=known_assets)
+            except Exception as exc:
+                raise IngestionError("invalid_answer_content", "附件答案无法合并到可编辑题目内容", 422) from exc
+            answer_json = json.dumps({"markdown": document["answer_md"], "state": document["answer_state"], "grading_rule": document.get("grading_rule")}, ensure_ascii=False)
+            conn.execute(
+                """update parsed_question_items set document_json=?,answer_json=?,issues_json=?,review_revision=review_revision+1,
+                          review_status='needs_review',updated_by=?,updated_at=? where id=? and review_revision=?""",
+                (json.dumps(document, ensure_ascii=False, sort_keys=True), answer_json, json.dumps(issues, ensure_ascii=False, sort_keys=True), actor["id"], _now(), mapping["item_id"], mapping["expected_revision"]),
+            )
+            applied.append({"item_id": mapping["item_id"], "question_number": mapping["answer_number"], "review_revision": mapping["expected_revision"] + 1, "answer_state": "needs_review"})
+        result = {"paper_task_id": paper_task_id, "answer_task_id": answer_task_id, "attached": applied, "issues": issues}
+        conn.execute(
+            "insert into content_operation_keys(school_id,actor_id,operation,request_key,request_hash,result_json) values(?,?,?,?,?,?)",
+            (actor["school_id"], actor["id"], "attach_answers", request_key, request_hash, json.dumps(result, ensure_ascii=False)),
+        )
+        _audit(conn, actor, "document_answers_attached", "document_parse_task", paper_task_id, {"answer_task_id": answer_task_id, "item_ids": [entry["item_id"] for entry in applied], "count": len(applied)})
+        conn.commit()
+        return result
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def get_task_items(conn, actor, task_id, cursor=0, limit=50):
