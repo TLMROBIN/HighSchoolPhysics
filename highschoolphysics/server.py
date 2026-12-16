@@ -1,4 +1,5 @@
 import argparse
+from contextlib import closing
 import getpass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +12,8 @@ import html
 import os
 import secrets
 import sqlite3
+import subprocess
+from time import perf_counter
 from http.cookies import SimpleCookie
 
 from .question_difficulty import badge
@@ -64,13 +67,17 @@ DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
 
 
-def ensure_database(path, demo_mode=False):
+def ensure_database(path, demo_mode=False, *, milestone=None):
     conn = connect(path)
     try:
+        if milestone:
+            milestone("database_open")
         initialize_database(conn)
         if demo_mode:
             seed_demo_data(conn)
         learning.migrate(conn)
+        if milestone:
+            milestone("database_initialized")
     finally:
         conn.close()
 
@@ -3097,6 +3104,7 @@ def render_admin_app(user, dashboard, *, deferred=False):
 class PhysicsHandler(BaseHTTPRequestHandler):
     db_path = DEFAULT_DB_PATH
     demo_mode = False
+    release_revision = ""
 
     def log_message(self, format, *args):
         return
@@ -3127,6 +3135,17 @@ class PhysicsHandler(BaseHTTPRequestHandler):
     def _do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        if path == "/readyz":
+            try:
+                # Do not initialize, migrate or create a missing database in a probe.
+                db_uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(db_uri, uri=True, timeout=0.25)) as readonly:
+                    readonly.execute("select 1 from users limit 1").fetchone()
+            except sqlite3.Error:
+                self._send_json({"status": "starting"}, HTTPStatus.SERVICE_UNAVAILABLE, no_store=True)
+            else:
+                self._send_json({"status": "ready", "revision": self.release_revision}, no_store=True)
+            return
         if path.startswith("/assets/"):
             self._serve_asset(path)
             return
@@ -5308,10 +5327,26 @@ def run(
     db_path=DEFAULT_DB_PATH,
     demo_mode=False,
 ):
-    ensure_database(db_path, demo_mode=demo_mode)
+    last = perf_counter()
+
+    def milestone(stage):
+        nonlocal last
+        now = perf_counter()
+        print(f"startup stage={stage} elapsed_ms={(now - last) * 1000:.1f}", flush=True)
+        last = now
+
+    ensure_database(db_path, demo_mode=demo_mode, milestone=milestone)
+    try:
+        PhysicsHandler.release_revision = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+            check=True, capture_output=True, timeout=1, text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        PhysicsHandler.release_revision = ""
     PhysicsHandler.db_path = db_path
     PhysicsHandler.demo_mode = demo_mode
     server = ThreadingHTTPServer((host, port), PhysicsHandler)
+    milestone("socket_bound")
     print("HighSchoolPhysics running at http://%s:%s" % (host, port), flush=True)
     try:
         server.serve_forever()
