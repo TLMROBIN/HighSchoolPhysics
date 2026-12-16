@@ -23,7 +23,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 
-from . import document_ingestion as ingestion, question_bank
+from . import document_ingestion as ingestion, question_bank, verified_paper
 from .batch_files import Halt, atomic_json, digest_file, locked
 from .db import connect
 from .document_models import canonical_sha256, validate_question_document, ASSET_URI_RE
@@ -1265,7 +1265,7 @@ class Pipeline:
             raise Halt('visual_review_required: '+item['id'])
         raise WaitingAgent([item['id']])
 
-    def accepted_agent_visual_receipt(self, item):
+    def accepted_agent_visual_receipt(self, item, *, previews=None):
         """Return already-accepted source-bound human evidence for this exact candidate."""
         item_id = item['id']
         paper_correction = self.state.get('agent_visual_paper_corrections', {}).get(item_id)
@@ -1332,8 +1332,9 @@ class Pipeline:
 
         # Recheck preview fingerprints against the stored source PDFs before using the
         # saved visual review as watchdog context.
+        previews = self.preview_bindings() if previews is None else previews
         for role, receipt in (('paper', paper), ('answers', answers)):
-            if receipt.get('preview_sha256') != self.preview_binding(role)['preview_sha256']:
+            if receipt.get('preview_sha256') != previews[role]['preview_sha256']:
                 return None
 
         return {
@@ -1675,6 +1676,8 @@ class Pipeline:
 
     def advance(self):
         self.check_stop()
+        if self.state.get('verified_publication') and verified_paper.reconcile(self):
+            return verified_paper.TERMINAL_STAGE
         stage = self.state['stage']
         self.state['heartbeat_at'] = time.time()
         self.save()
@@ -1726,7 +1729,12 @@ class Pipeline:
                 self.require_agent_audits('watchdog_content')
             # Do not use reviewed=True: it would auto-resolve every remaining warning.
             payload = {'request_key': self.key(stage), 'items': [{'id': i['id'], 'expected_revision': i['review_revision']} for i in items]}
-            self.state['publication'] = self.operation(stage, payload, lambda p: ingestion.confirm_candidates(self.conn, self.actor, self.state['paper_task'], p))
+            if self.state.get('verified_publication'):
+                result = self.operation(stage, payload, lambda p: verified_paper.publish(self, p))
+                verified_paper.verify_result(self, result)
+            else:
+                result = self.operation(stage, payload, lambda p: ingestion.confirm_candidates(self.conn, self.actor, self.state['paper_task'], p))
+            self.state['publication'] = result
         elif stage == 'generate_tags':
             proposals = self.state.setdefault('tag_proposals', {})
             waiting = [item['id'] for item in self.items()
@@ -1828,23 +1836,29 @@ def monitor(directory, stale_seconds=600):
     waiting = state.get('waiting_agent') or {}
     awaiting_receipts = (state['stage'] in {'review_paper','review_answers','watchdog_content','generate_tags','watchdog_tags'}
                          and waiting.get('stage') == state['stage'] and waiting.get('item_ids'))
-    if state['stage'] != 'complete' and not awaiting_receipts and time.time()-state['updated_at'] > stale_seconds:
+    if state['stage'] not in ('complete', verified_paper.TERMINAL_STAGE) and not awaiting_receipts and time.time()-state['updated_at'] > stale_seconds:
         reason = 'runner_stale'
     for role, info in state['paper']['files'].items():
         if not Path(info['path']).is_file() or digest_file(info['path']) != info['sha256']:
             reason = 'source_file_changed:'+role
-    if state['stage'] not in STAGES:
+    stage = state['stage']
+    if stage not in STAGES and stage != verified_paper.TERMINAL_STAGE:
         reason = 'unknown_stage'
-    if state['stage'] in ('generate_tags','watchdog_tags','adopt_tags','verify','complete'):
+    if stage in ('generate_tags','watchdog_tags','adopt_tags','verify','complete') or state.get('verified_publication'):
         conn = sqlite3.connect('file:'+str(Path(state['db']).resolve())+'?mode=ro', uri=True)
         try:
-            for item_id, fingerprint in state.get('reviewed_answers', {}).items():
+            conn.execute('begin')
+            stage = verified_paper.effective_stage(conn, state)
+            published = stage in ('generate_tags','watchdog_tags','adopt_tags','verify','complete')
+            if stage == verified_paper.TERMINAL_STAGE and reason == 'runner_stale':
+                reason = None
+            for item_id, fingerprint in (state.get('reviewed_answers', {}).items() if published else ()):
                 rows = conn.execute("""select r.document_json from question_content_groups g
                     join question_content_revisions r on r.id=g.current_revision_id
                     where g.source_item_id=? and g.school_id=?""", (item_id, state['school_id'])).fetchall()
                 if len(rows) != 1 or canonical_sha256(json.loads(rows[0][0])) != fingerprint:
                     reason = 'published_content_drift:'+item_id
-            if state['stage'] == 'complete':
+            if stage == 'complete':
                 for qid, proposal in state.get('tag_proposals', {}).items():
                     rows = conn.execute('select tag_type,tag_id from question_tags where question_id=? and enabled=1', (qid,)).fetchall()
                     if any(sorted(t[1] for t in rows if t[0] == family) != sorted(proposal[family]) for family in ('knowledge','ability','literacy')):
@@ -1856,7 +1870,7 @@ def monitor(directory, stale_seconds=600):
     stopped = (directory/'STOP.json').exists()
     if stopped:
         reason = json.loads((directory/'STOP.json').read_text()).get('reason')
-    return {'stage': state['stage'], 'stopped': stopped, 'reason': reason}
+    return {'stage': stage, 'stopped': stopped, 'reason': reason}
 
 
 def main(argv=None):
@@ -1905,6 +1919,8 @@ def main(argv=None):
             pipeline = Pipeline(args.run)
             try:
                 if args.command == 'resume':
+                    if verified_paper.effective_stage(pipeline.conn, pipeline.state) == verified_paper.TERMINAL_STAGE:
+                        raise Halt('rolled_back_run_is_final')
                     if len(args.reason.strip()) < 8:
                         raise Halt('resume_reason_required')
                     stop_path = Path(args.run)/'STOP.json'
@@ -1997,7 +2013,7 @@ def main(argv=None):
                     stage = pipeline.tick()
                     waiting = pipeline.state.get('waiting_agent')
                     print(json.dumps({'stage': stage, 'waiting_agent': waiting}), flush=True)
-                    if stage == 'complete' or waiting:
+                    if stage in ('complete', verified_paper.TERMINAL_STAGE) or waiting:
                         break
                     time.sleep(max(0, min(args.interval, 30)))
             except Exception as exc:

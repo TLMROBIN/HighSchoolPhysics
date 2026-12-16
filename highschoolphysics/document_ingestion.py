@@ -1275,7 +1275,19 @@ def _operation_result(conn, actor, operation, request_key, request_hash):
         return None
     if row["request_hash"] != request_hash:
         raise IngestionError("idempotency_conflict", "The request_key was already used for different content", 409)
-    return loads(row["result_json"], {})
+    result = loads(row["result_json"], {})
+    if operation == "confirm_candidates" and result.get("rolled_back") is True:
+        raise IngestionError("publication_rolled_back", "该入库请求已撤销，请保留审计记录并重新核对", 409)
+    return result
+
+
+def _save_candidate_request_hash(item_id, payload):
+    fields = {
+        "item_id": item_id, "expected_revision": payload.get("expected_revision"),
+        "document": payload.get("document"), "resolved_issue_ids": payload.get("resolved_issue_ids", []),
+        "resolution_note": payload.get("resolution_note", ""),
+    }
+    return hashlib.sha256(canonical_json(fields).encode("utf-8")).hexdigest()
 
 
 def save_candidate(conn, actor, item_id, payload):
@@ -1284,7 +1296,7 @@ def save_candidate(conn, actor, item_id, payload):
     expected_revision = payload.get("expected_revision")
     if not isinstance(expected_revision, int) or isinstance(expected_revision, bool) or expected_revision < 1:
         raise IngestionError("invalid_revision", "A positive expected review revision is required")
-    request_hash = hashlib.sha256(canonical_json({"item_id": item_id, "expected_revision": expected_revision, "document": payload.get("document"), "resolved_issue_ids": payload.get("resolved_issue_ids", []), "resolution_note": payload.get("resolution_note", "")}).encode("utf-8")).hexdigest()
+    request_hash = _save_candidate_request_hash(item_id, payload)
     cached = _operation_result(conn, actor, "save_candidate", request_key, request_hash)
     if cached is not None:
         return cached
@@ -1472,7 +1484,7 @@ def _legacy_visible_asset_ids(content_row):
     return ordered
 
 
-def confirm_candidates(conn, actor, task_id, payload):
+def confirm_candidates(conn, actor, task_id, payload, *, record_publication=None):
     _require_teacher(actor)
     task = _task_for_actor(conn, actor, task_id, allow_admin=False)
     request_key = _validate_request_key(payload.get("request_key"))
@@ -1512,6 +1524,14 @@ def confirm_candidates(conn, actor, task_id, payload):
         return cached
     conn.execute("begin immediate")
     try:
+        if (conn.execute("select 1 from sqlite_schema where name='verified_paper_undo'").fetchone()
+                and conn.execute(
+                    "select 1 from verified_paper_undo where batch_id=? and rolled_back=1",
+                    (task["import_batch_id"],),
+                ).fetchone()):
+            raise IngestionError("publication_rolled_back", "该批次已撤销，请保留审计记录并新建受控任务", 409)
+        if record_publication is not None:
+            record_publication(task, clean_items, None)
         if payload.get("reviewed") is True and not _paper_review_confirmed(conn, actor, task_id):
             raise IngestionError("paper_review_required", "题目已改变，请重新确认整卷", 409)
         results = []
@@ -1774,6 +1794,8 @@ def confirm_candidates(conn, actor, task_id, payload):
             (actor["school_id"], actor["id"], "confirm_candidates", request_key, request_hash, json.dumps(result, ensure_ascii=False)),
         )
         _audit(conn, actor, "document_batch_confirmed", "document_parse_task", task_id, {"candidate_ids": [item["id"] for item in clean_items], "published_count": len(results)})
+        if record_publication is not None:
+            record_publication(task, clean_items, result)
         conn.commit()
         return result
     except BaseException:
