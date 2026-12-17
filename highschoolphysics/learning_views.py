@@ -1090,6 +1090,9 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
                     or '<p>标准答案：%s</p>' % esc(reference_answer(loads(q['grading_rule_json'],{})) or '尚未导入，暂不能自动核对')
                 )
             ))
+            if not staff and rows:
+                from .student_learning import original_link
+                body.append(original_link('response', rows[0]['id'], 'exam'))
             rendered_rows={}
             for r in rows:
                 evidence=c.execute('select * from response_evidence where response_id=? order by rowid desc limit 1',(r['id'],)).fetchone()

@@ -27,6 +27,81 @@ class StudentLearningTests(unittest.TestCase):
         result=student_learning.api(self.repo,self.user,'bank-start',dict(question_id=q[0],request_key='start-'+kind))
         return student_learning.owned_trial(self.c,self.user,result['url'].split('=')[1])
 
+    def test_original_uses_exact_submission_and_frozen_source_without_writes(self):
+        from html import unescape
+        from urllib.parse import parse_qs, urlsplit
+        import re
+        w = student_learning.group_wrongs(self.repo, self.user)[0]['anchor']
+        for answer in ('A', 'B'):
+            learning.submit(self.repo, self.user['id'], dict(wrong_id=w['id'], answer=answer,
+                            unified='1', request_key='redo-' + answer))
+        self.c.execute("update questions set stem='新版题干' where id=?", (w['question_id'],))
+        self.c.commit()
+        home = student_learning.page(self.repo, self.user, {})
+        links = re.findall(r'href="(app\?original=redo[^"]+)"', home)
+        self.assertEqual(2, len(links))
+        self.assertIn('今日已完成', home)
+        self.assertIn(links[0], student_learning.page(self.repo, self.user, {}))
+        self.assertIn('original=redo', student_learning.history(self.repo, self.user))
+        changes = self.c.total_changes
+        for link in links:
+            params = parse_qs(urlsplit(unescape(link)).query)
+            answer = self.c.execute('select answer from redo_attempts where id=?', params['id']).fetchone()[0]
+            page = student_learning.page(self.repo, self.user, params)
+            self.assertIn('我的作答：' + answer, page)
+            self.assertIn(w['snapshot']['stem'], page)
+            self.assertIn('href="app?module=today"', page)
+            for hidden in ('新版题干', 'question-solution', 'data-student-solution', '<form', 'diagnosis'):
+                self.assertNotIn(hidden, page)
+            with self.assertRaises(ResourceNotFound):
+                student_learning.page(self.repo, self.other, params)
+            with self.assertRaises(PermissionDenied):
+                student_learning.page(self.repo, self.user, dict(params, student_id=[self.other['id']]))
+        for source, key in [('response', w['response_id']), ('wrong', w['id'])]:
+            with self.assertRaises(ResourceNotFound):
+                student_learning.page(self.repo, self.other, dict(original=[source], id=[key]))
+        self.assertEqual(changes, self.c.total_changes)
+        self.c.execute("update assessment_sessions set grading_status='draft' where id=?", (w['assessment_id'],))
+        for source, key in [('response', w['response_id']), ('wrong', w['id']), ('redo', params['id'][0])]:
+            with self.assertRaises(ResourceNotFound):
+                student_learning.page(self.repo, self.user, dict(original=[source], id=[key]))
+        self.assertNotIn('original=redo', student_learning.history(self.repo, self.user))
+
+    def test_personal_original_keeps_trial_version_after_mastery(self):
+        trial = self.trial()
+        student_learning.api(self.repo, self.user, 'bank-submit', dict(trial_id=trial['id'], answer='A'))
+        student_learning.api(self.repo, self.user, 'bank-add-wrong', dict(trial_id=trial['id']))
+        w = next(w for w in student_learning.wrongs(self.repo, self.user) if w['personal'])
+        student_learning.api(self.repo, self.user, 'personal-submit', dict(wrong_id=w['id'], answer='B', request_key='personal'))
+        learning.api(self.repo, self.user, 'wrong-mastered', dict(wrong_id=w['id'], confirmed=True))
+        self.c.execute("update questions set stem='修改后',version=version+1 where id=?", (trial['question_id'],))
+        self.c.commit()
+        rid = self.c.execute('select id from student_personal_redos').fetchone()[0]
+        self.assertIn('original=personal', student_learning.page(self.repo, self.user, {}))
+        changes = self.c.total_changes
+        for kind, key, answer in [('personal', rid, 'B'), ('trial', trial['id'], 'A'), ('wrong', w['id'], 'A')]:
+            params = dict(original=[kind], id=[key], back=['https://invalid.invalid/'])
+            page = student_learning.page(self.repo, self.user, params)
+            self.assertIn('试做独立新题', page)
+            self.assertIn('我的作答：' + answer, page)
+            self.assertIn('href="app?module=history"', page)
+            for hidden in ('修改后', '解析', '<form', 'data-student-solution', 'invalid.invalid'):
+                self.assertNotIn(hidden, page)
+            with self.assertRaises(ResourceNotFound):
+                student_learning.page(self.repo, self.other, params)
+        self.assertEqual(changes, self.c.total_changes)
+
+    def test_original_response_preserves_child_and_exam_return(self):
+        group = self.grouped_fixture()
+        w = group['members'][1]
+        params = dict(original=['response'], id=[w['response_id']], back=['exam'])
+        before = self.c.total_changes
+        page = student_learning.page(self.repo, self.user, params)
+        self.assertIn(w['part_label'] + '小问', page)
+        self.assertIn('exams?id=%s#exam-question-%s' % (w['assessment_id'], w['snapshot']['position']), page)
+        self.assertNotIn('question-solution', page)
+        self.assertEqual(before, self.c.total_changes)
+
     def test_question_reports_keep_child_identity_source_and_rendered_version(self):
         from html import unescape
         import re

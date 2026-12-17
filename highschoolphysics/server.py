@@ -65,7 +65,7 @@ from .question_content import visible_question_asset_ids
 
 
 ASSET_VERSION = "20261216-admin-provider-v4"
-QUESTION_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
+QUESTION_ASSET_VERSION = "20261217-review"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
 
@@ -3235,7 +3235,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     if not binding: raise InvalidRequest('题目没有文档图片')
                     revision_id=binding['current_revision_id'];document=binding['document']
                 asset_id=path.rsplit('/',1)[-1]
-                if asset_id not in visible_question_asset_ids(document,include_solution=bool(trial_id)):
+                if asset_id not in visible_question_asset_ids(document,include_solution=bool(trial_id and (trial['viewed_at'] or trial['outcome']))):
                     raise PermissionDenied('图片不属于该题目')
                 asset=self._load_export_asset(conn,user,asset_id,revision_id)
                 self._send_document_bytes(asset['data'],asset['mime_type'],asset_id,inline=True)
@@ -3311,7 +3311,9 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 elif user["role"] == "student":
                     repo = PhysicsRepository(conn)
                     if learning.enabled(conn):
-                        self._send_html(render_layout("我的学习", user, learning_views.student(repo, user, parse_qs(parsed.query), self._base_path()), "app", question_math=True))
+                        params = parse_qs(parsed.query)
+                        body = learning_views.student(repo, user, params, self._base_path())
+                        self._send_html(render_layout("我的学习", user, body, "app", question_math=True), no_store='original' in params)
                     else:
                         self._send_html(render_student_app(user, repo.student_dashboard(user["id"]), conn))
                 else:

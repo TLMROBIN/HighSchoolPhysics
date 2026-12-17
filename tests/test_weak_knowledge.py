@@ -222,7 +222,7 @@ class WeakKnowledgeTests(unittest.TestCase):
         self.assertIn(self.tags[0], sdata['self_weak'])
         entry = sdata['self_weak'][self.tags[0]]
         self.assertEqual(1, entry['count'])
-        self.assertTrue(any(it['active'] and it['url'].startswith('app?practice=') for it in entry['items']))
+        self.assertTrue(any(it['active'] and it['url'].startswith('app?original=wrong&id=') for it in entry['items']))
 
         # Mastering the wrong removes the active practice link without deleting the historical self-mark.
         learning.api(self.repo, self.user, 'wrong-mastered', dict(wrong_id=self.group['id'], confirmed=True))

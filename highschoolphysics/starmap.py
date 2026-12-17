@@ -17,7 +17,7 @@ from . import learning
 from .errors import InvalidRequest, PermissionDenied
 from .repository import loads
 
-ASSET_VERSION = '20261207-starmap-v2'
+ASSET_VERSION = '20261217-review'
 WINDOWS = (('all', '全部测评'), ('90', '最近90天'), ('30', '最近30天'))
 
 
@@ -276,8 +276,8 @@ def build(repo, user, params=None):
             s = snaps[snap_id]
             a = published[s['assessment_id']]
             right, total = tally[key]
-            if response_id and response_id in wrong_by_response:
-                url = 'app?practice=' + quote(wrong_by_response[response_id])
+            if user['role'] == 'student':
+                url = 'app?original=response&id=' + quote(response_id) + '&back=starmap'
             else:
                 url = 'exams?id=' + quote(s['assessment_id'])
                 if viewed:
@@ -285,6 +285,8 @@ def build(repo, user, params=None):
             questions[key] = dict(title=a['title'], no=family(snap_id)[1], k=sorted(linked[key]['k']), a=sorted(linked[key]['a']),
                                   cr=round(right / total, 3) if total else None, url=url,
                                   date=(a['published_at'] or a['created_at'] or '')[:10])
+            if response_id in wrong_by_response:
+                questions[key]['practice_url'] = 'app?practice=' + quote(wrong_by_response[response_id]) + '&back=starmap'
         return key
     records = []
     review_state = {}
@@ -385,6 +387,7 @@ def _picker(data, teacher):
 
 def page(repo, user, params=None):
     data = build(repo, user, params)
+    data['selected_node'] = ((params or {}).get('node') or [''])[0]
     teacher = user['role'] != 'student'
     encoded = json.dumps(data, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c').replace('&', '\\u0026')
     empty = '' if data['records'] else ('<p class="starmap-empty-note">还没有已发布测评的作答记录，星星暂时都是暗色。'

@@ -381,6 +381,8 @@
       const weakNeighbours = kn.filter(e => levelOf(other(e)) === 'weak').length;
       const items = (s?.items || []).map(it => ({...it, q:DATA.questions[it.key]}))
         .sort((a, b) => classMode ? a.outcome - b.outcome : (a.outcome === 'c') - (b.outcome === 'c') || (b.q.cr ?? 0) - (a.q.cr ?? 0));
+      const withNode = url => DATA.audience === 'student'
+        ? url + '&window=' + encodeURIComponent(DATA.window) + '&node=' + encodeURIComponent(n.id) : url;
       const qRow = it => {
         const name = `${esc(it.q.title)} · 第 ${esc(it.q.no)} 题`;
         if (classMode) { const l = it.outcome < 0.5 ? 'weak' : it.outcome < 0.8 ? 'shaky' : 'solid'; return `<li><a href="${esc(it.q.url)}">${name}</a><span style="color:${COLORS[l]}">${pct(it.outcome)}</span></li>`; }
@@ -390,7 +392,7 @@
           ? ({auto:'<em class="starmap-rv is-auto">已自动巩固</em>', progress:`<em class="starmap-rv is-prog">复习 ${rs.count}/${rs.target}</em>`, manual:'<em class="starmap-rv is-man">手动标掌握</em>', wrong:'<em class="starmap-rv is-pend">待重做</em>'}[rs.status] || '')
           : '';
         const flag = !ok && (it.q.cr ?? 0) >= 0.7 ? '<em class="starmap-flag">多数人答对</em>' : '';
-        return `<li><a href="${esc(it.q.url)}"><b class="${ok ? 'ok' : 'bad'}">${mark}</b> ${name}</a><span>${rvTag}${flag}班级 ${pct(it.q.cr)}</span></li>`;
+        return `<li><a href="${esc(withNode(it.q.url))}"><b class="${ok ? 'ok' : 'bad'}">${mark}</b> ${name}</a><span>${it.q.practice_url ? `<a href="${esc(withNode(it.q.practice_url))}">重做</a> ` : ''}${rvTag}${flag}班级 ${pct(it.q.cr)}</span></li>`;
       };
       const liftPct = s ? Math.round((s.currRate - s.rate) * 100) : 0;
       const scoreLabel = mode === 'comprehensive' ? '综合掌握度' : (classMode ? '全班首考正确率' : '首考正确率');
@@ -416,7 +418,7 @@
         ${selfWeak[n.id] ? (() => {
           const wk = selfWeak[n.id];
           const linksHtml = !classMode && DATA.audience === 'student'
-            ? wk.items.filter(it => it.active && it.url).map((it, idx) => `<a href="${esc(it.url)}">查看标记错题 ${idx + 1}</a>`).join(' · ')
+            ? wk.items.filter(it => it.active && it.url).map((it, idx) => `<a href="${esc(withNode(it.url))}">查看标记错题 ${idx + 1}</a>`).join(' · ')
             : '';
           return `<div class="starmap-self-weak"><strong>主动标记薄弱</strong><p>${classMode ? `本班共有 ${wk.students} 名学生在错题中主动标记过此知识点（共 ${wk.marks} 条标记）。` : `${DATA.audience === 'student' ? '你' : '该生'}在 ${wk.count} 道错题中主动标记了此知识点薄弱。`}此标记来自学生自我判断，独立于考试正确率统计。</p>${linksHtml ? `<p class="starmap-self-weak-links">${linksHtml}</p>` : ''}</div>`;
         })() : ''}
@@ -505,6 +507,8 @@
     results.addEventListener('click', e => { const b = e.target.closest('[data-go]'); if (b) { e.preventDefault(); select(b.dataset.go); results.hidden = true; search.value = ''; } });
 
     new ResizeObserver(() => { const first = !W; resize(); if (first && W) { cam = fitAll(); } }).observe(stage);
-    compute(); renderPanel(); requestAnimationFrame(frame);
+    compute();
+    select(DATA.selected_node, false);
+    requestAnimationFrame(frame);
   });
 })();

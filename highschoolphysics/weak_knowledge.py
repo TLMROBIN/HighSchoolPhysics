@@ -412,7 +412,7 @@ def summary_for_starmap(
             is_active = audience == 'student' and bool(wid and wid in active_wrong_ids)
             item = {
                 'wrong_id': wid,
-                'url': ('app?practice=' + quote(wid)) if is_active else '',
+                'url': ('app?original=wrong&id=' + quote(wid) + '&back=starmap') if is_active else '',
                 'active': is_active,
             }
             for tid in tag_ids:

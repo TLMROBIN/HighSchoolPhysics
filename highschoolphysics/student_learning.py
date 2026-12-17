@@ -598,8 +598,10 @@ def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, inclu
         join assessment_sessions a on a.id=w.assessment_id
         join student_responses r on r.id=w.response_id
         join question_version_snapshots s on s.id=r.snapshot_id
-        where w.student_id=? and w.is_active=1 and a.grading_status='published'
-        order by w.created_at desc,w.id''',(user['id'],)).fetchall()
+        join assessment_participants p on p.assessment_id=a.id and p.student_id=w.student_id
+        where w.student_id=? and w.is_active=1 and a.grading_status='published' and p.status='present'
+        and r.student_id=w.student_id and r.assessment_id=a.id and s.assessment_id=a.id and a.school_id=?
+        order by w.created_at desc,w.id''',(user['id'],user['school_id'])).fetchall()
     mastered={r[0] for r in c.execute('select wrong_id from student_mastered_wrongs where student_id=?', (user['id'],))}
     try:
         deleted={r[0] for r in c.execute('select wrong_id from student_deleted_wrongs where student_id=?', (user['id'],))}
@@ -643,7 +645,7 @@ def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, inclu
         for raw, _ in exam_items:
             raw['progress']=progress_map[raw['id']]
     personal_rows=c.execute('''select w.id,w.trial_id,w.created_at,t.* from student_personal_wrongs w
-        join student_bank_trials t on t.id=w.trial_id where w.student_id=? order by w.created_at desc''',(user['id'],)).fetchall()
+        join student_bank_trials t on t.id=w.trial_id where w.student_id=? and t.student_id=w.student_id and t.school_id=? order by w.created_at desc''',(user['id'],user['school_id'])).fetchall()
     personal_redos=defaultdict(list)
     if personal_rows:
         for redo in c.execute('select * from student_personal_redos where student_id=? order by submitted_at,id',(user['id'],)):
@@ -1032,25 +1034,136 @@ def graph(repo,user):
     return ''.join(out)
 
 
+def original_link(kind, record_id, back, label='查看原题', extra=''):
+    url = 'app?' + urlencode(dict(original=kind, id=record_id, back=back)) + extra
+    return '<a class="daily-go" href="%s">%s</a>' % (esc(url), esc(label))
+
+
+def _list_url(params, default):
+    module = (params.get('back') or [default])[0]
+    fields = {
+        'today': (), 'history': (), 'starmap': ('window', 'node'),
+        'wrong': (*WRONG_FILTER_FIELDS, 'filters', 'view', 'page', 'page_size'),
+        'bank': (*WRONG_FILTER_FIELDS, 'paper', 'page', 'page_size'),
+    }
+    if module not in fields:
+        module = default
+    query = {'module': module}
+    for key in fields[module]:
+        if params.get(key):
+            query[key] = params[key][0]
+    return 'app?' + urlencode(query)
+
+
+def _practice_navigation(params, kind, key, default):
+    url = _list_url(params, default)
+    back, _, rest = url.split('module=', 1)[1].partition('&')
+    return ('<nav class="original-links"><a href="%s">← 返回列表</a>%s</nav>' %
+            (esc(url), original_link(kind, key, back, extra=('&' + rest if rest else ''))))
+
+
+def _similar_origin(c, user, tid, back):
+    row = c.execute("""select l.wrong_id from daily_similar_links l
+        join wrong_questions w on w.id=l.wrong_id and w.student_id=l.student_id and w.question_id=l.question_id
+        join assessment_sessions a on a.id=w.assessment_id
+        where l.trial_id=? and l.student_id=? and a.school_id=? and a.grading_status='published'""",
+        (tid, user['id'], user['school_id'])).fetchone()
+    return original_link('wrong', row[0], back, '查看对应原错题') if row else ''
+
+
+def _original_page(c, user, params, base_path):
+    """Resolve immutable evidence before any plan, practice, solution or diagnosis path."""
+    from .learning_views import question_fragment, question_part_context
+    kind = params['original'][0]
+    key = (params.get('id') or [''])[0]
+    uid, school = user['id'], user['school_id']
+    back = _list_url(params, 'history')
+    attempt = None
+    if kind in ('redo', 'personal'):
+        if kind == 'redo':
+            attempt = c.execute("""select wrong_question_id, submitted_at, outcome, answer, self_reported
+                from redo_attempts where id=? and student_id=? and school_id=?""", (key, uid, school)).fetchone()
+        else:
+            attempt = c.execute("""select wrong_id, submitted_at, outcome, answer, self_reported
+                from student_personal_redos where id=? and student_id=?""", (key, uid)).fetchone()
+        if not attempt:
+            raise ResourceNotFound('练习记录不存在')
+        key = attempt[0]
+    if kind in ('wrong', 'personal', 'redo'):
+        personal = c.execute('select trial_id from student_personal_wrongs where id=? and student_id=?',
+                             (key, uid)).fetchone() if kind != 'redo' else None
+        if personal:
+            kind, key = 'trial', personal[0]
+        elif kind != 'personal':
+            row = c.execute('select response_id from wrong_questions where id=? and student_id=? and school_id=?',
+                            (key, uid, school)).fetchone()
+            if row:
+                kind, key = 'response', row[0]
+
+    related = ''
+    if kind == 'trial':
+        t = owned_trial(c, user, key)
+        title = '题库试做'
+        document = loads(t['document_json'], {})
+        if document.get('number'):
+            title += ' · 第 %s 题' % document['number']
+        for part in document.get('children', []):
+            if part['key'] == t['child_key']:
+                title += ' · ' + part['label']
+        body = trial_render(t, base_path, whole_group=True)
+        if not attempt and t['outcome']:
+            attempt = dict(t, self_reported=t['question_type'] not in CHOICE)
+        related = _similar_origin(c, user, key, (params.get('back') or ['history'])[0])
+    elif kind == 'response':
+        snapshot = c.execute("""select s.*, a.title from student_responses r
+            join question_version_snapshots s on s.id=r.snapshot_id and s.assessment_id=r.assessment_id and s.question_id=r.question_id
+            join assessment_sessions a on a.id=s.assessment_id and a.school_id=r.school_id
+            join assessment_participants p on p.assessment_id=a.id and p.student_id=r.student_id
+            where r.id=? and r.student_id=? and r.school_id=? and p.status='present' and a.grading_status='published'""",
+            (key, uid, school)).fetchone()
+        if not snapshot:
+            raise ResourceNotFound('原题不存在或尚未发布')
+        title = '%s · 作答序号 %s' % (snapshot['title'], snapshot['position'])
+        body = question_part_context(c, snapshot, school) + question_fragment(c, snapshot, user, base_path, whole_group=True)
+        if params.get('back') == ['exam']:
+            back = 'exams?id=%s#exam-question-%s' % (quote(snapshot['assessment_id']), snapshot['position'])
+    else:
+        raise ResourceNotFound('原题不存在')
+    result = ''
+    if attempt:
+        answer = '学生自评' if attempt['self_reported'] else '我的作答：' + (attempt['answer'] or '空白')
+        result = '<p>%s · %s · %s</p>' % (
+            learning.instant(attempt['submitted_at']).astimezone(learning.TZ).strftime('%m月%d日 %H:%M'),
+            esc(answer), esc(learning.LABELS[attempt['outcome']]))
+    return ('<section class="panel learning student-workspace"><article class="student-practice">'
+            '<a class="daily-go" href="%s">← 返回列表</a><h2>%s</h2><p>原题回看 · 只读</p>%s%s%s'
+            '</article></section><link rel="stylesheet" href="assets/student-learning.css?v=20261217-review">'
+            % (esc(back), esc(title), result, body, related))
+
+
 def history(repo,user):
     c=repo.conn;uid=user['id']
     out=['<h3>历史考试</h3><ul class="student-exam-list">']
     rows=c.execute('''select a.id,a.title,a.created_at from assessment_sessions a join assessment_participants p on p.assessment_id=a.id
-        where p.student_id=? and p.status='present' and a.grading_status='published' order by a.created_at desc,a.id''',(uid,)).fetchall()
+        where p.student_id=? and p.status='present' and a.grading_status='published' and a.school_id=? order by a.created_at desc,a.id''',(uid,user['school_id'])).fetchall()
     for r in rows:out.append('<li><a href="exams?id=%s">%s</a><time>%s</time></li>'%(quote(r['id']),esc(r['title']),esc(r['created_at'][:10])))
     if not rows:out.append('<li>暂无已发布的考试记录。</li>')
     out.append('</ul><h3>最近练习结果</h3><p>考试首次作答与后续练习分别保存；自评结果会明确标注。</p><ul class="student-history-list">')
-    attempts=[dict(r) for r in c.execute('''select a.submitted_at,a.answer,a.outcome,a.self_reported,s.stem,w.id wrong_id
+    attempts=[dict(r) for r in c.execute('''select a.id,a.submitted_at,a.answer,a.outcome,a.self_reported,s.stem
        from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id join student_responses r on r.id=w.response_id
-       join question_version_snapshots s on s.id=r.snapshot_id where a.student_id=?''',(uid,))]
-    for a in attempts:a['url']='app?practice='+quote(a['wrong_id']);a['source']='重做'
-    for r in c.execute('select * from student_bank_trials where student_id=? and outcome is not null',(uid,)):
-        a=dict(r);a.update(stem=loads(a['document_json'],{})['stem_md'],self_reported=a['question_type'] not in CHOICE,url='app?trial='+quote(a['id']),source='题库试做');attempts.append(a)
+       join question_version_snapshots s on s.id=r.snapshot_id and s.assessment_id=r.assessment_id
+       join assessment_sessions e on e.id=s.assessment_id and e.school_id=a.school_id
+       join assessment_participants p on p.assessment_id=e.id and p.student_id=a.student_id
+       where a.student_id=? and w.student_id=a.student_id and r.student_id=a.student_id
+       and e.grading_status='published' and p.status='present' and e.school_id=? ''',(uid,user['school_id']))]
+    for a in attempts:a['url']='app?original=redo&id='+quote(a['id'])+'&back=history';a['source']='重做'
+    for r in c.execute('select * from student_bank_trials where student_id=? and school_id=? and outcome is not null',(uid,user['school_id'])):
+        a=dict(r);a.update(stem=loads(a['document_json'],{})['stem_md'],self_reported=a['question_type'] not in CHOICE,url='app?original=trial&id='+quote(a['id'])+'&back=history',source='题库试做');attempts.append(a)
     for r in c.execute('''select r.*,t.document_json from student_personal_redos r join student_personal_wrongs w on w.id=r.wrong_id
-                         join student_bank_trials t on t.id=w.trial_id where r.student_id=?''',(uid,)):
-        a=dict(r);a.update(stem=loads(a['document_json'],{})['stem_md'],url='app?practice='+quote(a['wrong_id']),source='重做');attempts.append(a)
+                         join student_bank_trials t on t.id=w.trial_id where r.student_id=? and w.student_id=r.student_id and t.student_id=r.student_id and t.school_id=?''',(uid,user['school_id'])):
+        a=dict(r);a.update(stem=loads(a['document_json'],{})['stem_md'],url='app?original=personal&id='+quote(a['id'])+'&back=history',source='重做');attempts.append(a)
     for a in sorted(attempts,key=lambda a:a['submitted_at'],reverse=True)[:50]:
-        out.append('<li><a href="%s">%s</a><p>%s · %s%s · %s</p></li>'%(esc(a['url']),esc(a['stem'][:90]),esc(a['submitted_at'][:16].replace('T',' ')),a['source'],' · 学生自评' if a['self_reported'] else (' · 选择：'+esc(a['answer']) if a['answer'] else ''),learning.LABELS[a['outcome']]))
+        out.append('<li><a href="%s">%s</a><p>%s · %s%s · %s</p></li>'%(esc(a['url']),esc(a['stem'][:90] or '查看原题'),learning.instant(a['submitted_at']).astimezone(learning.TZ).strftime('%Y-%m-%d %H:%M'),a['source'],' · 学生自评' if a['self_reported'] else (' · 选择：'+esc(a['answer']) if a['answer'] else ''),learning.LABELS[a['outcome']]))
     if not attempts:out.append('<li>暂无练习记录。</li>')
     out.append('</ul>');return ''.join(out)
 
@@ -1602,6 +1715,7 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
         diff_stats = _visible_difficulty_stats(c, visible)
         if cause_states is None:
             cause_states = states_for_groups(c, user, visible)
+        extra = _wrong_query_url(params, page, page_size, view).split('module=wrong', 1)[1]
         for idx, g in enumerate(visible, start):
             w = g['anchor']
             title = ('第 %s 题' % g['number']) if g['number'] else ('错题 %s' % idx)
@@ -1615,10 +1729,11 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
                     actions_html = form('wrong-unmaster', wrong_id + '<button class="secondary">恢复为待掌握</button>')
                 else:
                     label = '再次重做' if g.get('is_mastered') else '查看、诊断与重做'
-                    actions_html = '<a class="button-link" href="app?practice=%s">%s</a>' % (quote(g['id']), label)
+                    actions_html = '<a class="button-link" href="app?practice=%s&amp;back=wrong%s">%s</a>' % (quote(g['id']), esc(extra), label)
                 if not g.get('is_mastered'):
                     actions_html += form('wrong-mastered', wrong_id + '<button class="secondary wrong-action-mastered" title="本题我已掌握，不需要再复习">标为已掌握</button>')
                 actions_html += form('wrong-delete', wrong_id + '<button class="wrong-action-delete" title="本题对我没有帮助，我要删除">删除</button>')
+            actions_html += original_link('wrong', w['id'], 'wrong', extra=extra)
             parts.append(
                 '<article class="student-wrong"><div class="student-wrong-head"><h3>%s</h3><span class="wrong-status-badge %s">%s</span></div>%s%s'
                 '<div class="student-wrong-actions">%s</div>%s'
@@ -1686,6 +1801,8 @@ def page(repo,user,params,base_path=''):
     if (params.get('student_id') or [uid])[0] != uid:
         raise PermissionDenied('只能查看自己的学习证据')
     value=lambda k:(params.get(k) or [''])[0]
+    if 'original' in params:
+        return _original_page(c, user, params, base_path)
     module=value('module') or 'today'
     effective_params = dict(params)
     if module == 'wrong' and not any(value(k) for k in (*WRONG_FILTER_FIELDS, 'filters', 'view', 'page_size', 'reset')):
@@ -1729,7 +1846,10 @@ def page(repo,user,params,base_path=''):
         from .weak_knowledge import catalog as weak_catalog, catalog_script as weak_catalog_script
         wk_catalog = weak_catalog(repo, user)
     if value('trial'):
-        t=owned_trial(c,user,value('trial'));out.append(practice(repo,user,t,base_path,'app?module=today' if back_today else 'app?module=bank'))
+        t = owned_trial(c, user, value('trial'))
+        back = 'today' if back_today else 'bank'
+        out.append(_practice_navigation(params, 'trial', t['id'], back) + _similar_origin(c, user, t['id'], back))
+        out.append(practice(repo,user,t,base_path,'app?module=today' if back_today else 'app?module=bank'))
     elif wid:
         w=next((g for g in all_wrongs if any(member['id']==wid for member in g['members'])),None)
         if not w or w.get('is_deleted') or w.get('manually_mastered'):raise PermissionDenied('错题不存在、已标记已掌握、已删除或尚未发布')
@@ -1740,6 +1860,7 @@ def page(repo,user,params,base_path=''):
         suffix='&back=today' if back_today else ''
         done_url='app?module=today&completed=1' if back_today else 'app?module=history&completed=1'
         next_url='app?practice='+quote(remaining[0])+'&queue='+quote(','.join(remaining[1:]))+suffix if remaining else done_url
+        out.append(_practice_navigation(params, 'wrong', wid, 'today' if back_today else 'wrong'))
         out.append(group_practice(repo,user,w,base_path,next_url,catalog_items=wk_catalog))
     elif module=='today':
         from .daily import render as daily_render
@@ -1761,6 +1882,6 @@ def page(repo,user,params,base_path=''):
     if wk_catalog is not None:
         out.append(weak_catalog_script(wk_catalog))
     out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261210-feedback-v1"><script src="assets/diagnosis.js?v=20261215-question-reports-v2" defer></script>')
-    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261216-webview83-v1"><script src="assets/student-learning.js?v=20261216-webview83-v1" defer></script>')
+    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261217-review"><script src="assets/student-learning.js?v=20261217-review" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()

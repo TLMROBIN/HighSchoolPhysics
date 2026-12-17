@@ -107,3 +107,38 @@
 .question-content .choice-lower-layout.multi-choice-figures:not(.image-choice-lower-layout) > .choice-figures.multi-choice-figures {
   order: -1;
 }
+
+/* Student choice controls can live outside the question. Never reserve a blank column. */
+.student-workspace .question-content:not(.question-structured) .choice-lower-layout,
+.student-exam-workspace .question-content:not(.question-structured) .choice-lower-layout {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+}
+.student-workspace .question-content:not(.question-structured) .choice-figures,
+.student-exam-workspace .question-content:not(.question-structured) .choice-figures { order: -1; }
+.student-workspace .question-content:not(.question-structured) .choice-figures img:only-child,
+.student-exam-workspace .question-content:not(.question-structured) .choice-figures img:only-child {
+  float: none;
+  max-width: 100%;
+  max-height: 22rem;
+  margin: .5rem auto;
+}
+.student-workspace .question-content-image, .student-exam-workspace .question-content-image { cursor: zoom-in; }
+.question-zoom {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: #fff;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.question-zoom img { display: block; max-width: none; width: auto; margin: auto; cursor: zoom-out; }
+.question-zoom button { position: sticky; top: 8px; left: 12px; min-height: 44px; margin-bottom: 16px; }

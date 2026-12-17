@@ -209,7 +209,8 @@ class LearningRegionsTests(unittest.TestCase):
         before = regions.observations(self.c,self.user['school_id'],[self.user['id']])
         student_learning.api(self.repo,self.user,'wrong-mastered',{'wrong_id':self.w['id'],'confirmed':True})
         self.assertEqual(before, regions.observations(self.c,self.user['school_id'],[self.user['id']]))
-        self.assertTrue(regions.evidence_url(before[0]).startswith('exams?id='))
+        self.assertTrue(regions.evidence_url(before[0]).startswith('app?original=wrong&id='))
+        self.assertTrue(regions.evidence_url(before[0], teacher=True).startswith('exams?id='))
 
     def test_manifest_matches_all_current_action_and_verification_prompts(self):
         root = Path(diagnosis.__file__).with_name('diagnostic_data')

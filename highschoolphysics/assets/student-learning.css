@@ -321,3 +321,7 @@ button.wrong-action-delete:hover:not(:disabled) { background:#fdecec; border-col
 .practice-feedback-tags-label { font-size:13px; font-weight:600; color:#41556f; }
 .practice-feedback-actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:4px; }
 .practice-feedback-actions button { min-height:44px; }
+
+.original-links { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; }
+.original-links a { display:flex; align-items:center; min-height:44px; padding:0 12px; }
+.student-wrong-actions .daily-go { padding:0 12px; }

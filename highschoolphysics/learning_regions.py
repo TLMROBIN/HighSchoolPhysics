@@ -24,6 +24,8 @@ OUTCOMES = {'correct': '首次答对', 'wrong': '首次答错', 'blank': '空白
 
 
 def evidence_url(evidence, teacher=False):
+    if not teacher and evidence.get('wrong_id'):
+        return 'app?original=wrong&id=' + quote(evidence['wrong_id']) + '&back=starmap'
     if evidence.get('assessment_id'):
         return 'exams?id=' + quote(evidence['assessment_id']) + '#student-card-' + quote(evidence['student_id'])
     return 'app?module=bank'
@@ -450,8 +452,9 @@ def _evidence_html(region, data, sid, teacher=False, stage=''):
     tasks = region['tasks'].get(sid, [])
     out = ['<details class="region-evidence"><summary>首次作答依据 · %s 条记录</summary>' % len(tasks)]
     for t in sorted(tasks, key=lambda t: (t['date'] or '', t['id']), reverse=True):
-        out.append('<p><a href="exams?id=%s#student-card-%s">%s · 第%s题</a> · %s'
-            '<br>首次答案：%s</p>' % (quote(t['assessment_id']), quote(sid), esc(t['title']),
+        url = evidence_url(t, True) if teacher else 'app?original=response&id=' + quote(t['id']) + '&back=starmap'
+        out.append('<p><a href="%s">%s · 第%s题</a> · %s'
+            '<br>首次答案：%s</p>' % (esc(url), esc(t['title']),
             esc(str(t['number'])), OUTCOMES.get(t['outcome'], '待确认'),
             esc(t['initial_answer'] or ('未填写' if t['outcome'] == 'blank' else '无文字答案，查看原始证据'))))
     if not tasks:
@@ -508,7 +511,7 @@ def _next_action(repo, user, region, wrong_groups):
                                 (user['school_id'], w['question_id'], fp)).fetchone():
                 candidates.append(('打开一题，补查具体卡点', practice_url))
             else:
-                candidates.append(('回看本区域的一道错题', 'app?practice=' + quote(group['id'])))
+                candidates.append(('回看本区域的一道错题', 'app?original=wrong&id=' + quote(group['id']) + '&back=starmap'))
     if candidates:
         return candidates[0]
     return '选择一道不同题目检查', 'app?module=bank&knowledge=' + quote(region['id'])

@@ -159,6 +159,12 @@
       if(flag)url.searchParams.set(flag,'1');
       if(url.href===location.href)location.reload();
       else location.replace(url.href);
+     }else if(action==='bank-start'){
+      const dest=new URL(d.url,location.href);
+      new URLSearchParams(location.search).forEach((value,k)=>{
+       if(['search','knowledge','ability','literacy','type','level','paper','page','page_size'].includes(k))dest.searchParams.set(k,value);
+      });
+      location.assign(dest);
      }else location.assign(d.url||'app');
     }
     catch(err){status.textContent=err.message;button.disabled=false;}

@@ -144,6 +144,15 @@ class DailyTaskTests(unittest.TestCase):
         self.assertFalse(self.progress()['available'])
         g = student_learning.group_for(self.repo, self.other, self.wid)
         self.assertTrue(daily.done_today(self.c, self.other['id'], g))
+        page = learning_views.student(self.repo, self.other, {})
+        self.assertIn('original=trial&amp;id=' + tid, page)
+        self.assertIn('original=wrong&amp;id=' + self.wid, page)
+        before = self.c.total_changes
+        seen = learning_views.student(self.repo, self.other, dict(original=['trial'], id=[tid], back=['today']))
+        self.assertIn('相似的练习题', seen)
+        self.assertIn('查看对应原错题', seen)
+        self.assertNotIn('question-solution', seen)
+        self.assertEqual(before, self.c.total_changes)
         self.assertGreaterEqual(daily.streak(self.c, self.other['id']), 1)
 
     def test_similar_choice_with_solution_viewed_only_counts_as_practice(self):

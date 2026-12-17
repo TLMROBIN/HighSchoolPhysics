@@ -34,10 +34,12 @@ class StarMapTests(unittest.TestCase):
         self.assertTrue(any(n['kind'] == 'knowledge' for n in sdata['nodes']))
         self.assertTrue(any(n['kind'] == 'ability' for n in sdata['nodes']))
         self.assertTrue(any(e['kind'] == 'ability' for e in sdata['edges']))
-        # Active wrong questions link directly to the student's wrong-book practice view.
+        # Review opens the frozen response. Active wrongs also offer practice.
         wrong_urls = [q['url'] for k, q in sdata['questions'].items()
                       if any(r[0] == k and r[1] != 'c' for r in sdata['records'])]
-        self.assertTrue(any(u.startswith('app?practice=') for u in wrong_urls))
+        self.assertTrue(wrong_urls)
+        self.assertTrue(all(u.startswith('app?original=response&id=') for u in wrong_urls))
+        self.assertTrue(any(q.get('practice_url', '').startswith('app?practice=') for q in sdata['questions'].values()))
 
         cdata = starmap.build(self.repo, self.teacher(), {})
         self.assertEqual('class', cdata['mode'])
@@ -87,7 +89,7 @@ class StarMapTests(unittest.TestCase):
         self.assertTrue(manual_entries)
         self.assertEqual(0.0, manual_entries[0]['credit'])
         self.assertTrue(manual_entries[0]['manual_only'])
-        self.assertFalse(any(u.startswith('app?practice=' + w1['id']) for u in [q['url'] for q in sdata['questions'].values()]))
+        self.assertFalse(any(u.startswith('app?practice=' + w1['id']) for u in [q.get('practice_url', '') for q in sdata['questions'].values()]))
 
         # Unmaster & instead reach 5-step auto mastery: credit becomes 1.0, status='auto', manual_only=False.
         learning.api(self.repo, self.other, 'wrong-unmaster', dict(wrong_id=w1['id']))
@@ -106,7 +108,7 @@ class StarMapTests(unittest.TestCase):
         self.c.commit()
         learning.api(self.repo, self.other, 'wrong-delete', dict(wrong_id=w1['id'], confirmed=True))
         sdata_del = starmap.build(self.repo, self.other, {})
-        self.assertFalse(any(u.startswith('app?practice=' + w1['id']) for u in [q['url'] for q in sdata_del['questions'].values()]))
+        self.assertFalse(any(u.startswith('app?practice=' + w1['id']) for u in [q.get('practice_url', '') for q in sdata_del['questions'].values()]))
         del_key = next(k for k in sdata_del['review_state'] if k.startswith('question:' + w1['question_id'] + '@'))
         self.assertEqual(0.0, sdata_del['review_state'][del_key]['credit'])
 

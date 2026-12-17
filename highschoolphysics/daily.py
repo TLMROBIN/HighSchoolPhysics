@@ -257,42 +257,35 @@ def _activity_dates(c, uid, question_ids=None):
     return dates
 
 
-def _wrong_qids_by_date(c, uid):
-    """Map local date -> set of question_ids practiced on that date across all redo paths."""
-    by_date = {}
-    for qid, ts in c.execute(
-        'select w.question_id, a.submitted_at from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id where a.student_id=? and a.submitted_at is not null',
-        (uid,),
-    ):
-        d = learning.day(ts)
-        by_date.setdefault(d, set()).add(qid)
-    for qid, ts in c.execute(
-        '''select t.question_id, r.submitted_at from student_personal_redos r
-           join student_personal_wrongs w on w.id=r.wrong_id
-           join student_bank_trials t on t.id=w.trial_id
-           where r.student_id=? and r.submitted_at is not null''',
-        (uid,),
-    ):
-        d = learning.day(ts)
-        by_date.setdefault(d, set()).add(qid)
-    try:
-        for qid, ts in c.execute(
-            '''select l.question_id, t.submitted_at from daily_similar_links l
-               join student_bank_trials t on t.id=l.trial_id
-               where l.student_id=? and t.outcome is not null and t.submitted_at is not null''',
-            (uid,),
-        ):
-            d = learning.day(ts)
-            by_date.setdefault(d, set()).add(qid)
-    except sqlite3.OperationalError:
-        pass
-    return by_date
+def _completed_attempts(c, uid, target_date):
+    """Keep the exact submission behind each daily credit, including similar trials."""
+    rows = c.execute("""
+        select w.question_id, a.submitted_at, 'redo', a.id, w.id
+        from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id
+        join assessment_sessions e on e.id=w.assessment_id
+        join assessment_participants p on p.assessment_id=e.id and p.student_id=w.student_id
+        where a.student_id=? and w.student_id=a.student_id and e.grading_status='published' and p.status='present'
+        union all
+        select t.question_id, r.submitted_at, 'personal', r.id, w.id
+        from student_personal_redos r join student_personal_wrongs w on w.id=r.wrong_id
+        join student_bank_trials t on t.id=w.trial_id
+        where r.student_id=? and w.student_id=r.student_id and t.student_id=r.student_id
+        union all
+        select l.question_id, t.submitted_at, 'trial', t.id, l.wrong_id
+        from daily_similar_links l join student_bank_trials t on t.id=l.trial_id
+        where l.student_id=? and t.student_id=l.student_id and t.outcome is not null
+        order by 2 desc, 4 desc""", (uid, uid, uid))
+    attempts = {}
+    for qid, stamp, kind, aid, wid in rows:
+        if stamp and learning.day(stamp) == target_date:
+            attempts.setdefault(qid, []).append((kind, aid, wid))
+    return attempts
 
 
 def today_completions(c, uid, all_groups, target_date=None):
     """Return completion summary across all redo entry points for target_date."""
     target_date = target_date or today()
-    qids = _wrong_qids_by_date(c, uid).get(target_date, set())
+    qids = _completed_attempts(c, uid, target_date)
     done_ids = set()
     done_choice = 0
     done_major = 0
@@ -307,6 +300,7 @@ def today_completions(c, uid, all_groups, target_date=None):
                 done_choice += 1
     return {
         'done_ids': done_ids,
+        'attempts': qids,
         'done_choice': done_choice,
         'done_major': done_major,
         'total_done': len(done_ids),
@@ -509,7 +503,8 @@ def _title(c, g):
     return (row[0] + ' · ' if row else '') + number
 
 
-def _render_task_items(c, items, rates):
+def _render_task_items(c, items, rates, attempts):
+    from .student_learning import original_link
     from .learning_views import form, hidden
     out = ['<ol class="daily-list">']
     for g, ok in items:
@@ -546,8 +541,18 @@ def _render_task_items(c, items, rates):
                 if count_kind >= limit:
                     break
         actions = ''
-        if not ok:
+        if ok:
+            records = [record for w in g['members'] for record in attempts.get(w['question_id'], [])]
+            for i, (kind, aid, wid) in enumerate(records, 1):
+                label = '重看相似题' if kind == 'trial' else '重看本次作答与原题'
+                if len(records) > 1:
+                    label += '（%s）' % i
+                actions += original_link(kind, aid, 'today', label)
+                if kind == 'trial':
+                    actions += original_link('wrong', wid, 'today')
+        else:
             actions = '<a class="daily-go" href="app?practice=%s&amp;back=today">%s</a>' % (quote(g['id']), '重做原题')
+            actions += original_link('wrong', g['id'], 'today')
             if _eligible_member(g):
                 actions += form('daily-similar', hidden('wrong_id', g['id']) + '<button type="submit" class="secondary">换一道相似题复测</button>')
         tags_html = (
@@ -599,6 +604,12 @@ def render(repo, user, all_groups, due, params):
     avail_choice = len({g['id'] for g in due if group_category(g) == 'choice'} | {g['id'] for g, ok in choice_items if ok})
     avail_major = len({g['id'] for g in due if group_category(g) == 'major'} | {g['id'] for g, ok in major_items if ok})
     status = daily_status(done_choice, done_major, avail_choice, avail_major, pol)
+
+    # A wrong-book redo can precede the first visit to today's plan.
+    for g in active_groups:
+        if g['id'] in done_ids and g['id'] not in seen_groups:
+            bucket = major_items if group_category(g) == 'major' else choice_items
+            bucket.append((g, True))
 
     mastered_total = sum(1 for g in active_groups if g.get('is_mastered') or all(w['progress'].get('is_mastered') for w in g['members']))
     reviewing = sum(1 for g in active_groups if not (g.get('is_mastered') or all(w['progress'].get('is_mastered') for w in g['members'])) and max((w['progress']['count'] for w in g['members']), default=0) >= 1)
@@ -656,9 +667,9 @@ def render(repo, user, all_groups, due, params):
         out.append('<p class="daily-empty">可以去<a href="app?module=bank">题库</a>试做新题，或在<a href="app?module=starmap">知识星图</a>里看看薄弱星区。</p>')
 
     if choice_items:
-        out.append('<section class="daily-bucket"><h3>选择题巩固（每日建议 %s 题）</h3>%s</section>' % (c_lim, _render_task_items(c, choice_items, rates)))
+        out.append('<section class="daily-bucket"><h3>选择题巩固（每日建议 %s 题）</h3>%s</section>' % (c_lim, _render_task_items(c, choice_items, rates, comp['attempts'])))
     if major_items:
-        out.append('<section class="daily-bucket"><h3>实验 / 计算大题（每日建议 %s 题）</h3>%s</section>' % (m_lim, _render_task_items(c, major_items, rates)))
+        out.append('<section class="daily-bucket"><h3>实验 / 计算大题（每日建议 %s 题）</h3>%s</section>' % (m_lim, _render_task_items(c, major_items, rates, comp['attempts'])))
 
     reset_desc = '中途做错会重置进度从头开始。' if pol['reset_on_wrong'] else '中途做错<strong>不清空前面已累计的正确次数</strong>，并会在第二天优先将该题再次加入当天错题。'
     out.append(
