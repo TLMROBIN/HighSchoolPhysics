@@ -200,6 +200,8 @@ def entry(path):
 RESUME_RECORD = 'resume.last.json'
 RESUME_BEFORE = 'resume.last.before.json'
 RESUME_STOP = 'resume.last.stop.json'
+RESUME_STOP_LIMIT = 1024*1024
+RESUME_STATE_LIMIT = 128*1024*1024
 
 
 def inode_id(info):
@@ -209,6 +211,8 @@ def inode_id(info):
 def resume_record(directory):
     path = directory/RESUME_RECORD
     if entry(path) is None:
+        if entry(directory/RESUME_BEFORE) is not None or entry(directory/RESUME_STOP) is not None:
+            raise Halt('stop_resume_interrupted')
         return None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -234,14 +238,43 @@ def resume_record(directory):
     return record
 
 
+def resume_archive_sha(path, expected_inode, limit):
+    """Hash only the pinned regular file, capping reads even if it grows."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        original = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(original.st_mode) or inode_id(original) != expected_inode
+                or original.st_size > limit):
+            raise Halt('stop_resume_interrupted')
+        digest = hashlib.sha256()
+        remaining = limit
+        while chunk := stream.read(min(1024*1024, remaining+1)):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise Halt('stop_resume_interrupted')
+            digest.update(chunk)
+        current = entry(path)
+        if current is None or inode_id(current) != expected_inode or (
+                current.st_size, current.st_mtime_ns, current.st_ctime_ns) != (
+                    original.st_size, original.st_mtime_ns, original.st_ctime_ns):
+            raise Halt('stop_resume_interrupted')
+        return digest.hexdigest()
+
+
 def resume_matches(directory, record, before=RESUME_BEFORE):
-    expected = {'runner.lock': 'lock_inode', before: 'before_inode'}
-    if record.get('stop_inode') is not None:
-        expected[RESUME_STOP] = 'stop_inode'
-    for name, key in expected.items():
-        info = entry(directory/name)
-        if info is None or not stat.S_ISREG(info.st_mode) or inode_id(info) != record.get(key):
+    try:
+        lock = entry(directory/'runner.lock')
+        if lock is None or not stat.S_ISREG(lock.st_mode) or inode_id(lock) != record['lock_inode']:
             return False
+        if resume_archive_sha(directory/before, record['before_inode'], RESUME_STATE_LIMIT) != record['before_sha256']:
+            return False
+        stop_inode = record.get('stop_inode')
+        if stop_inode is not None and resume_archive_sha(
+                directory/RESUME_STOP, stop_inode, RESUME_STOP_LIMIT) != record['stop_sha256']:
+            return False
+        require_same_entry(directory/'runner.lock', lock, 'stop_resume_interrupted')
+    except (Halt, OSError, KeyError):
+        return False
     return True
 
 

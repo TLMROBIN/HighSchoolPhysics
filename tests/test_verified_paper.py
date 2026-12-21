@@ -413,15 +413,121 @@ class VerifiedPaperTests(unittest.TestCase):
                 self.assertEqual(before.read_bytes(), original)
                 interrupted_state = path.read_bytes()
                 if moment in ('before_final', 'after_final'):
-                    self.assertEqual(self.tag_cli('resume', *args), (None, [{'status': 'resumed'}]))
+                    status = 'resumed' if moment == 'before_final' else 'already_resumed'
+                    self.assertEqual(self.tag_cli('resume', *args), (None, [{'status': status}]))
                     self.assertEqual((self.run/workflow.RESUME_BEFORE).read_bytes(), original)
                     self.assertEqual(len(json.loads(path.read_bytes())['resumes']), 1)
-                    self.assertEqual(self.tag_cli('resume', *args), (None, [{'status': 'resumed'}]))
+                    self.assertEqual(self.tag_cli('resume', *args), (None, [{'status': 'already_resumed'}]))
                 else:
                     self.assertEqual(self.tag_cli('resume', *args),
                                      (2, [{'error': 'stop_resume_interrupted'}]))
                     self.assertTrue(self.tag_cli('status')[1][0]['stopped'])
                 self.assertEqual(path.read_bytes(), interrupted_state)
+
+    def test_committed_resume_retry_preserves_later_runner_wait_and_new_stop(self):
+        old, _ = self.pending_fixture()
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', old)[0], 0)
+        state_path = self.run/'state.json'
+        stop = self.run/'STOP.json'
+        first = ('--reason', 'first synthetic recovery')
+        second = ('--reason', 'second synthetic recovery')
+        workflow.atomic_json(stop, {'reason': 'first fixture stop'})
+
+        # Commit in a child process that exits before its final response can
+        # reach the caller. A separate runner then writes its legitimate wait.
+        import subprocess
+        import sys
+
+        script = """
+import os
+import sys
+from highschoolphysics import ingestion_pipeline as workflow
+
+emit = workflow.emit_json
+def lose_response(payload):
+    if payload == {'status': 'resumed'}:
+        os._exit(93)
+    emit(payload)
+workflow.emit_json = lose_response
+raise SystemExit(workflow.main(sys.argv[1:]))
+"""
+        invoke = [sys.executable, '-m', 'highschoolphysics.ingestion_pipeline']
+        lost = subprocess.run([sys.executable, '-c', script, 'resume', '--run', str(self.run), *first],
+                              capture_output=True, text=True)
+        self.assertEqual((lost.returncode, lost.stdout, lost.stderr), (93, '', ''))
+        runner = subprocess.run([*invoke, 'run', '--run', str(self.run), '--steps', '2', '--interval', '0'],
+                                capture_output=True, text=True)
+        self.assertEqual(runner.returncode, 0, runner.stdout)
+        self.assertEqual(json.loads(runner.stdout.splitlines()[-1])['waiting_agent']['stage'], 'watchdog_tags')
+        waiting = state_path.read_bytes()
+        archived = {name: (self.run/name).read_bytes() for name in
+                    (workflow.RESUME_RECORD, workflow.RESUME_BEFORE, workflow.RESUME_STOP)}
+        with patch.object(workflow, 'connect', side_effect=AssertionError('unexpected writable database')):
+            self.assertEqual(self.tag_cli('resume', *first), (None, [{'status': 'already_resumed'}]))
+        self.assertEqual(state_path.read_bytes(), waiting)
+        self.assertEqual({name: (self.run/name).read_bytes() for name in archived}, archived)
+        self.assertEqual(len(json.loads(waiting)['resumes']), 1)
+
+        workflow.atomic_json(stop, {'reason': 'later independent fixture stop'})
+        stop_bytes = stop.read_bytes()
+        self.assertEqual(self.tag_cli('resume', *first), (2, [{'error': 'watchdog_stop'}]))
+        self.assertEqual(stop.read_bytes(), stop_bytes)
+        self.assertEqual(state_path.read_bytes(), waiting)
+
+        # The previous candidate's latest record predates request hashes in the
+        # action history. A distinct authorized resume can retain that identity.
+        older = json.loads(waiting)
+        older['resumes'][0].pop('request_sha256')
+        workflow.atomic_json(state_path, older)
+        self.assertEqual(self.tag_cli('resume', *second), (None, [{'status': 'resumed'}]))
+        self.assertEqual(self.tag_cli('run')[1][-1]['waiting_agent']['stage'], 'watchdog_tags')
+        later_wait = state_path.read_bytes()
+        self.assertEqual(self.tag_cli('resume', *first), (None, [{'status': 'already_resumed'}]))
+        self.assertEqual(state_path.read_bytes(), later_wait)
+        self.assertEqual(len(json.loads(later_wait)['resumes']), 2)
+
+    def test_resume_archive_same_inode_byte_drift_blocks_all_run_entries(self):
+        old, new = self.pending_fixture()
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', old)[0], 0)
+        code, (plan,) = self.replacement_plan(old, new)
+        self.assertEqual(code, 0)
+        code, (replaced,) = self.tag_cli('agent-receipts', '--receipt', new, '--expect-pending-sha', plan['pending_sha256'])
+        self.assertEqual(code, 0)
+        stop = self.run/'STOP.json'
+        workflow.atomic_json(stop, {'reason': 'synthetic original stop'})
+        resume = ('--reason', 'synthetic authorized recovery')
+        self.assertEqual(self.tag_cli('resume', *resume), (None, [{'status': 'resumed'}]))
+        state_path = self.run/'state.json'
+        before = state_path.read_bytes()
+        restore = ('--expect-pending-sha', replaced['pending_sha256'])
+        for name in (workflow.RESUME_BEFORE, workflow.RESUME_STOP):
+            with self.subTest(file=name):
+                path = self.run/name
+                original = path.read_bytes()
+                inode = path.stat().st_ino
+                damaged = bytes([original[0] ^ 1]) + original[1:]
+                path.write_bytes(damaged)
+                self.assertEqual(path.stat().st_ino, inode)
+                self.assertTrue(self.tag_cli('status')[1][0]['stopped'])
+                self.assertEqual(self.tag_cli('watchdog')[1][0]['reason'], 'watchdog_stop')
+                self.assertEqual(self.tag_cli('run')[1][0]['reason'], 'watchdog_stop')
+                self.assertEqual(self.tag_cli('tag-restore-pending', *restore),
+                                 (2, [{'status': 'blocked', 'reason': 'watchdog_stop'}]))
+                self.assertEqual(self.tag_cli('tag-compensate'),
+                                 (2, [{'status': 'blocked', 'reason': 'watchdog_stop'}]))
+                self.assertEqual(self.tag_cli('resume', *resume), (2, [{'error': 'stop_resume_interrupted'}]))
+                self.assertEqual(state_path.read_bytes(), before)
+                self.assertEqual(path.read_bytes(), damaged)
+                path.write_bytes(original)
+                self.assertFalse(self.tag_cli('status')[1][0]['stopped'])
+        record = self.run/workflow.RESUME_RECORD
+        saved = self.run/'checkpoint.fixture'
+        record.rename(saved)
+        self.assertTrue(self.tag_cli('status')[1][0]['stopped'])
+        self.assertEqual(self.tag_cli('resume', *resume), (2, [{'error': 'stop_resume_interrupted'}]))
+        self.assertEqual(state_path.read_bytes(), before)
+        saved.rename(record)
+        self.assertEqual(self.tag_cli('tag-restore-pending', *restore)[0], 0)
 
     def test_tag_page_batch_and_final_adoption_fail_closed(self):
         old, new = self.pending_fixture()

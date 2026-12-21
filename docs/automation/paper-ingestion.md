@@ -125,7 +125,7 @@ python3 -m highschoolphysics.ingestion_pipeline agent-receipts --run "$RUN" --ex
 
 正式标签抽查逐项绑定待审提案、原卷/解析预览摘要、页号与图像 SHA-256。受控执行员把经原件核实的冻结 PNG 放入运行目录的 `audit-pages/paper/page-NN.png` 和 `audit-pages/answers/page-NN.png`，私有审核包的 `required_pages` 列出每项需查的角色和页码。审核回执原样填入这些页证，系统在提交和采纳时都重算实际 PNG 的摘要。图片依原件预览生成并按既有冻结件验证，不使用替代或重新编码的图。标签审核批有任何页证错误，本次整批待审核状态不写入。
 
-只有 `create` 为全新运行建立锁。既有 `runner.lock` 缺失时停止并核对运行目录及在途，维护命令不会补建。恢复过程中 `STOP.resume` 与 `resume.before.json` 都维持停止。恢复记录 `resume.last.json` 固定原锁和前后状态摘要。最后将前像重命名为 `resume.last.before.json` 提交恢复，原 STOP 保存在 `resume.last.stop.json`。新 STOP 或原锁被替换时仍阻断，归档证据留存。已写恢复记录时，同一锁下可带相同参数重试 `resume`，由程序核对状态和原 STOP 后完成末次切换。更早中断的状态维持停止，保留文件待核实。CLI 回执输出仅给索引、数量与固定状态，原始回执及题项信息在受控文件和运行日志中核对。
+只有 `create` 为全新运行建立锁。既有 `runner.lock` 缺失时停止并核对运行目录及在途，维护命令不会补建。恢复过程中 `STOP.resume` 与 `resume.before.json` 都维持停止。恢复记录 `resume.last.json` 固定原锁和前后状态摘要。最后将前像重命名为 `resume.last.before.json` 提交恢复，原 STOP 保存在 `resume.last.stop.json`。新 STOP 或原锁被替换时仍阻断，归档证据留存。已写恢复记录时，同一锁下可带相同参数重试 `resume`，由程序核对状态和原 STOP 后完成末次切换。已提交的请求再次执行会只读确认归档及请求历史并返回 `already_resumed`，保留随后产生的审核等待。新 STOP 仍然生效，另一次恢复须写明相应原因。归档文件的 inode 或内容摘要失配时，状态、watchdog 和写入口均维持停止。更早中断的状态维持停止，保留文件待核实。CLI 回执输出仅给索引、数量与固定状态，原始回执及题项信息在受控文件和运行日志中核对。
 
 采纳前可用 `tag-restore-pending --run "$RUN" --expect-db "$DB" --expect-pending-sha "$REPLACEMENT_SHA"` 恢复上一批提案和原回执。`REPLACEMENT_SHA` 取自替换结果。恢复后的批次仍须重新审查。
 

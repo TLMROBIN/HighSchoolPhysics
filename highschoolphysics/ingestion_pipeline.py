@@ -25,8 +25,9 @@ import zipfile
 
 from . import document_ingestion as ingestion, ingestion_tags, question_bank, verified_paper
 from .batch_files import (
-    BatchArgumentParser, Halt, RESUME_BEFORE, RESUME_RECORD, RESUME_STOP, atomic_json, check_lock, digest_file,
-    emit_json, entry, failure_code, inode_id, locked, observe_lock, require_same_entry, resume_matches, resume_record, stopped,
+    BatchArgumentParser, Halt, RESUME_BEFORE, RESUME_RECORD, RESUME_STATE_LIMIT, RESUME_STOP, RESUME_STOP_LIMIT,
+    atomic_json, check_lock, digest_file,
+    emit_json, entry, failure_code, inode_id, locked, observe_lock, require_same_entry, resume_archive_sha, resume_matches, resume_record, stopped,
     structured_cli, sync_directory,
 )
 from .db import connect
@@ -2061,27 +2062,17 @@ def read_stop_for_resume(path, original):
         opened = os.fstat(stream.fileno())
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, original):
             raise Halt('stop_entry_changed')
-        return stream.read()
+        data = stream.read(RESUME_STOP_LIMIT+1)
+        if len(data) > RESUME_STOP_LIMIT:
+            raise Halt('stop_entry_invalid')
+        return data
 
-
-def verify_resume(pipeline, record, before_name):
-    directory = pipeline.directory
-    before = directory/before_name
-    if (not resume_matches(directory, record, before.name)
-            or digest_file(before) != record['before_sha256']
-            or digest_file(pipeline.path) != record['after_sha256']):
-        raise Halt('stop_resume_interrupted')
-    archived_stop = directory/RESUME_STOP
-    if record['stop_inode'] is not None:
-        original = entry(archived_stop)
-        if (original is None or inode_id(original) != record['stop_inode']
-                or hashlib.sha256(read_stop_for_resume(archived_stop, original)).hexdigest() != record['stop_sha256']):
-            raise Halt('stop_resume_interrupted')
 
 def finish_resume(pipeline, record):
     directory = pipeline.directory
     before = directory/'resume.before.json'
-    verify_resume(pipeline, record, before.name)
+    if not resume_matches(directory, record, before.name) or digest_file(pipeline.path) != record['after_sha256']:
+        raise Halt('stop_resume_interrupted')
     check_lock(directory)
     if entry(directory/'STOP.json') is not None or entry(directory/'STOP.resume') is not None:
         raise Halt('stop_entry_changed')
@@ -2105,16 +2096,18 @@ def resume_run(pipeline, reason, agent_handoff, lock_info):
                 or stopped_entry is not None or entry(held_path) is not None):
             raise Halt('stop_resume_interrupted')
         finish_resume(pipeline, previous)
-        return
-    if previous is not None and not resume_matches(pipeline.directory, previous):
-        raise Halt('stop_resume_interrupted')
+        return 'resumed'
+    history = pipeline.state.get('resumes', [])
+    if previous is not None:
+        if not resume_matches(pipeline.directory, previous):
+            raise Halt('stop_resume_interrupted')
+        # Committed request identity belongs to the archive and history. Normal
+        # runner progress may change state.json, including a new audit wait.
+        if (previous['request_sha256'] == request
+                or any(item.get('request_sha256') == request for item in history)):
+            return 'already_resumed'
     stop_sha = None
-    if stopped_entry is None:
-        if (previous is not None and previous.get('request_sha256') == request
-                and previous.get('after_sha256') == digest_file(pipeline.path)):
-            verify_resume(pipeline, previous, RESUME_BEFORE)
-            return
-    else:
+    if stopped_entry is not None:
         original_stop = read_stop_for_resume(stop_path, stopped_entry)
         stop_sha = hashlib.sha256(original_stop).hexdigest()
         original_reason = str(json.loads(original_stop).get('reason', ''))
@@ -2124,7 +2117,10 @@ def resume_run(pipeline, reason, agent_handoff, lock_info):
             raise Halt('explicit_agent_handoff_required')
     for item_id in pipeline.state.get('agent_visual_paper_corrections', {}):
         pipeline.state.get('reviewed_paper', {}).pop(item_id, None)
-    pipeline.state.setdefault('resumes', []).append({'at': time.time(), 'reason': reason})
+    history = pipeline.state.setdefault('resumes', [])
+    if previous is not None and history:
+        history[-1].setdefault('request_sha256', previous['request_sha256'])
+    history.append({'at': time.time(), 'reason': reason, 'request_sha256': request})
     reviews = pipeline.state.get('reviews', {})
     prefix = {'review_paper': 'paper-', 'review_answers': 'answers-',
         'watchdog_content': 'watchdog_content-', 'watchdog_tags': 'watchdog_tags-'}.get(pipeline.state['stage'])
@@ -2163,6 +2159,8 @@ def resume_run(pipeline, reason, agent_handoff, lock_info):
     sync_directory(pipeline.directory)
     pipeline.state['updated_at'] = time.time()
     try:
+        before_inode = inode_id(before_path.stat())
+        before_sha = resume_archive_sha(before_path, before_inode, RESUME_STATE_LIMIT)
         atomic_json(pipeline.path, pipeline.state, before_replace=prepare_commit)
         check_held_stop()
     except Exception:
@@ -2191,25 +2189,26 @@ def resume_run(pipeline, reason, agent_handoff, lock_info):
     # durable record fences that commit to the original lock and archived
     # inode, so a replacement lock cannot inherit permission to run.
     record = {
-        'version': 1, 'lock_inode': inode_id(lock_info), 'before_inode': inode_id(before_path.stat()),
-        'before_sha256': digest_file(before_path), 'after_sha256': digest_file(pipeline.path),
+        'version': 1, 'lock_inode': inode_id(lock_info), 'before_inode': before_inode,
+        'before_sha256': before_sha, 'after_sha256': digest_file(pipeline.path),
         'stop_inode': inode_id(stopped_entry) if stopped_entry is not None else None,
         'stop_sha256': stop_sha, 'request_sha256': request,
     }
     atomic_json(pipeline.directory/RESUME_RECORD, record, before_replace=before_finish)
     finish_resume(pipeline, record)
+    return 'resumed'
 
 
 def resume_locked(args):
     with locked(args.run, create=False) as lock:
-        pipeline = Pipeline(args.run)
+        pipeline = Pipeline(args.run, read_only=True)
         try:
-            resume_run(pipeline, args.reason, args.agent_handoff, os.fstat(lock.fileno()))
+            outcome = resume_run(pipeline, args.reason, args.agent_handoff, os.fstat(lock.fileno()))
         finally:
             pipeline.close()
     if stopped(pipeline.directory):
         raise Halt('watchdog_stop')
-    emit_json({'status': 'resumed'})
+    emit_json({'status': outcome})
 
 
 
