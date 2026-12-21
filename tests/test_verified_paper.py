@@ -12,7 +12,8 @@ from PIL import Image
 from highschoolphysics import document_ingestion, document_worker, ingestion_pipeline as workflow
 from highschoolphysics.db import connect
 from tests import test_ingestion_pipeline as fixtures
-from highschoolphysics import verified_paper
+from highschoolphysics import student_learning, verified_paper
+from highschoolphysics.repository import PhysicsRepository
 
 
 def twenty_questions(*args, **kwargs):
@@ -114,6 +115,39 @@ class VerifiedPaperTests(unittest.TestCase):
         old, new = self.pending_fixture()
         state_path = self.run/'state.json'
         before = state_path.read_bytes()
+        db_before = connect(self.db)
+        self.addCleanup(db_before.close)
+        undo = verified_paper.rollback(self.run)['token']
+        student_learning.migrate(db_before)
+        student = dict(db_before.execute("select * from users where role='student' and status='active' limit 1").fetchone())
+        repo = PhysicsRepository(db_before)
+        qid = json.loads(old.read_bytes())[0]['questions'][0]['question_id']
+        trial = student_learning.api(repo, student, 'bank-start',
+                                     {'question_id': qid, 'request_key': 'synthetic published question trial'})
+        trial_id = trial['url'].split('=', 1)[1]
+        submitted = student_learning.api(repo, student, 'bank-submit', {'trial_id': trial_id, 'answer': 'B'})
+        self.assertEqual(submitted['outcome'], 'wrong')
+        student_learning.api(repo, student, 'bank-add-wrong', {'trial_id': trial_id})
+        history = student_learning.owned_trial(db_before, student, trial_id)
+        self.assertEqual((history['question_id'], history['question_version']), (qid, 1))
+        self.assertTrue(history['revision_id'])
+        self.assertEqual(db_before.execute('pragma foreign_keys').fetchone()[0], 1)
+        db_dump = tuple(db_before.iterdump())
+        tag_writes = ('INSERT INTO "question_tags"', 'INSERT INTO "question_tag_revisions"',
+                      'INSERT INTO "audit_events"', 'INSERT INTO "content_operation_keys"')
+
+        def check_untouched_tables(reference_dump):
+            self.assertEqual([line for line in db_before.iterdump() if not line.startswith(tag_writes)],
+                             [line for line in reference_dump if not line.startswith(tag_writes)])
+            self.assertEqual(student_learning.owned_trial(db_before, student, trial_id), history)
+            self.assertEqual(db_before.execute('pragma foreign_key_check').fetchall(), [])
+
+        for token in (None, undo):
+            with self.assertRaisesRegex(workflow.Halt, r'external_paper_reference: student_bank_trials\.question_id'):
+                verified_paper.rollback(self.run, token=token)
+        self.assertEqual(state_path.read_bytes(), before)
+        self.assertEqual(tuple(db_before.iterdump()), db_dump)
+
         bad = self.root/'bad.json'
         payload = json.loads(old.read_text())
         payload[-1]['binding']['sources'].pop('answers')
@@ -121,10 +155,9 @@ class VerifiedPaperTests(unittest.TestCase):
         self.assertEqual(self.tag_cli('agent-receipts', '--receipt', bad)[0], 2)
         self.assertEqual(state_path.read_bytes(), before)
         self.assertEqual(self.tag_cli('agent-receipts', '--receipt', old)[0], 0)
+        self.assertEqual(self.tag_cli('run')[1][0]['stage'], 'watchdog_tags')
+        self.assertEqual(self.tag_cli('run')[1][0]['waiting_agent']['stage'], 'watchdog_tags')
         before = state_path.read_bytes()
-        db_before = connect(self.db)
-        self.addCleanup(db_before.close)
-        db_dump = tuple(db_before.iterdump())
         with workflow.locked(self.run):
             self.assertEqual(self.replacement_plan(old, new),
                              (2, [{'status': 'blocked', 'reason': 'runner_already_active'}]))
@@ -132,7 +165,7 @@ class VerifiedPaperTests(unittest.TestCase):
         self.assertEqual(code, 0, plan)
         self.assertEqual((plan['receipts'], plan['questions'], plan['publication_tables']), (20, 20, 12))
         self.assertEqual(state_path.read_bytes(), before)
-        replace = ('--receipt', new, '--expect-pending-sha', plan['pending_sha256'],
+        replace = ('--expect-db', self.db, '--receipt', new, '--expect-pending-sha', plan['pending_sha256'],
                    '--expect-publication-sha', plan['publication_sha256'],
                    '--expect-receipt-sha', workflow.digest_file(new))
 
@@ -160,7 +193,8 @@ class VerifiedPaperTests(unittest.TestCase):
         receipt['reviewer'] = 'independent fixture reviewer'
         workflow.atomic_json(audit_file, [receipt])
         self.assertEqual(self.tag_cli('agent-receipts', '--receipt', audit_file)[0], 0)
-        restore = ('--expect-pending-sha', replaced['pending_sha256'])
+        restore = ('--expect-db', self.db, '--expect-pending-sha', replaced['pending_sha256'],
+                   '--expect-publication-sha', plan['publication_sha256'])
         code, (restored,) = self.tag_cli('tag-restore-pending', *restore)
         self.assertEqual((code, restored['status']), (0, 'restored'))
         snapshot = json.loads(state_path.read_bytes())
@@ -195,11 +229,27 @@ class VerifiedPaperTests(unittest.TestCase):
         self.assertNotIn('result', checkpoint['actions']['adopt_tags'])
         self.assertEqual(self.tag_cli('run', '--steps', 2, '--interval', 0)[1][-1]['stage'], 'complete')
         self.assertFalse(self.tag_cli('watchdog')[1][0]['stopped'])
+        check_untouched_tables(db_dump)
+        later = student_learning.api(repo, student, 'bank-start',
+                                     {'question_id': qid, 'request_key': 'synthetic trial after tag adoption'})
+        later_id = later['url'].split('=', 1)[1]
+        student_learning.api(repo, student, 'bank-submit', {'trial_id': later_id, 'answer': 'B'})
+        later_history = student_learning.owned_trial(db_before, student, later_id)
+        self.assertNotEqual(later_history['tags_json'], history['tags_json'])
+        before_compensation = tuple(db_before.iterdump())
+        selected = ('--expect-db', self.db, '--question-id', qid)
+        code, (preview,) = self.tag_cli('tag-compensate', *selected)
+        self.assertEqual((code, preview['pending']), (0, 1))
+        compensate = (*selected, '--expect-compensation-sha', preview['compensation_sha256'])
+        self.assertEqual(self.tag_cli('tag-compensate', *compensate)[1][0]['restored'], 1)
+        self.assertEqual(self.tag_cli('tag-compensate', *compensate)[1][0]['status'], 'already_compensated')
         code, (preview,) = self.tag_cli('tag-compensate')
-        self.assertEqual((code, preview['pending']), (0, 20))
+        self.assertEqual((code, preview['pending']), (0, 19))
         code, (restored,) = self.tag_cli('tag-compensate', '--expect-compensation-sha', preview['compensation_sha256'])
-        self.assertEqual((code, restored['restored']), (0, 20))
+        self.assertEqual((code, restored['restored']), (0, 19))
         self.assertEqual(self.tag_cli('watchdog')[1][0]['compensated_questions'], 20)
+        check_untouched_tables(before_compensation)
+        self.assertEqual(student_learning.owned_trial(db_before, student, later_id), later_history)
 
     def test_stop_directory_entries_and_lock_replacement_fail_closed(self):
         from highschoolphysics import ingestion_tags

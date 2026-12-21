@@ -175,7 +175,7 @@ def publication_guard(p, expected=None):
         raise Halt('publication_receipt_changed')
     previews = verified_paper._verify_sources(p)
     scope, operation_row = verified_paper._verify_scope(p, journal, previews)
-    verified_paper._check_json_references(c, scope, journal['result'], operation_row)
+    verified_paper._check_json_references(c, scope, journal['result'], operation_row, tag_only=True)
     return fingerprint, previews
 
 
@@ -298,8 +298,6 @@ def required_audit_ids(p, items, *, require_done=False):
 def preflight(p, old, new, expected_publication=None):
     """Read-only transaction + runner lock supplied by the CLI."""
     check_pending_stage(p)
-    if p.state['stage'] != 'generate_tags':
-        raise Halt('tag_preflight_wrong_stage')
     fingerprint, previews = publication_guard(p, expected_publication)
     items = p.validate_inventory()
     current = validate_batch(p, old, items, previews)

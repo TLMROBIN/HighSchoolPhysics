@@ -320,7 +320,7 @@ def reconcile(pipeline):
     return True
 
 
-def _check_json_references(c, scope, result, operation_row):
+def _check_json_references(c, scope, result, operation_row, *, tag_only=False):
     """Some durable references are serialized and have no SQLite foreign key."""
     identifiers = {result['paper_id']}
     for table in ('questions', 'papers', 'question_content_groups', 'question_content_revisions', 'exam_assets'):
@@ -335,6 +335,10 @@ def _check_json_references(c, scope, result, operation_row):
         name = '"' + table.replace('"', '""') + '"'
         for column in c.execute(f'pragma table_info({name})').fetchall():
             field_name = column['name']
+            # Tag maintenance leaves the question, content revision and frozen
+            # student trial intact. Whole-paper undo still scans both references.
+            if tag_only and table == 'student_bank_trials' and field_name in ('question_id', 'revision_id'):
+                continue
             if not field_name.endswith(('_json', '_id')):
                 continue
             field = 't."' + field_name.replace('"', '""') + '"'
