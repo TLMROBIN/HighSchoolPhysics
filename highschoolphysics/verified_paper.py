@@ -7,7 +7,7 @@ import re
 from hashlib import sha256
 
 from . import document_ingestion as ingestion
-from .batch_files import BatchArgumentParser, Halt, failure_code, locked
+from .batch_files import BatchArgumentParser, Halt, emit_json, failure_code, locked, structured_cli
 from .document_models import canonical_sha256
 from .errors import DomainError
 
@@ -72,7 +72,7 @@ def restore_sources(run, *, apply=False):
     """Restore only the exact answer spans in the accepted prepublication revision."""
     from .ingestion_pipeline import Pipeline
 
-    with locked(run):
+    with locked(run, create=False):
         pipeline = Pipeline(run)
         try:
             return _restore_sources(pipeline, apply)
@@ -352,7 +352,7 @@ def rollback(run, *, token=None):
     """Preview and optionally apply the exact inverse of one journaled publication."""
     from .ingestion_pipeline import Pipeline
 
-    with locked(run):
+    with locked(run, create=False):
         pipeline = Pipeline(run)
         try:
             return _rollback(pipeline, token)
@@ -451,6 +451,7 @@ def _rollback(pipeline, token):
         raise
 
 
+@structured_cli
 def main(argv=None):
     parser = BatchArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -474,16 +475,17 @@ def main(argv=None):
         else:
             from .ingestion_pipeline import Pipeline
 
-            with locked(args.run):
+            with locked(args.run, create=False):
                 pipeline = Pipeline(args.run)
                 try:
                     result = arm(pipeline)
                 finally:
                     pipeline.close()
-        print(json.dumps(result, ensure_ascii=False))
+        emit_json({key: value for key, value in result.items()
+                   if key in {'status', 'candidate_count', 'source_count', 'question_count', 'receipt_version', 'token'}})
         return 0
     except (Halt, DomainError, OSError, sqlite3.Error, ValueError, KeyError) as exc:
-        print(json.dumps({'error': failure_code(exc)}, ensure_ascii=False))
+        emit_json({'error': failure_code(exc)})
         return 2
 
 

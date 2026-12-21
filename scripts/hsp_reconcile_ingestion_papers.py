@@ -18,7 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from highschoolphysics import question_bank
-from highschoolphysics.batch_files import entry as filesystem_entry
+from highschoolphysics.batch_files import stopped
 from highschoolphysics.db import connect
 from highschoolphysics.document_models import canonical_sha256
 from highschoolphysics.repository import PhysicsRepository
@@ -35,7 +35,7 @@ def read_state(root: Path, name: str) -> dict:
     state = json.loads(path.read_text(encoding="utf-8"))
     if state.get("stage") != "complete":
         raise ReconcileError(f"run_not_complete:{name}:{state.get('stage')}")
-    if filesystem_entry(path.parent / "STOP.json") is not None:
+    if stopped(path.parent):
         raise ReconcileError(f"completed_run_has_stop:{name}")
     if not state.get("report", {}).get("main_questions"):
         raise ReconcileError(f"completed_run_report_missing:{name}")
@@ -210,8 +210,7 @@ def audit_superseded_runs(root: Path, conn, entries: list[dict]) -> list[dict]:
         missing = [number for number in numbers if number not in replacement_items]
         if missing:
             raise ReconcileError(f"superseded_question_not_replaced:{name}:{missing}")
-        stop_path = path.parent / "STOP.json"
-        stop_reason = "watchdog_stop" if filesystem_entry(stop_path) is not None else ""
+        stop_reason = "watchdog_stop" if stopped(path.parent) else ""
         audited.append({
             "run": name, "stage": old.get("stage"), "stop_reason": stop_reason,
             "question_numbers": numbers, "replacement_runs": replacements,

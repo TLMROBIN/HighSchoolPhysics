@@ -123,6 +123,10 @@ python3 -m highschoolphysics.ingestion_pipeline agent-receipts --run "$RUN" --ex
 
 `PUBLICATION_SHA` 是标签预检输出的发布绑定摘要，以既有 arm 回执摘要另行派生。`PENDING_SHA` 取自本次预检。替换在同一个状态文件更新中登记整批提案与页面证据，保留前一批及失效的标签抽查。进入 `watchdog_tags` 后用 `agent-packet` 导出新包，交独立审核人按原卷和解析页完成抽查，再用 `agent-receipts` 提交抽查回执。使用 `run` 推进并由正式 `watchdog` 回读。发现阻断时保留首个 STOP。watchdog 和状态命令只返回状态与固定代码，详细证据保存在运行目录。STOP 路径上的任何目录项都会阻断。
 
+正式标签抽查逐项绑定待审提案、原卷/解析预览摘要、页号与图像 SHA-256。受控执行员把经原件核实的冻结 PNG 放入运行目录的 `audit-pages/paper/page-NN.png` 和 `audit-pages/answers/page-NN.png`，私有审核包的 `required_pages` 列出每项需查的角色和页码。审核回执原样填入这些页证，系统在提交和采纳时都重算实际 PNG 的摘要。图片依原件预览生成并按既有冻结件验证，不使用替代或重新编码的图。标签审核批有任何页证错误，本次整批待审核状态不写入。
+
+只有 `create` 为全新运行建立锁。既有 `runner.lock` 缺失时停止并核对运行目录及在途，维护命令不会补建。恢复过程中 `STOP.resume` 与 `resume.before.json` 都维持停止。发现遗留文件时保留新旧停止证据和状态前像，在核实锁及是否已落盘后按受控流程处理。CLI 回执输出仅给索引、数量与固定状态，原始回执及题项信息在受控文件和运行日志中核对。
+
 采纳前可用 `tag-restore-pending --run "$RUN" --expect-db "$DB" --expect-pending-sha "$REPLACEMENT_SHA"` 恢复上一批提案和原回执。`REPLACEMENT_SHA` 取自替换结果。恢复后的批次仍须重新审查。
 
 ### 精确补偿已采纳标签

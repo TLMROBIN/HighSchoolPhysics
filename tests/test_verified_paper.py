@@ -102,7 +102,6 @@ class VerifiedPaperTests(unittest.TestCase):
         workflow.atomic_json(old, receipts)
         revised = copy.deepcopy(receipts)
         revised[0]['note'] += ' 说明修订后仍选择同样的标签。'
-        revised[0]['pages']['answers'].append({'page': 2, 'page_image_sha256': 'b'*64})
         workflow.atomic_json(new, revised)
         return old, new
 
@@ -286,6 +285,110 @@ class VerifiedPaperTests(unittest.TestCase):
         self.addCleanup(c.close)
         self.assertIsNone(c.execute("select 1 from content_operation_keys where operation='ingestion_tag_adoption'").fetchone())
 
+    def test_missing_existing_lock_and_changed_resume_marker_leave_state_unchanged(self):
+        old, new = self.pending_fixture()
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', old)[0], 0)
+        code, (plan,) = self.replacement_plan(old, new)
+        self.assertEqual(code, 0)
+        path = self.run/'state.json'
+        before = path.read_bytes()
+        lock = self.run/'runner.lock'
+        lock.rename(lock.with_suffix('.original'))
+        for command, args in (
+            ('agent-receipts', ('--receipt', new, '--expect-pending-sha', plan['pending_sha256'])),
+            ('tag-restore-pending', ('--expect-pending-sha', plan['pending_sha256'])),
+            ('tag-compensate', ('--expect-compensation-sha', '1'*64)),
+            ('run', ()),
+            ('resume', ('--reason', 'synthetic explicit resume')),
+        ):
+            self.assertEqual(self.tag_cli(command, *args)[0], 2)
+            self.assertFalse(lock.exists())
+            self.assertEqual(path.read_bytes(), before)
+        with self.assertRaisesRegex(workflow.Halt, 'run_already_exists'):
+            workflow.create_run(self.run, self.db, self.actor, self.paper)
+        self.assertFalse(lock.exists())
+        lock.with_suffix('.original').rename(lock)
+        stop = self.run/'STOP.json'
+        workflow.atomic_json(stop, {'reason': 'previous stop'})
+        actual_write = workflow.atomic_json
+
+        def swap_before_write(file, value, **kwargs):
+            if Path(file).resolve() == path.resolve():
+                actual_write(stop, {'reason': 'replacement stop'})
+            return actual_write(file, value, **kwargs)
+
+        with patch.object(workflow, 'atomic_json', side_effect=swap_before_write):
+            self.assertEqual(self.tag_cli('resume', '--reason', 'synthetic explicit resume')[0], 2)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(json.loads(stop.read_bytes())['reason'], 'replacement stop')
+        self.assertFalse((self.run/'resume.before.json').exists())
+
+        actual_replace = workflow.os.replace
+        inserted = False
+
+        def stop_after_commit_fence(src, dest):
+            nonlocal inserted
+            if Path(dest).resolve() == path.resolve() and not inserted:
+                inserted = True
+                self.assertTrue((self.run/'STOP.resume').is_file())
+                actual_write(stop, {'reason': 'late independent stop'})
+            return actual_replace(src, dest)
+
+        with patch.object(workflow.os, 'replace', side_effect=stop_after_commit_fence):
+            self.assertEqual(self.tag_cli('resume', '--reason', 'synthetic explicit resume')[0], 2)
+        self.assertTrue(inserted)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(json.loads(stop.read_bytes())['reason'], 'late independent stop')
+        self.assertEqual(json.loads((self.run/'STOP.resume').read_bytes())['reason'], 'replacement stop')
+
+    def test_tag_page_batch_and_final_adoption_fail_closed(self):
+        old, new = self.pending_fixture()
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', old)[0], 0)
+        code, (plan,) = self.replacement_plan(old, new)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', new, '--expect-pending-sha',
+                                      plan['pending_sha256'])[0], 0)
+        self.assertEqual(self.tag_cli('run')[1][0]['stage'], 'watchdog_tags')
+        packet = self.root/'audit-packet.json'
+        self.tag_cli('agent-packet', '--output', packet)
+        audits = [dict(self.audit_receipt(item), reviewer='independent fixture reviewer')
+                  for item in json.loads(packet.read_bytes())['items']]
+        bad = copy.deepcopy(audits)
+        bad[-1]['pages']['answers'][0] = {'page': 999, 'page_image_sha256': '7'*64}
+        receipt = self.root/'audit-receipts.json'
+        path = self.run/'state.json'
+        before = path.read_bytes()
+        workflow.atomic_json(receipt, bad)
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', receipt),
+                         (2, [{'accepted': [], 'rejected': [{'reason': 'tag_audit_pages_changed'}]}]))
+        self.assertEqual(path.read_bytes(), before)
+
+        workflow.atomic_json(receipt, audits)
+        code, (public,) = self.tag_cli('agent-receipts', '--receipt', receipt)
+        self.assertEqual(code, 0)
+        self.assertEqual(public['accepted'], [{'index': i} for i in range(len(audits))])
+        self.assertEqual(self.tag_cli('run')[1][0]['stage'], 'adopt_tags')
+        image = self.run/'audit-pages'/'answers'/'page-01.png'
+        image.write_bytes(b'changed after the audit')
+        before_adoption = path.read_bytes()
+        self.assertEqual(self.tag_cli('run')[1][0]['reason'], 'tag_audit_page_file_changed')
+        self.assertEqual(path.read_bytes(), before_adoption)
+        c = connect(self.db)
+        self.addCleanup(c.close)
+        self.assertIsNone(c.execute("select 1 from content_operation_keys where operation='ingestion_tag_adoption'").fetchone())
+
+    def test_cli_malformed_state_has_structured_private_failure(self):
+        path = self.run/'state.json'
+        state = json.loads(path.read_bytes())
+        state['waiting_agent'] = 'private synthetic path /private/fixture'
+        workflow.atomic_json(path, state)
+        from contextlib import redirect_stderr
+
+        for command in ('status', 'watchdog'):
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(self.tag_cli(command), (2, [{'error': 'invalid_run_state'}]))
+            self.assertEqual(err.getvalue(), '')
+
     def test_partial_legacy_pending_batch_restores_without_leaving_new_rows(self):
         from highschoolphysics import ingestion_tags
 
@@ -442,7 +545,7 @@ class VerifiedPaperTests(unittest.TestCase):
                          'verified_publication_arm_required')
         self.assertEqual(tuple(p.conn.iterdump()), before)
 
-        self.assertEqual(invoke(workflow.main, 'resume', '--reason', 'Arm before publishing'), (None, 'resumed\n'))
+        self.assertEqual(invoke(workflow.main, 'resume', '--reason', 'Arm before publishing'), (None, '{"status": "resumed"}\n'))
         status, output = invoke(verified_paper.main, 'arm')
         self.assertEqual((status, json.loads(output)['status']), (0, 'armed'))
         self.assertEqual(tuple(p.conn.iterdump()), before)

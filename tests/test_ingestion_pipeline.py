@@ -66,7 +66,14 @@ class PipelineTests(unittest.TestCase):
         workflow.create_run(self.run, self.db, self.actor, self.paper)
 
     def tag_proposal_receipt(self, entry):
-        receipt=self.audit_receipt(entry)
+        from PIL import Image
+
+        receipt = self.audit_receipt(entry)
+        for index, role in enumerate(('paper', 'answers')):
+            file = self.run/'audit-pages'/role/'page-01.png'
+            file.parent.mkdir(parents=True, exist_ok=True)
+            Image.new('RGB', (2, 2), (index, 0, 0)).save(file)
+            receipt['pages'][role] = [{'page': 1, 'page_image_sha256': workflow.digest_file(file)}]
         receipt['questions']=[{**q,'knowledge':[self.knowledge],'ability':[],'literacy':[]}
                               for q in entry['packet']['questions']]
         return receipt
@@ -74,7 +81,8 @@ class PipelineTests(unittest.TestCase):
     def audit_receipt(self, entry):
         return {'binding':entry['binding'],'reviewer':'fixture Agent',
                 'note':'在已固定的原卷与解析页逐项复核了题文和当前核验项目。仅为自动测试夹具。',
-                'pages':{role:[{'page':1,'page_image_sha256':'a'*64}] for role in entry['binding']['sources']},
+                'pages':entry['packet'].get('required_pages') or
+                        {role:[{'page':1,'page_image_sha256':'a'*64}] for role in entry['binding']['sources']},
                 'verdict':'pass','checks':{k:True for k in ('number','stem','options','formulas','figures',
                                                           'children','answer','tags')}}
 
@@ -165,6 +173,8 @@ class PipelineTests(unittest.TestCase):
                             receipt=self.tag_proposal_receipt(entry)
                         else:
                             receipt=self.audit_receipt(entry)
+                            if stage == 'watchdog_tags':
+                                receipt['reviewer'] = 'independent fixture reviewer'
                             bad=copy.deepcopy(receipt)
                             bad['binding']['review_revision']+=1
                             with self.assertRaisesRegex(workflow.Halt,'binding_changed'):

@@ -2,6 +2,9 @@
 
 import hashlib
 import json
+import os
+import re
+import stat
 import time
 
 from . import document_ingestion as ingestion, question_bank, verified_paper
@@ -184,6 +187,74 @@ FULL_2023B_SOURCES = {
 }
 
 
+# Frozen per-item role/page maps for the independently verified 2023B batches.
+FULL_2023B_PAGE_MAPS = {
+    'a214ddd9a56dbfc8303ca12693405a19df01b5aecc30173bedd93b2311154402',
+    'e4035c613cc187dfbb177845c32f7cae1aed4bc4326351c39a45b0ef6ec064ed',
+}
+
+
+def page_map(pages):
+    if not isinstance(pages, dict) or set(pages) != {'paper', 'answers'}:
+        raise Halt('tag_audit_pages_changed')
+    result = {}
+    for role, refs in pages.items():
+        seen = {}
+        if not isinstance(refs, list) or not refs:
+            raise Halt('tag_audit_pages_changed')
+        for ref in refs:
+            if not isinstance(ref, dict):
+                raise Halt('tag_audit_pages_changed')
+            number, fingerprint = ref.get('page'), ref.get('page_image_sha256')
+            if (type(number) is not int or number < 1 or number in seen
+                    or not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-f]{64}', fingerprint)):
+                raise Halt('tag_audit_pages_changed')
+            seen[number] = fingerprint
+        result[role] = sorted(seen.items())
+    return result
+
+
+def frozen_audit_pages(p):
+    candidates = p.state.get('agent_tag_proposal_receipts', {})
+    pages = {item_id: page_map(receipt['pages']) for item_id, receipt in candidates.items()}
+    if source_hashes(p.state) == FULL_2023B_SOURCES and canonical_sha256(pages) not in FULL_2023B_PAGE_MAPS:
+        raise Halt('tag_audit_pages_changed')
+    for role in ('paper', 'answers'):
+        layout, _ = p.layout(p.state[role+'_task'])
+        allowed = {page['page'] for page in layout['pages']}
+        if any(number not in allowed for refs in pages.values() for number, _ in refs[role]):
+            raise Halt('tag_audit_pages_changed')
+    return pages
+
+
+def verify_audit_page_files(p, scope):
+    root = p.directory/'audit-pages'
+    if root.resolve() != root:
+        raise Halt('tag_audit_page_file_changed')
+    limit = 25*1024*1024
+    seen = set()
+    for pages in scope:
+        for role, references in pages.items():
+            for number, fingerprint in references:
+                key = (role, number, fingerprint)
+                if key in seen:
+                    continue
+                path = root/role/f'page-{number:02d}.png'
+                try:
+                    if path.resolve() != path:
+                        raise Halt('tag_audit_page_file_changed')
+                    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as file:
+                        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                            raise Halt('tag_audit_page_file_changed')
+                        data = file.read(limit+1)
+                except OSError as exc:
+                    raise Halt('tag_audit_page_file_changed') from exc
+                if (len(data) > limit or not data.startswith(b'\x89PNG\r\n\x1a\n')
+                        or hashlib.sha256(data).hexdigest() != fingerprint):
+                    raise Halt('tag_audit_page_file_changed')
+                seen.add(key)
+
+
 def source_hashes(state):
     return {role: info['sha256'] for role, info in state['paper']['files'].items()}
 
@@ -336,6 +407,8 @@ def adopt(p, payload):
                 raise Halt('manual_tags_preserved')
         if p.repo.active_ontology_version() is None:
             raise Halt('active_tag_ontology_missing')
+        if p.reviewer is None and 'adopt_tags' in p.state.get('actions', {}):
+            p.require_current_tag_audits(p.validate_inventory())
         result = question_bank._save_tags(p.repo, p.actor, payload)
         for qid, item in before.items():
             item['after'] = tag_rows(c, qid)

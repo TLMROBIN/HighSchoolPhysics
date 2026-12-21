@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from . import document_ingestion as ingestion, ingestion_tags, question_bank, verified_paper
-from .batch_files import BatchArgumentParser, Halt, atomic_json, check_lock, digest_file, entry, failure_code, locked, observe_lock, require_same_entry
+from .batch_files import BatchArgumentParser, Halt, atomic_json, check_lock, digest_file, emit_json, entry, failure_code, locked, observe_lock, require_same_entry, stopped, structured_cli, sync_directory
 from .db import connect
 from .document_models import canonical_sha256, validate_question_document, ASSET_URI_RE
 from .repository import PhysicsRepository
@@ -310,23 +310,34 @@ class Pipeline:
     def close(self):
         self.conn.close()
 
-    def save(self, *, stop_guard=False):
+    def save(self, *, stop_guard=False, final_check=None):
         self.state['updated_at'] = time.time()
-        guard = self.check_stop if stop_guard else lambda: check_lock(self.directory)
+
+        def guard():
+            if final_check is not None:
+                final_check()
+            if stop_guard:
+                self.check_stop()
+            else:
+                check_lock(self.directory)
+
         atomic_json(self.path, self.state, before_replace=guard)
 
     def check_stop(self):
         check_lock(self.directory)
-        if entry(self.directory/'STOP.json') is not None:
+        if stopped(self.directory):
             raise Halt('watchdog_stop')
         for info in self.state['paper']['files'].values():
             if digest_file(info['path']) != info['sha256']:
                 raise Halt('source_file_changed')
         check_lock(self.directory)
-        if entry(self.directory/'STOP.json') is not None:
+        if stopped(self.directory):
             raise Halt('watchdog_stop')
 
     def halt(self, reason):
+        check_lock(self.directory)
+        if stopped(self.directory):
+            return
         atomic_json(self.directory/'STOP.json', {'reason': reason, 'at': time.time(), 'stage': self.state['stage']},
                     exclusive=True, before_replace=lambda: check_lock(self.directory))
 
@@ -1382,6 +1393,8 @@ class Pipeline:
             sample = ingestion_tags.required_audit_ids(self, items)
         else:
             if 'sample' not in self.state:
+                if tags:
+                    raise Halt('tag_watchdog_sample_changed')
                 self.state['sample'] = self.source_watchdog_sample(items)
                 self.save()
             sample = self.state['sample']
@@ -1435,8 +1448,8 @@ class Pipeline:
                             '核对已登记的来源纠错和待补小问，保留具体抽查观察。')}
         if tags:
             packet['response_contract']['instruction'] = '核对实际标签与设问的关联，使用启用目录中的名称和路径。'
-            if self.state.get('pending_tag_history'):
-                packet.update(self.tag_watchdog_binding(item))
+            packet.update(self.tag_watchdog_binding(item))
+            packet['required_pages'] = self.state['agent_tag_proposal_receipts'][item['id']]['pages']
             packet['tag_proposals'] = {qid: self.state['tag_proposals'][qid] for qid in item['published_question_ids']}
             catalog = question_bank.taxonomy(self.repo, self.actor)
             # Only selected IDs with their authoritative names/paths. Passing the
@@ -1531,12 +1544,12 @@ class Pipeline:
                 'document_sha256':canonical_sha256(item['document']),'review_revision':item['review_revision'],
                 'sources':{role:{key:value for key,value in info.items() if key != 'preview_key'}
                            for role,info in previews.items()}}
-        if binding['stage'] == 'watchdog_tags' and self.state.get('pending_tag_history'):
+        if binding['stage'] == 'watchdog_tags':
             binding.update(self.tag_watchdog_binding(item))
         return binding
 
     def tag_watchdog_binding(self, item):
-        return {'pending_batch_sha256': canonical_sha256([len(self.state['pending_tag_history']),
+        return {'pending_batch_sha256': canonical_sha256([len(self.state.get('pending_tag_history', [])),
                                                         self.state['agent_tag_proposal_receipts']]),
                 'tag_proposals_sha256': canonical_sha256(
                     {qid: self.state['tag_proposals'][qid] for qid in item['published_question_ids']})}
@@ -1588,7 +1601,7 @@ class Pipeline:
                     or not re.fullmatch(r'[0-9a-f]{64}',page['page_image_sha256']) for page in references):
                 raise Halt('agent_receipt_pages_required')
 
-    def accept_agent_audit(self, receipt):
+    def accept_agent_audit(self, receipt, *, audit_pages=None):
         self.check_stop()
         stage = self.state['stage']
         if stage not in ('watchdog_content','watchdog_tags'):
@@ -1598,9 +1611,13 @@ class Pipeline:
         item = next((item for item in self.watchdog_items(tags) if item['id']==item_id),None)
         if item is None:
             raise Halt('agent_audit_item_not_pending')
-        self.require_agent_evidence(receipt,item,self.preview_bindings())
-        if tags and ingestion_tags.require_bound_audits(self.state):
-            self.require_independent_tag_reviewer(receipt)
+        previews = self.preview_bindings()
+        self.require_agent_evidence(receipt, item, previews)
+        if tags:
+            pages = ingestion_tags.frozen_audit_pages(self) if audit_pages is None else audit_pages
+            self.require_tag_audit_pages(receipt, item, previews, pages)
+            if audit_pages is None:
+                ingestion_tags.verify_audit_page_files(self, [pages[item_id]])
         verdict=receipt.get('verdict')
         required = ('tags',) if tags else ('number','stem','options','formulas','figures','children','answer')
         checks=receipt.get('checks')
@@ -1637,9 +1654,33 @@ class Pipeline:
                       'result':{'verdict':verdict,'reason':'agent_audit_blocked','checks':checks}}
         if visual:
             self.state.setdefault('visual_receipts', {})[item_id]=visual
-        self.state.pop('waiting_agent',None)
-        self.save(stop_guard=True)
-        return {'item_id':item_id,'verdict':verdict}
+        self.state.pop('waiting_agent', None)
+        if audit_pages is None:
+            self.save(stop_guard=True, final_check=(
+                (lambda: ingestion_tags.verify_audit_page_files(self, [pages[item_id]])) if tags else None))
+        return {'item_id': item_id, 'verdict': verdict}
+
+    def accept_tag_audit_batch(self, receipts):
+        ids = [r.get('binding', {}).get('item_id') for r in receipts
+               if isinstance(r, dict) and isinstance(r.get('binding'), dict)]
+        if (len(ids) != len(receipts) or any(not isinstance(i, str) for i in ids)
+                or len(ids) != len(set(ids))):
+            raise Halt('invalid_agent_receipt_batch')
+        pages = ingestion_tags.frozen_audit_pages(self)
+        original = self.state
+        self.state = copy.deepcopy(original)
+        try:
+            for receipt in receipts:
+                self.accept_agent_audit(receipt, audit_pages=pages)
+            scope = [pages[item_id] for item_id in ids]
+            if self.state != original:
+                self.save(stop_guard=True, final_check=lambda: ingestion_tags.verify_audit_page_files(self, scope))
+            else:
+                ingestion_tags.verify_audit_page_files(self, scope)
+        except BaseException:
+            self.state = original
+            raise
+        return [{'index': index} for index in range(len(receipts))]
 
     def accept_agent_tag_proposal(self, receipt):
         result = ingestion_tags.first_submissions(self, [receipt])
@@ -1712,7 +1753,8 @@ class Pipeline:
             return verified_paper.TERMINAL_STAGE
         stage = self.state['stage']
         self.state['heartbeat_at'] = time.time()
-        self.save()
+        if stage != 'adopt_tags':
+            self.save()
         finished = True
         if stage in ('upload_paper', 'upload_answers'):
             role = 'paper' if stage == 'upload_paper' else 'answers'
@@ -1785,7 +1827,7 @@ class Pipeline:
             if set(self.state.get('watchdog_tags_done', [])) != set(self.state['sample']):
                 raise Halt('tag_watchdog_not_complete')
             items = self.validate_inventory()
-            if ingestion_tags.require_bound_audits(self.state):
+            if self.reviewer is None:
                 self.require_current_tag_audits(items)
             entries = [{k: v for k,v in e.items() if k != 'candidate_id'} for e in self.state['tag_proposals'].values()]
             if self.reviewer is None and not any(self.adoption_matches(entries)):
@@ -1850,14 +1892,27 @@ class Pipeline:
         if receipt['reviewer'].strip().casefold() in proponents:
             raise Halt('tag_watchdog_requires_independent_reviewer')
 
+    def require_tag_audit_pages(self, receipt, item, previews, pages):
+        item_id = item['id']
+        proposal = self.state['agent_tag_proposal_receipts'].get(item_id)
+        if not proposal or item_id not in pages:
+            raise Halt('tag_audit_pages_changed')
+        self.require_agent_evidence(proposal, item, previews, binding=self.audit_binding(item, previews, stage='generate_tags'))
+        if (sorted(entry['question_id'] for entry in proposal['questions']) != sorted(item['published_question_ids'])
+                or ingestion_tags.page_map(receipt.get('pages')) != pages[item_id]):
+            raise Halt('tag_audit_pages_changed')
+        self.require_independent_tag_reviewer(receipt)
+
     def require_current_tag_audits(self, items):
         previews = self.preview_bindings()
-        done = ingestion_tags.required_audit_ids(self, items, require_done=True)
+        pages = ingestion_tags.frozen_audit_pages(self)
+        if ingestion_tags.require_bound_audits(self.state):
+            done = ingestion_tags.required_audit_ids(self, items, require_done=True)
+        else:
+            done = set(self.state.get('sample', []))
+            if not done or not done <= {item['id'] for item in items}:
+                raise Halt('tag_watchdog_sample_changed')
         for item in items:
-            proposal = self.state['agent_tag_proposal_receipts'][item['id']]
-            self.require_agent_evidence(proposal, item, previews, binding=self.audit_binding(item, previews, stage='generate_tags'))
-            if sorted(entry['question_id'] for entry in proposal['questions']) != sorted(item['published_question_ids']):
-                raise Halt('tag_audit_publication_changed')
             if item['id'] not in done:
                 continue
             packet, key = self.watchdog_packet(item, True)
@@ -1869,13 +1924,21 @@ class Pipeline:
                     or receipt.get('verdict') != 'pass' or receipt.get('checks', {}).get('tags') is not True):
                 raise Halt('tag_watchdog_receipt_changed')
             self.require_agent_evidence(receipt, item, previews, binding=binding)
-            self.require_independent_tag_reviewer(receipt)
+            self.require_tag_audit_pages(receipt, item, previews, pages)
+        ingestion_tags.verify_audit_page_files(self, [pages[item_id] for item_id in done])
 
     def adopt(self, payload):
         return ingestion_tags.adopt(self, payload)
 
 
 def create_run(directory, db, actor_id, paper, review_provider_id=None, vision_provider_id=None):
+    directory = Path(directory)
+    # Only initial creation may introduce a lock. A retry of create against an
+    # established run must not become a way to replace a lost lock.
+    if entry(directory/'state.json') is not None:
+        raise Halt('run_already_exists')
+    if stopped(directory):
+        raise Halt('watchdog_stop')
     if paper.get('issues') or not paper.get('expected_numbers') or set(paper.get('files', {})) != {'paper','answers'}:
         raise Halt('manifest_requires_unambiguous_paper_answers_and_expected_numbers')
     for info in paper['files'].values():
@@ -1889,14 +1952,13 @@ def create_run(directory, db, actor_id, paper, review_provider_id=None, vision_p
         school_id = actor['school_id']
     finally:
         conn.close()
-    directory = Path(directory)
-    with locked(directory):
-        if (directory/'state.json').exists():
+    with locked(directory, create=True):
+        if entry(directory/'state.json') is not None:
             raise Halt('run_already_exists')
 
         def guard():
             check_lock(directory)
-            if entry(directory/'STOP.json') is not None:
+            if stopped(directory):
                 raise Halt('watchdog_stop')
 
         guard()
@@ -1918,8 +1980,12 @@ def public_stage(stage):
 
 
 def public_waiting(state):
-    waiting = state.get('waiting_agent') or {}
-    ids = waiting.get('item_ids')
+    waiting = state.get('waiting_agent')
+    if waiting is None or waiting == {}:
+        return None
+    if not isinstance(waiting, dict) or not isinstance(waiting.get('item_ids'), list):
+        raise Halt('invalid_run_state')
+    ids = waiting['item_ids']
     if waiting.get('stage') == state['stage'] and isinstance(ids, list) and ids:
         return {'stage': public_stage(state['stage']), 'items': len(ids)}
     return None
@@ -1934,13 +2000,11 @@ def monitor(directory, stale_seconds=600):
 
 def _monitor(directory, stale_seconds, verify):
     state = json.loads((directory/'state.json').read_text())
-    if entry(directory/'STOP.json') is not None:
+    if stopped(directory):
         return {'stage': public_stage(state['stage']), 'stopped': True, 'reason': 'watchdog_stop'}
     reason = None
     compensated = None
-    waiting = state.get('waiting_agent') or {}
-    awaiting_receipts = (state['stage'] in {'review_paper','review_answers','watchdog_content','generate_tags','watchdog_tags'}
-                         and waiting.get('stage') == state['stage'] and waiting.get('item_ids'))
+    awaiting_receipts = public_waiting(state)
     if state['stage'] not in ('complete', verified_paper.TERMINAL_STAGE) and not awaiting_receipts and time.time()-state['updated_at'] > stale_seconds:
         reason = 'runner_stale'
     for role, info in state['paper']['files'].items():
@@ -1978,8 +2042,8 @@ def _monitor(directory, stale_seconds, verify):
     if reason:
         atomic_json(directory/'STOP.json', {'reason': reason, 'at': time.time(), 'stage': public_stage(stage)},
                     exclusive=True, before_replace=verify)
-    stopped = entry(directory/'STOP.json') is not None
-    result = {'stage': public_stage(stage), 'stopped': stopped, 'reason': reason or ('watchdog_stop' if stopped else None)}
+    has_stop = stopped(directory)
+    result = {'stage': public_stage(stage), 'stopped': has_stop, 'reason': reason or ('watchdog_stop' if has_stop else None)}
     if compensated:
         result['compensated_questions'] = compensated
     return result
@@ -1995,11 +2059,88 @@ def read_stop_for_resume(path, original):
         return json.load(stream).get('reason', '')
 
 
+def resume_run(pipeline, reason, agent_handoff):
+    if verified_paper.effective_stage(pipeline.conn, pipeline.state) == verified_paper.TERMINAL_STAGE:
+        raise Halt('rolled_back_run_is_final')
+    if len(reason.strip()) < 8:
+        raise Halt('resume_reason_required')
+    stop_path = pipeline.directory/'STOP.json'
+    held_path = pipeline.directory/'STOP.resume'
+    before_path = pipeline.directory/'resume.before.json'
+    if entry(held_path) is not None or entry(before_path) is not None:
+        raise Halt('stop_resume_interrupted')
+    stopped_entry = entry(stop_path)
+    if stopped_entry is not None:
+        original_reason = str(read_stop_for_resume(stop_path, stopped_entry))
+        legacy_auto_resume = (original_reason.startswith('LLMProviderError')
+                              or original_reason == 'conversion_wait_timeout')
+        if legacy_auto_resume and not agent_handoff:
+            raise Halt('explicit_agent_handoff_required')
+    for item_id in pipeline.state.get('agent_visual_paper_corrections', {}):
+        pipeline.state.get('reviewed_paper', {}).pop(item_id, None)
+    pipeline.state.setdefault('resumes', []).append({'at': time.time(), 'reason': reason})
+    reviews = pipeline.state.get('reviews', {})
+    prefix = {'review_paper': 'paper-', 'review_answers': 'answers-',
+        'watchdog_content': 'watchdog_content-', 'watchdog_tags': 'watchdog_tags-'}.get(pipeline.state['stage'])
+    failed = {k: v for k,v in reviews.items() if v['result'].get('verdict') != 'pass' or (prefix and k.startswith(prefix) and not v.get('agent_receipt'))}
+    if failed:
+        pipeline.state.setdefault('rejected_reviews', []).append(failed)
+        for key in failed:
+            del reviews[key]
+    pipeline.state.pop('waiting_agent',None)
+    pipeline.state.pop('inflight',None)
+
+    def check_original_stop():
+        check_lock(pipeline.directory)
+        if stopped_entry is not None:
+            require_same_entry(stop_path, stopped_entry, 'stop_entry_changed')
+        elif entry(stop_path) is not None:
+            raise Halt('watchdog_stop')
+
+    def check_held_stop():
+        check_lock(pipeline.directory)
+        if stopped_entry is not None:
+            require_same_entry(held_path, stopped_entry, 'stop_entry_changed')
+        if entry(stop_path) is not None:
+            raise Halt('stop_entry_changed')
+
+    def prepare_commit():
+        check_original_stop()
+        if stopped_entry is not None:
+            # Keep the stop effective throughout the two-file commit. A competing
+            # STOP is never unlinked. Both recovery markers are recognized as STOP.
+            os.rename(stop_path, held_path)
+        check_held_stop()
+
+    check_original_stop()
+    os.link(pipeline.path, before_path)
+    sync_directory(pipeline.directory)
+    pipeline.state['updated_at'] = time.time()
+    try:
+        atomic_json(pipeline.path, pipeline.state, before_replace=prepare_commit)
+        check_held_stop()
+    except Exception:
+        # If the runner lock was replaced, leave the durable before-image and
+        # stop hold for an operator. The old owner must do no further writes.
+        check_lock(pipeline.directory)
+        if not os.path.samestat(pipeline.path.stat(), before_path.stat()):
+            os.replace(before_path, pipeline.path)
+        else:
+            before_path.unlink()
+        sync_directory(pipeline.directory)
+        raise
+    if stopped_entry is not None:
+        require_same_entry(held_path, stopped_entry, 'stop_entry_changed')
+        held_path.unlink()
+    before_path.unlink()
+    sync_directory(pipeline.directory)
+
+
 def tag_maintenance(args):
     read_only = args.command == 'tag-preflight' or (
         args.command == 'tag-compensate' and args.expect_compensation_sha is None)
     try:
-        with locked(args.run, create=not read_only):
+        with locked(args.run, create=False):
             pipeline = Pipeline(args.run, read_only=read_only, expected_db=args.expect_db)
             try:
                 if args.command == 'tag-preflight':
@@ -2019,10 +2160,10 @@ def tag_maintenance(args):
                 pipeline.check_stop()
             finally:
                 pipeline.close()
-        print(json.dumps(result))
+        emit_json(result)
         return 0
     except (Halt, DomainError, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
-        print(json.dumps({'status': 'blocked', 'reason': failure_code(exc)}))
+        emit_json({'status': 'blocked', 'reason': failure_code(exc)})
         return 2
 
 
@@ -2031,6 +2172,11 @@ def main(argv=None):
     if argv and argv[0] == 'daily-training':
         from .daily_training import main as daily_training
         return daily_training(argv[1:])
+    return formal_main(argv)
+
+
+@structured_cli
+def formal_main(argv):
     parser = BatchArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('daily-training', help='默认日常训练：目录配对、按题批改和未发布作答导入')
@@ -2065,91 +2211,50 @@ def main(argv=None):
     try:
         if args.command == 'inventory':
             result = inventory(args.roots); atomic_json(args.output, result)
-            print(json.dumps({'papers': len(result['papers']), 'ready': sum(not p['issues'] for p in result['papers']), 'output': args.output})); return
+            emit_json({'papers': len(result['papers']), 'ready': sum(not p['issues'] for p in result['papers'])}); return
         if args.command == 'create':
             manifest = json.loads(Path(args.manifest).read_text())
             if args.index < 0:
                 raise Halt('invalid_manifest_index')
             create_run(args.run, args.db, args.actor, manifest['papers'][args.index], args.review_provider_id, args.vision_provider_id)
-            print('created'); return
+            emit_json({'status': 'created'}); return
         if args.command == 'watchdog':
-            result = monitor(args.run, args.stale_seconds); print(json.dumps(result)); return 2 if result['stopped'] else 0
+            result = monitor(args.run, args.stale_seconds); emit_json(result); return 2 if result['stopped'] else 0
         if args.command == 'status':
             directory = Path(args.run).resolve()
             with observe_lock(directory):
                 state = json.loads((directory/'state.json').read_text())
-                result = {'stage': public_stage(state['stage']), 'stopped': entry(directory/'STOP.json') is not None,
+                result = {'stage': public_stage(state['stage']), 'stopped': stopped(directory),
                           'waiting_agent': public_waiting(state)}
-            print(json.dumps(result)); return
+            emit_json(result); return
         if (args.command in ('tag-preflight', 'tag-restore-pending', 'tag-compensate')
                 or (args.command == 'agent-receipts' and args.expect_pending_sha is not None)):
             return tag_maintenance(args)
-        with locked(args.run):
+        with locked(args.run, create=False):
             pipeline = Pipeline(args.run, expected_db=getattr(args, 'expect_db', None))
             try:
                 if args.command == 'resume':
-                    if verified_paper.effective_stage(pipeline.conn, pipeline.state) == verified_paper.TERMINAL_STAGE:
-                        raise Halt('rolled_back_run_is_final')
-                    if len(args.reason.strip()) < 8:
-                        raise Halt('resume_reason_required')
-                    stop_path = pipeline.directory/'STOP.json'
-                    stopped_entry = entry(stop_path)
-                    if stopped_entry is not None:
-                        original_reason = str(read_stop_for_resume(stop_path, stopped_entry))
-                        legacy_auto_resume = (original_reason.startswith('LLMProviderError')
-                                              or original_reason == 'conversion_wait_timeout')
-                        if legacy_auto_resume and not args.agent_handoff:
-                            raise Halt('explicit_agent_handoff_required')
-                    for item_id in pipeline.state.get('agent_visual_paper_corrections', {}):
-                        pipeline.state.get('reviewed_paper', {}).pop(item_id, None)
-                    pipeline.state.setdefault('resumes', []).append({'at': time.time(), 'reason': args.reason})
-                    reviews = pipeline.state.get('reviews', {})
-                    prefix = {'review_paper': 'paper-', 'review_answers': 'answers-',
-                        'watchdog_content': 'watchdog_content-', 'watchdog_tags': 'watchdog_tags-'}.get(pipeline.state['stage'])
-                    failed = {k: v for k,v in reviews.items() if v['result'].get('verdict') != 'pass' or (prefix and k.startswith(prefix) and not v.get('agent_receipt'))}
-                    if failed:
-                        pipeline.state.setdefault('rejected_reviews', []).append(failed)
-                        for key in failed:
-                            del reviews[key]
-                    pipeline.state.pop('waiting_agent',None)
-                    pipeline.state.pop('inflight',None)
-                    if stopped_entry is not None:
-                        require_same_entry(stop_path, stopped_entry, 'stop_entry_changed')
-                    elif entry(stop_path) is not None:
-                        raise Halt('watchdog_stop')
-                    pipeline.save()
-                    check_lock(pipeline.directory)
-                    if stopped_entry is not None:
-                        require_same_entry(stop_path, stopped_entry, 'stop_entry_changed')
-                        stop_path.unlink()
-                    elif entry(stop_path) is not None:
-                        raise Halt('watchdog_stop')
-                    print('resumed'); return
+                    resume_run(pipeline, args.reason, args.agent_handoff)
+                    emit_json({'status': 'resumed'}); return
                 if args.command == 'defer-item':
-                    print(json.dumps(pipeline.defer_item(args.item_id, args.reason), ensure_ascii=False)); return
-                if args.command == 'agent-answer-review':
-                    receipt = json.loads(Path(args.receipt).read_text())
-                    print(json.dumps(pipeline.accept_agent_answer_review(receipt), ensure_ascii=False)); return
-                if args.command == 'agent-answer-correction':
-                    receipt = json.loads(Path(args.receipt).read_text())
-                    print(json.dumps(pipeline.accept_agent_answer_correction(receipt), ensure_ascii=False)); return
-                if args.command == 'agent-tag-review':
-                    receipt = json.loads(Path(args.receipt).read_text())
-                    print(json.dumps(pipeline.accept_agent_tag_review(receipt), ensure_ascii=False)); return
-                if args.command == 'agent-paper-review':
-                    receipt = json.loads(Path(args.receipt).read_text())
-                    print(json.dumps(pipeline.accept_agent_paper_review(receipt), ensure_ascii=False)); return
-                if args.command == 'agent-preamble-review':
-                    receipt = json.loads(Path(args.receipt).read_text())
-                    print(json.dumps(pipeline.accept_agent_preamble_review(receipt), ensure_ascii=False)); return
-                if args.command == 'agent-paper-correction':
-                    receipt = json.loads(Path(args.receipt).read_text())
-                    print(json.dumps(pipeline.accept_agent_paper_correction(receipt), ensure_ascii=False)); return
+                    pipeline.defer_item(args.item_id, args.reason)
+                    emit_json({'status': 'deferred'}); return
+                reviews = {
+                    'agent-answer-review': pipeline.accept_agent_answer_review,
+                    'agent-answer-correction': pipeline.accept_agent_answer_correction,
+                    'agent-tag-review': pipeline.accept_agent_tag_review,
+                    'agent-paper-review': pipeline.accept_agent_paper_review,
+                    'agent-preamble-review': pipeline.accept_agent_preamble_review,
+                    'agent-paper-correction': pipeline.accept_agent_paper_correction,
+                }
+                if args.command in reviews:
+                    reviews[args.command](json.loads(Path(args.receipt).read_text()))
+                    emit_json({'status': 'accepted'}); return
                 if args.command == 'visual-receipt':
                     raise Halt('use_source_bound_agent_review_or_audit')
                 if args.command == 'agent-packet':
                     atomic_json(args.output, pipeline.agent_packet(), before_replace=pipeline.check_stop)
-                    print(json.dumps({'stage': public_stage(pipeline.state['stage'])}))
+                    emit_json({'stage': public_stage(pipeline.state['stage'])})
                     return
                 if args.command == 'agent-receipts':
                     pipeline.check_stop()
@@ -2160,9 +2265,10 @@ def main(argv=None):
                             receipts, _ = ingestion_tags.read_batch(Path(args.receipt), args.expect_receipt_sha)
                             result = ingestion_tags.first_submissions(pipeline, receipts)
                         except (Halt, DomainError, KeyError, TypeError, ValueError) as exc:
-                            print(json.dumps({'accepted': [], 'rejected': [{'reason': failure_code(exc, 'invalid_agent_receipt')}]}))
+                            emit_json({'accepted': [], 'rejected': [{'reason': failure_code(exc, 'invalid_agent_receipt')}]})
                             return 2
-                        print(json.dumps(result, ensure_ascii=False))
+                        emit_json({'accepted': [{'index': e['index'], 'questions': len(e['question_ids'])}
+                                                for e in result['accepted']], 'rejected': []})
                         return 0
                     if args.expect_receipt_sha is not None:
                         raise Halt('tag_proposal_wrong_stage')
@@ -2176,15 +2282,17 @@ def main(argv=None):
                     handler=handlers.get(pipeline.state['stage'])
                     if handler is None:
                         raise Halt('agent_receipts_wrong_stage')
-                    if pipeline.state['stage'] == 'watchdog_tags' and ingestion_tags.require_bound_audits(pipeline.state):
-                        ids = [r.get('binding', {}).get('item_id') for r in receipts
-                               if isinstance(r, dict) and isinstance(r.get('binding'), dict)]
-                        if (len(ids) != len(receipts) or any(not isinstance(i, str) for i in ids)
-                                or len(ids) != len(set(ids))):
-                            raise Halt('invalid_agent_receipt_batch')
+                    if pipeline.state['stage'] == 'watchdog_tags':
+                        try:
+                            accepted = pipeline.accept_tag_audit_batch(receipts)
+                        except (Halt, DomainError, KeyError, TypeError, ValueError) as exc:
+                            emit_json({'accepted': [], 'rejected': [{'reason': failure_code(exc, 'invalid_agent_receipt')}]})
+                            return 2
+                        emit_json({'accepted': accepted, 'rejected': []})
+                        return 0
                     accepted=[]; rejected=[]
                     for index,receipt in enumerate(receipts):
-                        if entry(pipeline.directory/'STOP.json') is not None:
+                        if stopped(pipeline.directory):
                             rejected.extend({'index':idx,'reason':'watchdog_stop'} for idx in range(index,len(receipts)))
                             break
                         try:
@@ -2195,21 +2303,19 @@ def main(argv=None):
                             saved=pipeline.state.get('agent_visual_paper_receipts' if stage=='review_paper'
                                                      else 'agent_visual_answer_receipts',{}).get(item_id)
                             review=pipeline.state.get('reviewed_'+stage[7:],{})
-                            if stage in ('review_paper','review_answers') and saved==receipt and item_id in review:
-                                result={'item_id':item_id,'already_received':True}
-                            else:
-                                result=handler(receipt)
-                            accepted.append({'index':index,**result})
+                            if not (stage in ('review_paper', 'review_answers') and saved == receipt and item_id in review):
+                                handler(receipt)
+                            accepted.append({'index': index})
                         except (Halt,DomainError,KeyError,TypeError,ValueError) as exc:
                             pipeline.conn.rollback()
                             rejected.append({'index':index,'reason':failure_code(exc, 'invalid_agent_receipt')})
-                    print(json.dumps({'accepted':accepted,'rejected':rejected},ensure_ascii=False))
+                    emit_json({'accepted': accepted, 'rejected': rejected})
                     return 2 if rejected else 0
                 for _ in range(max(1, min(args.steps, 10000))):
                     stage = pipeline.tick()
                     waiting = pipeline.state.get('waiting_agent')
                     check_lock(pipeline.directory)
-                    print(json.dumps({'stage': public_stage(stage), 'waiting_agent': public_waiting(pipeline.state)}), flush=True)
+                    emit_json({'stage': public_stage(stage), 'waiting_agent': public_waiting(pipeline.state)})
                     if stage in ('complete', verified_paper.TERMINAL_STAGE) or waiting:
                         break
                     time.sleep(max(0, min(args.interval, 30)))
@@ -2217,12 +2323,12 @@ def main(argv=None):
                 pipeline.conn.rollback()
                 reason = failure_code(exc)
                 pipeline.halt(reason)
-                print(json.dumps({'stopped': True, 'stage': public_stage(pipeline.state['stage']), 'reason': reason}))
+                emit_json({'stopped': True, 'stage': public_stage(pipeline.state['stage']), 'reason': reason})
                 return 2
             finally:
                 pipeline.close()
     except (Halt, DomainError, OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError) as exc:
-        print(json.dumps({'error': failure_code(exc)})); return 2
+        emit_json({'error': failure_code(exc)}); return 2
     return 0
 
 

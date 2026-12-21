@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import tempfile
 import stat
+import sys
+from functools import wraps
 from contextvars import ContextVar
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
 
 
 class Halt(RuntimeError):
@@ -77,11 +79,11 @@ _FAILURE_CODES = frozenset('''
     source_page_preview_unavailable source_restore_requires_prepublication_stage
     source_span_change_not_enabled source_span_cleanup_must_remove_only_trailing_paper_spans
     source_verified_asset_refs_must_match_document source_verified_child_omission_changed
-    state_conflict step_failed stop_entry_changed stop_entry_invalid
+    state_conflict step_failed stop_entry_changed stop_entry_invalid stop_resume_interrupted invalid_run_state
     stored_tag_receipts_do_not_match_proposals tag_adoption_already_compensated
     tag_adoption_before_image_unavailable tag_adoption_journal_changed
     tag_adoption_journal_missing tag_adoption_request_changed tag_atomicity_or_concurrent_edit
-    tag_audit_publication_changed tag_batch_requires_both_sources
+    tag_audit_publication_changed tag_audit_page_file_changed tag_audit_pages_changed tag_batch_requires_both_sources
     tag_compensation_journal_changed tag_compensation_readback_changed
     tag_compensation_selection_changed tag_compensation_selection_invalid
     tag_compensation_unavailable tag_compensation_version_or_snapshot_changed
@@ -109,9 +111,41 @@ def failure_code(error, default='step_failed'):
     return candidate if isinstance(candidate, str) and candidate in _FAILURE_CODES else default
 
 
+_cli_output = ContextVar('batch_cli_output', default=None)
+
+
+def emit_json(payload):
+    output = _cli_output.get()
+    print(json.dumps(payload, ensure_ascii=False), file=sys.stdout if output is None else output, flush=True)
+
+
+def structured_cli(command):
+    """Only explicit public records leave the CLI, including on unexpected errors."""
+    @wraps(command)
+    def run(*args, **kwargs):
+        token = _cli_output.set(sys.stdout)
+        try:
+            with open(os.devnull, 'w') as sink, redirect_stdout(sink), redirect_stderr(sink):
+                try:
+                    return command(*args, **kwargs)
+                except KeyboardInterrupt:
+                    emit_json({'error': 'interrupted'})
+                    return 130
+                except Exception as exc:
+                    emit_json({'error': failure_code(exc)})
+                    return 2
+        finally:
+            _cli_output.reset(token)
+    return run
+
+
 class BatchArgumentParser(argparse.ArgumentParser):
+    def _print_message(self, message, file=None):
+        if message:
+            emit_json({'help': message})
+
     def error(self, message):
-        print(json.dumps({'error': 'invalid_command_arguments'}))
+        emit_json({'error': 'invalid_command_arguments'})
         self.exit(2)
 
 
@@ -160,6 +194,11 @@ def entry(path):
         return path.lstat()
     except FileNotFoundError:
         return None
+
+
+def stopped(directory):
+    return any(entry(directory/name) is not None
+               for name in ('STOP.json', 'STOP.resume', 'resume.before.json'))
 
 
 def require_same_entry(path, original, code):
