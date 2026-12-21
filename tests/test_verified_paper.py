@@ -214,19 +214,26 @@ class VerifiedPaperTests(unittest.TestCase):
                    for i in json.loads(packet_path.read_text())['items']]
         workflow.atomic_json(audit_file, reviews)
         self.assertEqual(self.tag_cli('agent-receipts', '--receipt', audit_file)[0], 0)
+        self.assertEqual(self.tag_cli('run')[1][0]['stage'], 'adopt_tags')
+        before_adoption = state_path.read_bytes()
         save = workflow.Pipeline.save
+        committed_action = {}
 
         def interrupted_adoption(pipeline):
             action = pipeline.state.get('actions', {}).get('adopt_tags', {})
-            if pipeline.state['stage'] == 'adopt_tags' and 'result' in action:
+            if 'result' in action:
+                committed_action['payload'] = action['payload']
                 raise SystemExit('cut after SQLite commit')
             save(pipeline)
 
         with patch.object(workflow.Pipeline, 'save', interrupted_adoption):
             with self.assertRaisesRegex(SystemExit, 'cut after SQLite commit'):
-                self.tag_cli('run', '--steps', 2, '--interval', 0)
-        checkpoint = json.loads(state_path.read_bytes())
-        self.assertNotIn('result', checkpoint['actions']['adopt_tags'])
+                self.tag_cli('run')
+        self.assertEqual(state_path.read_bytes(), before_adoption)
+        # Also recover old runs that already persisted a pre-write request.
+        checkpoint = json.loads(before_adoption)
+        checkpoint['actions']['adopt_tags'] = committed_action
+        workflow.atomic_json(state_path, checkpoint)
         self.assertEqual(self.tag_cli('run', '--steps', 2, '--interval', 0)[1][-1]['stage'], 'complete')
         self.assertFalse(self.tag_cli('watchdog')[1][0]['stopped'])
         check_untouched_tables(db_dump)
@@ -779,8 +786,43 @@ raise SystemExit(workflow.main(sys.argv[1:]))
         reject('agent-packet', ('--output', self.root/'stopped.json'), 'watchdog_stop')
         self.assertFalse((self.root/'stopped.json').exists())
         stop.unlink()
-        workflow.atomic_json(receipt_path, [first_audits[0]])
+        blocked_audit = dict(first_audits[0], verdict='blocked', checks={})
+        workflow.atomic_json(receipt_path, [blocked_audit])
         self.assertEqual(self.tag_cli('agent-receipts', '--receipt', receipt_path)[0], 0)
+        before_pending_edit = state_path.read_bytes()
+        pending_state = json.loads(before_pending_edit)
+        proposal = next(iter(issued['items'][0]['packet']['tag_proposals'].values()))
+        correction = self.root/'tag-correction.json'
+        workflow.atomic_json(correction, {
+            'question_id': proposal['question_id'], 'expected_version': proposal['question_version'],
+            'expected_revision': proposal['expected_revision'],
+            'expected_proposal_sha256': workflow.canonical_sha256(proposal),
+            'knowledge': proposal['knowledge'], 'ability': [], 'literacy': proposal['literacy'],
+            'reviewer': 'independent fixture correction author', 'note': 'Synthetic pending tag correction.'})
+        pending_args = ('--expect-pending-sha', ingestion_tags.pending_digest(pending_state))
+        for command, args in (
+            ('agent-tag-review', ('--receipt', correction)),
+            ('agent-receipts', ('--receipt', old, *pending_args)),
+            ('tag-restore-pending', pending_args),
+        ):
+            with self.subTest(pending_writer=command):
+                reject(command, args, 'tag_source_transition_unavailable')
+                self.assertEqual(state_path.read_bytes(), before_pending_edit)
+                self.assertFalse(stop.exists())
+        with workflow.locked(self.run, create=False):
+            p = workflow.Pipeline(self.run)
+            try:
+                # This phase cannot be reached from an active packet by the runner.
+                # Cover its proposal writers given an inconsistent in-memory phase.
+                p.state['stage'] = 'generate_tags'
+                with self.assertRaisesRegex(workflow.Halt, '^tag_source_transition_unavailable$'):
+                    ingestion_tags.first_submissions(p, json.loads(old.read_bytes()))
+                with self.assertRaisesRegex(workflow.Halt, '^tag_source_transition_unavailable$'):
+                    p.advance()
+            finally:
+                p.close()
+        self.assertEqual(state_path.read_bytes(), before_pending_edit)
+        self.assertEqual(tuple(c.iterdump()), database)
         restore = prepare('restore')
         apply(restore, 'restored')
         restored = state_path.read_bytes()
@@ -808,6 +850,25 @@ raise SystemExit(workflow.main(sys.argv[1:]))
         self.assertEqual(tuple(c.iterdump()), database)
         page_two.write_bytes(image)
         stop.unlink()
+        paper_page = self.run/'audit-pages'/'paper'/'page-01.png'
+        original_page = paper_page.read_bytes()
+        save_tags = workflow.question_bank._save_tags
+        for failure, change in (('bytes', lambda: paper_page.write_bytes(original_page + b'drift')),
+                                ('missing', paper_page.unlink)):
+            with self.subTest(late_page_failure=failure):
+                def drift_after_tags(repo, actor, payload):
+                    result = save_tags(repo, actor, payload)
+                    self.assertGreater(repo.conn.execute('select count(*) from question_tags').fetchone()[0], 0)
+                    change()
+                    return result
+
+                with patch.object(workflow.question_bank, '_save_tags', side_effect=drift_after_tags) as write:
+                    reject('run', (), 'tag_audit_page_file_changed')
+                    write.assert_called_once()
+                self.assertEqual(state_path.read_bytes(), before_adopt)
+                self.assertEqual(tuple(c.iterdump()), database)
+                paper_page.write_bytes(original_page)
+                stop.unlink()
         save = workflow.Pipeline.save
 
         def interrupt_after_commit(pipeline, **kwargs):

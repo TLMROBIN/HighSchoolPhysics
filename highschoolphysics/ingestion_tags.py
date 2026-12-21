@@ -47,6 +47,12 @@ def check_pending_stage(p):
         raise Halt('rolled_back_run_is_final')
 
 
+def require_editable_pending(p):
+    history = p.state.get('tag_source_history', [])
+    if history and history[-1]['operation'] == 'apply':
+        raise Halt('tag_source_transition_unavailable')
+
+
 def validate_batch(p, receipts, items, previews, *, complete=True):
     if set(previews) != {'paper', 'answers'}:
         raise Halt('tag_batch_requires_both_sources')
@@ -82,6 +88,7 @@ def first_submissions(p, receipts):
     c.execute('begin immediate')
     try:
         check_pending_stage(p)
+        require_editable_pending(p)
         if state['stage'] != 'generate_tags':
             raise Halt('agent_tag_proposal_wrong_stage')
         additions = validate_batch(p, receipts, p.validate_inventory(), p.preview_bindings(), complete=False)
@@ -117,9 +124,7 @@ def transition(p, expected, receipts=None, file_sha=None, *, publication_sha=Non
     c.execute('begin immediate')
     try:
         check_pending_stage(p)
-        history = state.get('tag_source_history', [])
-        if history and history[-1]['operation'] == 'apply':
-            raise Halt('tag_source_transition_unavailable')
+        require_editable_pending(p)
         publication_pin = publication_sha
         if state.get('verified_publication') or publication_pin is not None:
             publication_sha, _ = publication_guard(p, publication_pin)
@@ -374,7 +379,7 @@ def postimage_matches(c, state, qid, item, *, compensated=False):
             and tag_rows(c, qid) == item['before' if compensated else 'after'])
 
 
-def adopt(p, payload):
+def adopt(p, payload, *, require_audits=False):
     from . import ingestion_tag_source
 
     c = p.conn
@@ -415,18 +420,23 @@ def adopt(p, payload):
                 raise Halt('manual_tags_preserved')
         if p.repo.active_ontology_version() is None:
             raise Halt('active_tag_ontology_missing')
-        if bound_source or (p.reviewer is None and 'adopt_tags' in p.state.get('actions', {})):
-            seal = p.require_current_tag_audits(p.validate_inventory())
+        scope = []
+        if require_audits or bound_source or (p.reviewer is None and 'adopt_tags' in p.state.get('actions', {})):
+            seal, scope = p.require_current_tag_audits(p.validate_inventory())
             if bound_source and (not seal or payload.get('source_packet_sha256') != seal):
                 raise Halt('tag_source_evidence_changed')
         result = question_bank._save_tags(p.repo, p.actor, payload)
         for qid, item in before.items():
             item['after'] = tag_rows(c, qid)
         record = {'run_id': p.state['run_id'], 'request_sha256': request_sha, 'questions': before}
+        if bound_source:
+            record['source_packet_sha256'] = seal
         fingerprint = canonical_sha256(record)
         record_operation(p, ADOPTION, p.key('adopt_tags'), fingerprint, record)
         if bound_source:
             ingestion_tag_source.source_files(p)
+        if scope:
+            verify_audit_page_files(p, scope)
         p.check_stop()
         c.commit()
         return {**result, 'adoption_sha256': fingerprint}

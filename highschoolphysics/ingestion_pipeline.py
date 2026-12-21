@@ -638,6 +638,7 @@ class Pipeline:
     def accept_agent_tag_review(self, receipt):
         """Correct pending tag selections under version locks, then rerun the tag watchdog."""
         self.check_stop()
+        ingestion_tags.require_editable_pending(self)
         if self.state.get('stage') != 'watchdog_tags':
             raise Halt('agent_tag_review_wrong_stage')
         required = ('question_id', 'expected_version', 'expected_revision',
@@ -1800,6 +1801,8 @@ class Pipeline:
         if self.state.get('verified_publication') and verified_paper.reconcile(self):
             return verified_paper.TERMINAL_STAGE
         stage = self.state['stage']
+        if stage == 'generate_tags':
+            ingestion_tags.require_editable_pending(self)
         self.state['heartbeat_at'] = time.time()
         if stage != 'adopt_tags':
             self.save()
@@ -1876,12 +1879,13 @@ class Pipeline:
                 raise Halt('tag_watchdog_not_complete')
             items = self.validate_inventory()
             bound_source = ingestion_tag_source.required(self)
+            audited = self.reviewer is None or bound_source
             # A committed adoption replays the journal and exact tag postimage.
-            recovered = bound_source and ingestion_tags.adoption_journal(self.conn, self.state) is not None
+            record = ingestion_tags.adoption_journal(self.conn, self.state) if audited else None
             prior = self.state.get('actions', {}).get(stage)
             seal = None
-            if (self.reviewer is None or bound_source) and not recovered:
-                seal = self.require_current_tag_audits(items)
+            if audited and record is None:
+                seal, _ = self.require_current_tag_audits(items)
             entries = [{k: v for k,v in e.items() if k != 'candidate_id'} for e in self.state['tag_proposals'].values()]
             if self.reviewer is None and not any(self.adoption_matches(entries)):
                 self.require_agent_audits('watchdog_tags')
@@ -1889,14 +1893,22 @@ class Pipeline:
             if self.state.get('pending_tag_history'):
                 payload['pending_sha256'] = ingestion_tags.pending_digest(self.state)
             if bound_source:
-                if recovered and prior:
-                    seal = prior['payload'].get('source_packet_sha256')
+                if record is not None:
+                    seal = record.get('source_packet_sha256')
+                    if not seal and prior:
+                        seal = prior['payload'].get('source_packet_sha256')
                 if not seal or (prior and prior['payload'].get('source_packet_sha256') != seal):
                     raise Halt('tag_source_evidence_changed')
                 payload['source_packet_sha256'] = seal
             if prior and prior['payload'].get('entries') != entries:
                 raise Halt('tag_adoption_request_changed')
-            self.operation(stage, payload, self.adopt)
+            if prior or not audited:
+                self.operation(stage, payload, self.adopt)
+            else:
+                # The SQLite journal owns crash recovery. Leave state.json untouched
+                # until the tags, their preimages and the audit checks commit together.
+                result = self.adopt(payload, require_audits=True)
+                self.state.setdefault('actions', {})[stage] = {'payload': payload, 'result': result}
         elif stage == 'verify':
             if ingestion_tags.check_adopted_tags(self.conn, self.state):
                 raise Halt('tag_adoption_already_compensated')
@@ -1964,9 +1976,9 @@ class Pipeline:
     def require_current_tag_audits(self, items):
         with ingestion_tag_source.snapshot(self):
             source_entries = self.tag_review_entries(items)
-            self._require_current_tag_audits(items, source_entries)
-            if source_entries:
-                return next(iter(source_entries.values()))['binding']['source_packet_sha256']
+            scope = self._require_current_tag_audits(items, source_entries)
+            seal = next(iter(source_entries.values()))['binding']['source_packet_sha256'] if source_entries else None
+            return seal, scope
 
     def _require_current_tag_audits(self, items, source_entries):
         previews = self.preview_bindings()
@@ -1994,10 +2006,12 @@ class Pipeline:
                 raise Halt('tag_watchdog_receipt_changed')
             self.require_agent_evidence(receipt, item, previews, binding=binding)
             self.require_tag_audit_pages(receipt, item, previews, pages)
-        ingestion_tags.verify_audit_page_files(self, [pages[item_id] for item_id in done])
+        scope = [pages[item_id] for item_id in done]
+        ingestion_tags.verify_audit_page_files(self, scope)
+        return scope
 
-    def adopt(self, payload):
-        return ingestion_tags.adopt(self, payload)
+    def adopt(self, payload, *, require_audits=False):
+        return ingestion_tags.adopt(self, payload, require_audits=require_audits)
 
 
 def create_run(directory, db, actor_id, paper, review_provider_id=None, vision_provider_id=None):
@@ -2483,6 +2497,9 @@ def formal_main(argv):
             except Exception as exc:
                 pipeline.conn.rollback()
                 reason = failure_code(exc)
+                if reason == 'tag_source_transition_unavailable':
+                    emit_json({'status': 'blocked', 'reason': reason})
+                    return 2
                 pipeline.halt(reason)
                 emit_json({'stopped': True, 'stage': public_stage(pipeline.state['stage']), 'reason': reason})
                 return 2

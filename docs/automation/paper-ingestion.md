@@ -138,7 +138,7 @@ python3 -m highschoolphysics.ingestion_pipeline tag-q3-source --run "$RUN" --exp
 
 `OLD_PACKET_SHA` 取自本次更正前已核准的完整原审核包。应用只登记审核来源更正，保留原题、答案、待审提案和正式发布记录。用 `agent-packet` 导出新包，交独立审核人按新绑定重新核对 16 项、21 单元；收审和采纳会重新验证当次绑定。原绑定无法重投。遇到 STOP、漂移或发现题目结构缺陷时保持阻断。
 
-采纳前可改用 `--operation restore` 预演，再传撤回预演的 `--expect-correction-sha` 执行。撤回会保留更正及审核归档、使已过审核失效，并重新阻断本卷审核包和采纳。若需变更待审批次，先受控撤回该来源更正。采纳后的标签回退仍使用原有逐题补偿入口。
+采纳前可改用 `--operation restore` 预演，再传撤回预演的 `--expect-correction-sha` 执行。撤回会保留更正及审核归档、使已过审核失效，并重新阻断本卷审核包和采纳。修改逐题待审标签、置换或恢复待审批次前，须先受控撤回该来源更正。采纳后的标签回退仍使用原有逐题补偿入口。
 
 只有 `create` 为全新运行建立锁。既有 `runner.lock` 缺失时停止并核对运行目录及在途，维护命令不会补建。恢复过程中 `STOP.resume` 与 `resume.before.json` 都维持停止。恢复记录 `resume.last.json` 固定原锁和前后状态摘要。最后将前像重命名为 `resume.last.before.json` 提交恢复，原 STOP 保存在 `resume.last.stop.json`。新 STOP 或原锁被替换时仍阻断，归档证据留存。已写恢复记录时，同一锁下可带相同参数重试 `resume`，由程序核对状态和原 STOP 后完成末次切换。已提交的请求再次执行会只读确认归档及请求历史并返回 `already_resumed`，保留随后产生的审核等待。新 STOP 仍然生效，另一次恢复须写明相应原因。归档文件的 inode 或内容摘要失配时，状态、watchdog 和写入口均维持停止。更早中断的状态维持停止，保留文件待核实。CLI 回执输出仅给索引、数量与固定状态，原始回执及题项信息在受控文件和运行日志中核对。
 
@@ -146,7 +146,7 @@ python3 -m highschoolphysics.ingestion_pipeline tag-q3-source --run "$RUN" --exp
 
 ### 精确补偿已采纳标签
 
-流水线采纳时在同一个 SQLite 事务保存逐题标签前像、后像、版本、修订和考试快照指纹。用 `tag-compensate` 预演，再以预演输出的 `compensation_sha256` 执行。预演和执行必须选择同一组题。省略 `--question-id` 选中整批，重复提供该参数可选定若干题。每次执行对所选题原子生效。
+流水线采纳时在同一个 SQLite 事务保存逐题标签前像、后像、版本、修订和考试快照指纹。正式审核的全部签核页图在提交前再次核验。页图缺失或摘要不符时，事务回滚，运行维持在采纳阶段并停止。提交成功后才保存运行进度，遇中断可用 SQLite 日志核对并恢复进度。用 `tag-compensate` 预演，再以预演输出的 `compensation_sha256` 执行。预演和执行必须选择同一组题。省略 `--question-id` 选中整批，重复提供该参数可选定若干题。每次执行对所选题原子生效。
 
 ```bash
 python3 -m highschoolphysics.ingestion_pipeline tag-compensate --run "$RUN" --expect-db "$DB" \
