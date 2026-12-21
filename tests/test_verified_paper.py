@@ -615,6 +615,216 @@ raise SystemExit(workflow.main(sys.argv[1:]))
         self.addCleanup(c.close)
         self.assertIsNone(c.execute("select 1 from content_operation_keys where operation='ingestion_tag_adoption'").fetchone())
 
+    def test_q3_source_cli_rebinds_full_audit_and_preserves_publication(self):
+        from highschoolphysics import ingestion_tag_source as source, ingestion_tags
+
+        old, revised = self.pending_fixture()
+        page_one = self.run/'audit-pages'/'answers'/'page-01.png'
+        page_two = page_one.with_name('page-02.png')
+        page_two.write_bytes(page_one.read_bytes())
+        page = (2, workflow.digest_file(page_two))
+        for file in (old, revised):
+            receipts = json.loads(file.read_text())
+            receipt = receipts[2]
+            receipt['pages']['answers'] = [{'page': 2, 'page_image_sha256': page[1]}]
+            workflow.atomic_json(file, receipts)
+        c = connect(self.db)
+        self.addCleanup(c.close)
+        state_path = self.run/'state.json'
+        with workflow.locked(self.run, create=False):
+            p = workflow.Pipeline(self.run)
+            self.addCleanup(p.close)
+            items = p.validate_inventory()
+            self.assertEqual(items[2]['document']['number'], '3')
+            ids = [item['id'] for item in items[:16]]
+            p.state['sample'] = p.state['watchdog_content_done'] = ids
+            p.save()
+            # Patch only the frozen layout supplied by the isolated converter.
+            layout, manifest = p.layout(p.state['answers_task'])
+            fixture = copy.deepcopy(layout)
+            fixture['pages'].append({'page': 2})
+            for index, line in enumerate(('3. 2022 年伽马射线题（合成）', '【解析】',
+                                          '用质能方程。', '故选 C。', '4. 另一题')):
+                fixture['blocks'].append({'id': f'p2-b{16+index:04}', 'page': 2, 'markdown': line,
+                                          'source_locator': {'page': 2, 'pdf_page': 2}})
+            journal = verified_paper._receipt(p.conn, p.state)[0]
+        layout_impl = workflow.Pipeline.layout
+
+        def with_fixture(pipeline, task):
+            if task == pipeline.state['answers_task']:
+                return fixture, manifest
+            return layout_impl(pipeline, task)
+
+        patches = (
+            patch.object(workflow.Pipeline, 'layout', with_fixture),
+            patch.object(workflow.Pipeline, 'source_watchdog_sample', return_value=ids),
+            patch.object(source, 'PAGE', page),
+            patch.object(source, 'LAYOUT_SHA', workflow.canonical_sha256(fixture)),
+            patch.object(source, 'ANSWER', 'A'),
+        )
+        for mock in patches:
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', old)[0], 0)
+        code, (plan,) = self.replacement_plan(old, revised)
+        self.assertEqual(code, 0, plan)
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', revised,
+                                     '--expect-pending-sha', plan['pending_sha256'],
+                                     '--expect-publication-sha', plan['publication_sha256'])[0], 0)
+        self.assertEqual(self.tag_cli('run')[1][0]['stage'], 'watchdog_tags')
+        raw_path = self.root/'raw.json'
+        packet_path = self.root/'bound.json'
+        self.assertIsNone(self.tag_cli('agent-packet', '--output', raw_path)[0])
+        raw_packet = json.loads(raw_path.read_text())
+        self.assertEqual(len(raw_packet['items']), 16)
+        raw_digest = workflow.digest_file(raw_path)
+        raw_audits = [dict(self.audit_receipt(entry), reviewer='independent synthetic reviewer')
+                      for entry in raw_packet['items']]
+        receipt_path = self.root/'tag-audit.json'
+        workflow.atomic_json(receipt_path, raw_audits)
+        # No test patches the real CLI, publication guard, review, lock or transaction logic.
+        mock = patch.object(source, 'required', return_value=True)
+        mock.start()
+        self.addCleanup(mock.stop)
+        cli = ('--expect-db', self.db, '--expect-publication-sha', plan['publication_sha256'],
+               '--expect-packet-sha', raw_digest)
+
+        def prepare(operation):
+            code, (result,) = self.tag_cli('tag-q3-source', *cli, '--operation', operation)
+            self.assertEqual(code, 0, result)
+            return (*cli, '--operation', operation, '--expect-correction-sha', result['correction_sha256'])
+
+        def apply(args, status):
+            code, (result,) = self.tag_cli('tag-q3-source', *args)
+            self.assertEqual((code, result['status']), (0, status))
+
+        def reject(command, args, reason):
+            code, (output,) = self.tag_cli(command, *args)
+            self.assertEqual(code, 2, output)
+            self.assertEqual(output.get('reason') or output.get('error')
+                             or output['rejected'][0]['reason'], reason)
+
+        previous_state = state_path.read_bytes()
+        database = tuple(c.iterdump())
+        reject('agent-packet', ('--output', packet_path), 'tag_source_required')
+        reject('agent-receipts', ('--receipt', receipt_path), 'tag_source_required')
+        self.assertFalse(packet_path.exists())
+        apply_args = prepare('apply')
+        reject('tag-q3-source', (*apply_args[:-1], '0'*64), 'tag_source_correction_changed')
+        reject('tag-q3-source', (*apply_args, '--expect-packet-sha', '0'*64), 'tag_source_packet_changed')
+        reject('tag-q3-source', (*apply_args, '--expect-publication-sha', '0'*64), 'publication_receipt_changed')
+        with workflow.locked(self.run, create=False):
+            reject('tag-q3-source', apply_args, 'runner_already_active')
+        stop = self.run/'STOP.json'
+        stop.write_text('{}')
+        reject('tag-q3-source', apply_args, 'watchdog_stop')
+        reject('agent-packet', ('--output', packet_path), 'watchdog_stop')
+        self.assertFalse(packet_path.exists())
+        stop.unlink()
+
+        with patch.object(workflow, 'atomic_json', side_effect=KeyboardInterrupt):
+            self.assertEqual(self.tag_cli('tag-q3-source', *apply_args)[0], 130)
+        self.assertEqual(state_path.read_bytes(), previous_state)
+        dupe = dict(fixture['blocks'][-5], id='extra_q3_anchor')
+        fixture['blocks'].append(dupe)
+        reject('tag-q3-source', apply_args, 'tag_source_ambiguous')
+        fixture['blocks'].pop()
+        qid = items[2]['published_question_ids'][0]
+        c.execute('update questions set version=version+1 where id=?', (qid,))
+        c.commit()
+        reject('tag-q3-source', apply_args, 'publication_rows_changed')
+        c.execute('update questions set version=version-1 where id=?', (qid,))
+        c.commit()
+        lock = self.run/'runner.lock'
+        real_atomic = workflow.atomic_json
+
+        def lost_lock(path, value, **kwargs):
+            lock.rename(lock.with_suffix('.original'))
+            lock.touch()
+            return real_atomic(path, value, **kwargs)
+
+        with patch.object(workflow, 'atomic_json', side_effect=lost_lock):
+            reject('tag-q3-source', apply_args, 'runner_lock_changed')
+        lock.with_suffix('.original').replace(lock)
+        self.assertEqual(state_path.read_bytes(), previous_state)
+        self.assertEqual(tuple(c.iterdump()), database)
+
+        def lost_reply(path, value, **kwargs):
+            real_atomic(path, value, **kwargs)
+            raise SystemExit('cut after source state commit')
+
+        with patch.object(workflow, 'atomic_json', side_effect=lost_reply):
+            with self.assertRaises(SystemExit):
+                self.tag_cli('tag-q3-source', *apply_args)
+        original_applied = state_path.read_bytes()
+        apply(apply_args, 'already_applied')
+        self.assertEqual(state_path.read_bytes(), original_applied)
+        self.assertIsNone(self.tag_cli('agent-packet', '--output', packet_path)[0])
+        issued = json.loads(packet_path.read_text())
+        self.assertEqual(len({entry['binding']['source_packet_sha256'] for entry in issued['items']}), 1)
+        for previous, entry in zip(raw_packet['items'], issued['items'], strict=True):
+            actual = entry['packet'].copy()
+            actual.pop('source_packet_sha256')
+            if actual['document']['number']=='3':
+                self.assertEqual([span['block_id'] for span in actual['answer_source']['source_spans']], list(source.BLOCK_IDS))
+                actual['answer_source'] = previous['packet']['answer_source']
+            self.assertEqual(actual, previous['packet'])
+        for audit in raw_audits:
+            workflow.atomic_json(receipt_path, [audit])
+            reject('agent-receipts', ('--receipt', receipt_path), 'agent_receipt_binding_changed')
+        self.assertEqual(state_path.read_bytes(), original_applied)
+        first_audits = [dict(self.audit_receipt(entry), reviewer='independent synthetic reviewer')
+                        for entry in issued['items']]
+        stop.touch()
+        reject('agent-packet', ('--output', self.root/'stopped.json'), 'watchdog_stop')
+        self.assertFalse((self.root/'stopped.json').exists())
+        stop.unlink()
+        workflow.atomic_json(receipt_path, [first_audits[0]])
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', receipt_path)[0], 0)
+        restore = prepare('restore')
+        apply(restore, 'restored')
+        restored = state_path.read_bytes()
+        apply(restore, 'already_restored')
+        self.assertEqual(state_path.read_bytes(), restored)
+        self.assertIn('rejected_reviews', json.loads(restored))
+        reject('agent-packet', ('--output', self.root/'withdrawn.json'), 'tag_source_required')
+        reject('tag-q3-source', apply_args, 'tag_source_correction_changed')
+        self.assertEqual(tuple(c.iterdump()), database)
+
+        apply(prepare('apply'), 'applied')
+        self.assertIsNone(self.tag_cli('agent-packet', '--output', packet_path)[0])
+        workflow.atomic_json(receipt_path, first_audits)
+        reject('agent-receipts', ('--receipt', receipt_path), 'agent_receipt_binding_changed')
+        new_audits = [dict(self.audit_receipt(entry), reviewer='independent synthetic reviewer')
+                      for entry in json.loads(packet_path.read_text())['items']]
+        workflow.atomic_json(receipt_path, new_audits)
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', receipt_path)[0], 0)
+        self.assertEqual(self.tag_cli('run')[1][0]['stage'], 'adopt_tags')
+        before_adopt = state_path.read_bytes()
+        image = page_two.read_bytes()
+        page_two.write_bytes(b'wrong page')
+        reject('run', (), 'tag_audit_page_file_changed')
+        self.assertEqual(state_path.read_bytes(), before_adopt)
+        self.assertEqual(tuple(c.iterdump()), database)
+        page_two.write_bytes(image)
+        stop.unlink()
+        save = workflow.Pipeline.save
+
+        def interrupt_after_commit(pipeline, **kwargs):
+            if 'result' in pipeline.state.get('actions', {}).get('adopt_tags', {}):
+                raise SystemExit('cut after tag commit')
+            return save(pipeline, **kwargs)
+
+        with patch.object(workflow.Pipeline, 'save', interrupt_after_commit):
+            with self.assertRaises(SystemExit):
+                self.tag_cli('run')
+        self.assertEqual(self.tag_cli('run', '--steps', 2, '--interval', 0)[1][-1]['stage'], 'complete')
+        self.assertEqual(journal['fingerprints'], {
+            table: verified_paper._fingerprint(rows)
+            for table, rows in verified_paper._scope(c, journal['result']).items()
+        })
+        self.assertEqual(c.execute('pragma foreign_key_check').fetchall(), [])
+
     def test_cli_malformed_state_has_structured_private_failure(self):
         path = self.run/'state.json'
         state = json.loads(path.read_bytes())

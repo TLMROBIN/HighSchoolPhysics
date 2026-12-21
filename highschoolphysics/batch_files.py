@@ -92,6 +92,8 @@ _FAILURE_CODES = frozenset('''
     tag_proposal_missing tag_proposal_wrong_stage tag_question_item_missing
     tag_receipt_file_changed tag_receipt_item_coverage_changed
     tag_receipt_question_coverage_changed tag_revision_conflict tag_watchdog_already_passed
+    tag_source_ambiguous tag_source_correction_changed tag_source_evidence_changed
+    tag_source_packet_changed tag_source_required tag_source_transition_unavailable tag_source_wrong_stage
     tag_watchdog_not_complete tag_watchdog_receipt_changed
     tag_watchdog_requires_independent_reviewer tag_watchdog_sample_changed
     unassigned_source_figure unexpected_side_effect_or_foreign_key

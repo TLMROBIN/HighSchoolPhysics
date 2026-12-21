@@ -103,12 +103,23 @@ def first_submissions(p, receipts):
         c.rollback()
 
 
+def invalidate_tag_audits(state):
+    reviews = state.get('reviews', {})
+    archived = {key: reviews.pop(key) for key in list(reviews) if key.startswith('watchdog_tags-')}
+    if archived:
+        state.setdefault('rejected_reviews', []).append(archived)
+    return state.pop('watchdog_tags_done', [])
+
+
 def transition(p, expected, receipts=None, file_sha=None, *, publication_sha=None):
     """The runner lock surrounds one state.json replacement. No tag rows are written."""
     c, state = p.conn, p.state
     c.execute('begin immediate')
     try:
         check_pending_stage(p)
+        history = state.get('tag_source_history', [])
+        if history and history[-1]['operation'] == 'apply':
+            raise Halt('tag_source_transition_unavailable')
         publication_pin = publication_sha
         if state.get('verified_publication') or publication_pin is not None:
             publication_sha, _ = publication_guard(p, publication_pin)
@@ -138,13 +149,7 @@ def transition(p, expected, receipts=None, file_sha=None, *, publication_sha=Non
                 return {'status': 'unchanged', 'pending_sha256': current}
         # Discard completion credit even for a reason/page-only change. The archived
         # watchdog observations are retained, and never become active on restore.
-        reviews = state.get('reviews', {})
-        archived = {key: value for key, value in reviews.items() if key.startswith('watchdog_tags-')}
-        for key in archived:
-            del reviews[key]
-        if archived:
-            state.setdefault('rejected_reviews', []).append(archived)
-        prior_done = state.pop('watchdog_tags_done', [])
+        prior_done = invalidate_tag_audits(state)
         for key in (*PENDING_KEYS, 'waiting_agent'):
             state.pop(key, None)
         state.update(after, stage='generate_tags')
@@ -370,11 +375,16 @@ def postimage_matches(c, state, qid, item, *, compensated=False):
 
 
 def adopt(p, payload):
+    from . import ingestion_tag_source
+
     c = p.conn
     c.execute('begin immediate')
     try:
         p.check_stop()
         p.require_active_actor()
+        bound_source = ingestion_tag_source.required(p)
+        if bound_source and p.state['stage'] != 'adopt_tags':
+            raise Halt('tag_source_wrong_stage')
         record = adoption_journal(c, p.state)
         request_sha = canonical_sha256(payload)
         if record:
@@ -405,14 +415,18 @@ def adopt(p, payload):
                 raise Halt('manual_tags_preserved')
         if p.repo.active_ontology_version() is None:
             raise Halt('active_tag_ontology_missing')
-        if p.reviewer is None and 'adopt_tags' in p.state.get('actions', {}):
-            p.require_current_tag_audits(p.validate_inventory())
+        if bound_source or (p.reviewer is None and 'adopt_tags' in p.state.get('actions', {})):
+            seal = p.require_current_tag_audits(p.validate_inventory())
+            if bound_source and (not seal or payload.get('source_packet_sha256') != seal):
+                raise Halt('tag_source_evidence_changed')
         result = question_bank._save_tags(p.repo, p.actor, payload)
         for qid, item in before.items():
             item['after'] = tag_rows(c, qid)
         record = {'run_id': p.state['run_id'], 'request_sha256': request_sha, 'questions': before}
         fingerprint = canonical_sha256(record)
         record_operation(p, ADOPTION, p.key('adopt_tags'), fingerprint, record)
+        if bound_source:
+            ingestion_tag_source.source_files(p)
         p.check_stop()
         c.commit()
         return {**result, 'adoption_sha256': fingerprint}
