@@ -2290,7 +2290,7 @@ def resume_locked(args):
 
 
 def tag_maintenance(args):
-    read_only = args.command in ('tag-preflight', 'tag-q3-source') or (
+    read_only = args.command in ('tag-preflight', 'tag-q3-source', 'tag-install-audit-page') or (
         args.command == 'tag-compensate' and args.expect_compensation_sha is None)
     try:
         with locked(args.run, create=False):
@@ -2304,6 +2304,10 @@ def tag_maintenance(args):
                 elif args.command == 'tag-q3-source':
                     result = ingestion_tag_source.change(pipeline, args.operation, args.expect_publication_sha,
                                                          args.expect_packet_sha, args.expect_correction_sha)
+                elif args.command == 'tag-install-audit-page':
+                    image = Path(args.image)
+                    ingestion_tags.install_audit_page(pipeline, args.role, args.page, image.parent.resolve()/image.name)
+                    result = {'status': 'installed'}
                 elif args.command == 'tag-compensate':
                     result = ingestion_tags.compensate(pipeline, args.question_id, args.expect_compensation_sha)
                 elif args.command == 'tag-restore-pending':
@@ -2313,7 +2317,8 @@ def tag_maintenance(args):
                     receipts, sha = ingestion_tags.read_batch(Path(args.receipt), args.expect_receipt_sha)
                     result = ingestion_tags.transition(pipeline, args.expect_pending_sha, receipts, sha,
                                                        publication_sha=args.expect_publication_sha)
-                pipeline.check_stop()
+                if args.command != 'tag-install-audit-page':
+                    pipeline.check_stop()
             finally:
                 pipeline.close()
         emit_json(result)
@@ -2323,7 +2328,14 @@ def tag_maintenance(args):
         return 2
 
 
+def require_non_page_output(path):
+    path = Path(path).absolute()
+    if any(ingestion_tags.AUDIT_PAGES in value.parts for value in (path, path.resolve())):
+        raise Halt('tag_audit_page_file_changed')
+
+
 def export_agent_packet(args):
+    require_non_page_output(args.output)
     with locked(args.run, create=False):
         pipeline = Pipeline(args.run)
         try:
@@ -2333,6 +2345,7 @@ def export_agent_packet(args):
                 pipeline.check_stop()
                 if stage == 'watchdog_tags' and ingestion_tag_source.required(pipeline):
                     ingestion_tag_source.source_files(pipeline)
+                require_non_page_output(args.output)
 
             with ingestion_tag_source.snapshot(pipeline):
                 atomic_json(args.output, pipeline.agent_packet(), before_replace=guard)
@@ -2385,10 +2398,15 @@ def formal_main(argv):
     p.add_argument('--operation', choices=('apply', 'restore'), required=True)
     p.add_argument('--expect-publication-sha', required=True); p.add_argument('--expect-packet-sha', required=True)
     p.add_argument('--expect-correction-sha')
+    p = sub.add_parser('tag-install-audit-page'); p.add_argument('--run', required=True); p.add_argument('--expect-db', required=True)
+    p.add_argument('--role', choices=('paper', 'answers'), required=True); p.add_argument('--page', type=int, required=True)
+    p.add_argument('--image', required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == 'inventory':
-            result = inventory(args.roots); atomic_json(args.output, result)
+            require_non_page_output(args.output)
+            result = inventory(args.roots)
+            atomic_json(args.output, result, before_replace=lambda: require_non_page_output(args.output))
             emit_json({'papers': len(result['papers']), 'ready': sum(not p['issues'] for p in result['papers'])}); return
         if args.command == 'create':
             manifest = json.loads(Path(args.manifest).read_text())
@@ -2405,7 +2423,7 @@ def formal_main(argv):
                 result = {'stage': public_stage(state['stage']), 'stopped': stopped(directory),
                           'waiting_agent': public_waiting(state)}
             emit_json(result); return
-        if (args.command in ('tag-preflight', 'tag-restore-pending', 'tag-compensate', 'tag-q3-source')
+        if (args.command in ('tag-preflight', 'tag-restore-pending', 'tag-compensate', 'tag-q3-source', 'tag-install-audit-page')
                 or (args.command == 'agent-receipts' and args.expect_pending_sha is not None)):
             return tag_maintenance(args)
         if args.command == 'resume':

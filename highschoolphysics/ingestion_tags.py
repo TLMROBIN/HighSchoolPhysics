@@ -5,15 +5,17 @@ import json
 import os
 import re
 import stat
+import tempfile
 import time
 
 from . import document_ingestion as ingestion, question_bank, verified_paper
-from .batch_files import Halt
+from .batch_files import Halt, check_lock, stop_checkpoint, sync_directory
 from .document_models import canonical_sha256
 
 PENDING_KEYS = ('agent_tag_proposal_receipts', 'tag_proposals')
 ADOPTION = 'ingestion_tag_adoption'
 COMPENSATION = 'ingestion_tag_compensation'
+AUDIT_PAGES = 'audit-pages'
 
 
 def read_batch(path, expected=None):
@@ -237,11 +239,25 @@ def frozen_audit_pages(p):
     return pages
 
 
-def verify_audit_page_files(p, scope):
-    root = p.directory/'audit-pages'
-    if root.resolve() != root:
-        raise Halt('tag_audit_page_file_changed')
+def audit_page_bytes(path, fingerprint):
     limit = 25*1024*1024
+    try:
+        if path.resolve() != path:
+            raise Halt('tag_audit_page_file_changed')
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise Halt('tag_audit_page_file_changed')
+            data = file.read(limit+1)
+    except OSError as exc:
+        raise Halt('tag_audit_page_file_changed') from exc
+    if (len(data) > limit or not data.startswith(b'\x89PNG\r\n\x1a\n')
+            or hashlib.sha256(data).hexdigest() != fingerprint):
+        raise Halt('tag_audit_page_file_changed')
+    return data
+
+
+def verify_audit_page_files(p, scope):
+    root = p.directory/AUDIT_PAGES
     seen = set()
     for pages in scope:
         for role, references in pages.items():
@@ -249,20 +265,41 @@ def verify_audit_page_files(p, scope):
                 key = (role, number, fingerprint)
                 if key in seen:
                     continue
-                path = root/role/f'page-{number:02d}.png'
-                try:
-                    if path.resolve() != path:
-                        raise Halt('tag_audit_page_file_changed')
-                    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as file:
-                        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                            raise Halt('tag_audit_page_file_changed')
-                        data = file.read(limit+1)
-                except OSError as exc:
-                    raise Halt('tag_audit_page_file_changed') from exc
-                if (len(data) > limit or not data.startswith(b'\x89PNG\r\n\x1a\n')
-                        or hashlib.sha256(data).hexdigest() != fingerprint):
-                    raise Halt('tag_audit_page_file_changed')
+                audit_page_bytes(root/role/f'page-{number:02d}.png', fingerprint)
                 seen.add(key)
+
+
+def install_audit_page(p, role, number, image):
+    """Install the exact frozen page under the existing runner lock, including for STOP repair."""
+    check_lock(p.directory, required=True)
+    if p.state['stage'] not in ('generate_tags', 'watchdog_tags', 'adopt_tags'):
+        raise Halt('tag_pending_transition_unavailable')
+    if role not in ('paper', 'answers'):
+        raise Halt('tag_audit_pages_changed')
+    pages = frozen_audit_pages(p)
+    pins = {fingerprint for refs in pages.values() for page, fingerprint in refs[role] if page == number}
+    if len(pins) != 1:
+        raise Halt('tag_audit_pages_changed')
+    data = audit_page_bytes(image, pins.pop())
+    destination = p.directory/AUDIT_PAGES/role/f'page-{number:02d}.png'
+    if destination.resolve() != destination:
+        raise Halt('tag_audit_page_file_changed')
+    destination.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix='.page-', delete=False) as staged:
+        name = staged.name
+        try:
+            staged.write(data)
+            staged.flush()
+            os.fsync(staged.fileno())
+            staged.close()
+            if destination.resolve() != destination:
+                raise Halt('tag_audit_page_file_changed')
+            check_lock(p.directory, required=True)
+            os.replace(name, destination)
+            sync_directory(destination.parent)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
 
 
 def source_hashes(state):
@@ -435,9 +472,13 @@ def adopt(p, payload, *, require_audits=False):
         record_operation(p, ADOPTION, p.key('adopt_tags'), fingerprint, record)
         if bound_source:
             ingestion_tag_source.source_files(p)
+        checkpoint = stop_checkpoint(p.directory)
+        p.check_stop()
         if scope:
             verify_audit_page_files(p, scope)
-        p.check_stop()
+        if stop_checkpoint(p.directory) != checkpoint:
+            raise Halt('watchdog_stop')
+        check_lock(p.directory)
         c.commit()
         return {**result, 'adoption_sha256': fingerprint}
     finally:

@@ -2,6 +2,8 @@ import copy
 import io
 import json
 import sqlite3
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -622,6 +624,50 @@ raise SystemExit(workflow.main(sys.argv[1:]))
         self.addCleanup(c.close)
         self.assertIsNone(c.execute("select 1 from content_operation_keys where operation='ingestion_tag_adoption'").fetchone())
 
+    def test_install_frozen_audit_page_uses_existing_runner_lock(self):
+        old, _ = self.pending_fixture()
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', old)[0], 0)
+        state_path = self.run/'state.json'
+        current = state_path.read_bytes()
+        page = self.run/'audit-pages'/'paper'/'page-01.png'
+        frozen = self.root/'frozen.png'
+        original = page.read_bytes()
+        page.rename(frozen)
+        args = ('--expect-db', self.db, '--role', 'paper', '--page', '1', '--image', frozen)
+        with workflow.locked(self.run, create=False):
+            child = subprocess.run([sys.executable, '-m', 'highschoolphysics.ingestion_pipeline',
+                                    'tag-install-audit-page', '--run', str(self.run), *map(str, args)],
+                                   capture_output=True, text=True, timeout=10)
+            self.assertEqual((child.returncode, child.stderr, json.loads(child.stdout)),
+                             (2, '', {'status': 'blocked', 'reason': 'runner_already_active'}))
+            self.assertFalse(page.exists())
+        wrong = self.root/'wrong.png'
+        wrong.write_bytes(original + b'changed')
+        self.assertEqual(self.tag_cli('tag-install-audit-page', *args[:-1], wrong),
+                         (2, [{'status': 'blocked', 'reason': 'tag_audit_page_file_changed'}]))
+        self.assertFalse(page.exists())
+        lock = self.run/'runner.lock'
+        moved = lock.with_suffix('.original')
+        lock.rename(moved)
+        try:
+            self.assertEqual(self.tag_cli('tag-install-audit-page', *args),
+                             (2, [{'status': 'blocked', 'reason': 'runner_lock_unavailable'}]))
+            self.assertFalse(lock.exists())
+        finally:
+            moved.rename(lock)
+        stop = self.run/'STOP.json'
+        stop.write_bytes(b'{}')
+        self.assertEqual(self.tag_cli('tag-install-audit-page', *args), (0, [{'status': 'installed'}]))
+        self.assertEqual(page.read_bytes(), original)
+        self.assertEqual(stop.read_bytes(), b'{}')
+        self.assertEqual(state_path.read_bytes(), current)
+        alias = self.root/'page-directory-alias'
+        alias.symlink_to(page.parent, target_is_directory=True)
+        for target in (page, alias/page.name):
+            self.assertEqual(self.tag_cli('agent-packet', '--output', target),
+                             (2, [{'error': 'tag_audit_page_file_changed'}]))
+        self.assertEqual(page.read_bytes(), original)
+
     def test_q3_source_cli_rebinds_full_audit_and_preserves_publication(self):
         from highschoolphysics import ingestion_tag_source as source, ingestion_tags
 
@@ -852,23 +898,43 @@ raise SystemExit(workflow.main(sys.argv[1:]))
         stop.unlink()
         paper_page = self.run/'audit-pages'/'paper'/'page-01.png'
         original_page = paper_page.read_bytes()
-        save_tags = workflow.question_bank._save_tags
+        check_stop = workflow.Pipeline.check_stop
         for failure, change in (('bytes', lambda: paper_page.write_bytes(original_page + b'drift')),
-                                ('missing', paper_page.unlink)):
+                                ('missing', lambda: subprocess.run(
+                                    [sys.executable, '-c', 'from pathlib import Path; import sys; Path(sys.argv[1]).unlink()',
+                                     str(paper_page)], check=True, timeout=10))):
             with self.subTest(late_page_failure=failure):
-                def drift_after_tags(repo, actor, payload):
-                    result = save_tags(repo, actor, payload)
-                    self.assertGreater(repo.conn.execute('select count(*) from question_tags').fetchone()[0], 0)
-                    change()
-                    return result
+                post_journal_checks = 0
 
-                with patch.object(workflow.question_bank, '_save_tags', side_effect=drift_after_tags) as write:
+                def drift_in_last_full_check(pipeline):
+                    nonlocal post_journal_checks
+                    if pipeline.conn.in_transaction and ingestion_tags.adoption_journal(pipeline.conn, pipeline.state):
+                        post_journal_checks += 1
+                        if post_journal_checks == 2:
+                            self.assertGreater(pipeline.conn.execute('select count(*) from question_tags').fetchone()[0], 0)
+                            change()
+                    return check_stop(pipeline)
+
+                with patch.object(workflow.Pipeline, 'check_stop', drift_in_last_full_check):
                     reject('run', (), 'tag_audit_page_file_changed')
-                    write.assert_called_once()
+                self.assertEqual(post_journal_checks, 2)
                 self.assertEqual(state_path.read_bytes(), before_adopt)
                 self.assertEqual(tuple(c.iterdump()), database)
                 paper_page.write_bytes(original_page)
                 stop.unlink()
+        verify_pages = ingestion_tags.verify_audit_page_files
+
+        def stop_after_pages(pipeline, scope):
+            verify_pages(pipeline, scope)
+            if len(scope) == 16 and pipeline.conn.in_transaction and ingestion_tags.adoption_journal(pipeline.conn, pipeline.state):
+                stop.write_bytes(b'{}')
+
+        with patch.object(ingestion_tags, 'verify_audit_page_files', stop_after_pages):
+            reject('run', (), 'watchdog_stop')
+        self.assertEqual(state_path.read_bytes(), before_adopt)
+        self.assertEqual(tuple(c.iterdump()), database)
+        self.assertEqual(stop.read_bytes(), b'{}')
+        stop.unlink()
         save = workflow.Pipeline.save
 
         def interrupt_after_commit(pipeline, **kwargs):

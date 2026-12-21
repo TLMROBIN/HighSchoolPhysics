@@ -204,6 +204,7 @@ RESUME_BEFORE = 'resume.last.before.json'
 RESUME_STOP = 'resume.last.stop.json'
 RESUME_STOP_LIMIT = 1024*1024
 RESUME_STATE_LIMIT = 128*1024*1024
+STOP_ENTRIES = ('STOP.json', 'STOP.resume', 'resume.before.json')
 
 
 def inode_id(info):
@@ -281,14 +282,23 @@ def resume_matches(directory, record, before=RESUME_BEFORE):
 
 
 def stopped(directory):
-    if any(entry(directory/name) is not None
-           for name in ('STOP.json', 'STOP.resume', 'resume.before.json')):
+    if any(entry(directory/name) is not None for name in STOP_ENTRIES):
         return True
     try:
         record = resume_record(directory)
     except Halt:
         return True
     return record is not None and not resume_matches(directory, record)
+
+
+def stop_checkpoint(directory):
+    """Check STOP and capture resume metadata around a full stop verification."""
+    check_lock(directory)
+    if any(entry(directory/name) is not None for name in STOP_ENTRIES):
+        raise Halt('watchdog_stop')
+    entries = [entry(directory/name) for name in (RESUME_RECORD, RESUME_BEFORE, RESUME_STOP)]
+    return tuple(None if info is None else
+                 (*inode_id(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns) for info in entries)
 
 
 def require_same_entry(path, original, code):
@@ -328,10 +338,12 @@ def observe_lock(directory, *, create=False):
 _held_locks = ContextVar('batch_runner_locks', default={})
 
 
-def check_lock(directory):
+def check_lock(directory, *, required=False):
     verifier = _held_locks.get().get(Path(os.path.abspath(directory)))
     if verifier is not None:
         verifier()
+    elif required:
+        raise Halt('runner_lock_unavailable')
 
 
 @contextmanager

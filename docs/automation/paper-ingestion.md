@@ -125,7 +125,14 @@ python3 -m highschoolphysics.ingestion_pipeline agent-receipts --run "$RUN" --ex
 
 `PUBLICATION_SHA` 是标签预检输出的发布绑定摘要，以既有 arm 回执摘要另行派生。`PENDING_SHA` 取自本次预检。替换在同一个状态文件更新中登记整批提案与页面证据，保留前一批及失效的标签抽查。进入 `watchdog_tags` 后用 `agent-packet` 导出新包，交独立审核人按原卷和解析页完成抽查，再用 `agent-receipts` 提交抽查回执。使用 `run` 推进并由正式 `watchdog` 回读。发现阻断时保留首个 STOP。watchdog 和状态命令只返回状态与固定代码，详细证据保存在运行目录。STOP 路径上的任何目录项都会阻断。
 
-正式标签抽查逐项绑定待审提案、原卷/解析预览摘要、页号与图像 SHA-256。受控执行员把经原件核实的冻结 PNG 放入运行目录的 `audit-pages/paper/page-NN.png` 和 `audit-pages/answers/page-NN.png`，私有审核包的 `required_pages` 列出每项需查的角色和页码。审核回执原样填入这些页证，系统在提交和采纳时都重算实际 PNG 的摘要。图片依原件预览生成并按既有冻结件验证，不使用替代或重新编码的图。标签审核批有任何页证错误，本次整批待审核状态不写入。
+正式标签抽查逐项绑定待审提案、原卷/解析预览摘要、页号与图像 SHA-256。在运行目录外生成并核实冻结 PNG，提交待审提案后逐页用正式入口安装到 `audit-pages`。安装与采纳共用既有 runner 锁，只接受本批已绑定的页图字节。
+
+```bash
+python3 -m highschoolphysics.ingestion_pipeline tag-install-audit-page --run "$RUN" --expect-db "$DB" \
+  --role paper --page 1 --image "$FROZEN_PNG"
+```
+
+私有审核包的 `required_pages` 列出每项需查的 `paper` 和 `answers` 页码。审核回执原样填入这些页证，系统在收审和采纳时都重算 PNG 摘要。保留运行目录内的页证，勿直接复制、替换或清理；缺失或损坏时可以原冻结图重新安装，STOP 保留到正式恢复。任何页证错误均使本次审核批保持原样。
 
 #### 2023 乙卷第 3 题审核来源定位
 
