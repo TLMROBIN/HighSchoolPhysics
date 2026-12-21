@@ -176,10 +176,12 @@ def atomic_json(path, value, exclusive=False, *, before_replace=None):
             os.unlink(name)
 
 
-def digest_file(path):
+def digest_file(path, *, check=None):
     h = hashlib.sha256()
     with Path(path).open('rb') as stream:
         for chunk in iter(lambda: stream.read(1024*1024), b''):
+            if check is not None:
+                check()
             h.update(chunk)
     return h.hexdigest()
 

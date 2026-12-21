@@ -341,7 +341,7 @@ class DailyTrainingTests(unittest.TestCase):
         store = self.root / "backups"
         manual = store / "daily-2026-12-10.sqlite3"
         manual.write_text("manual")
-        third = self.maintenance("backup", "--date", "2026-12-14")
+        third = self.maintenance("backup", "--date", "2026-12-14", "--rotate")
         self.assertEqual(third["removed"], ["daily-2026-12-12.sqlite3"])
         self.assertTrue(manual.is_file())
         self.assertTrue((store / "migration-2026-12-11-schema-test.sqlite3").is_file())
@@ -391,12 +391,12 @@ class DailyTrainingTests(unittest.TestCase):
         try:
             lock.execute("begin")
             lock.execute("select * from assessment_sessions").fetchall()
-            next_day = self.maintenance("backup", "--date", "2026-12-14")
+            next_day = self.maintenance("backup", "--date", "2026-12-14", "--rotate")
             self.assertIn(old.name, next_day["protected"])
             self.assertIn(middle.name, next_day["removed"])
         finally:
             lock.close()
-        same_day = self.maintenance("backup", "--date", "2026-12-14")
+        same_day = self.maintenance("backup", "--date", "2026-12-14", "--rotate")
         self.assertIn(old.name, same_day["removed"])
         self.assertEqual(sorted(p.name for p in store.glob("daily-*.sqlite3")),
                          [current.name, "daily-2026-12-13.sqlite3", "daily-2026-12-14.sqlite3"])
@@ -409,12 +409,14 @@ class DailyTrainingTests(unittest.TestCase):
         manager = maintenance.Maintenance(self.db, store)
         name = "daily-2026-12-15"
 
-        def interrupt(path, value):
-            if path.name == name + ".json":
-                raise OSError("interrupted before manifest publish")
-            return atomic_json(path, value)
+        original_link = maintenance.os.link
 
-        with patch.object(maintenance, "atomic_json", side_effect=interrupt):
+        def interrupt(source, destination):
+            if destination.name == name + ".json":
+                raise OSError("interrupted before manifest publish")
+            return original_link(source, destination)
+
+        with patch.object(maintenance.os, "link", side_effect=interrupt):
             with self.assertRaisesRegex(OSError, "interrupted"):
                 manager.backup("2026-12-15")
         point = store / (name + ".sqlite3")
