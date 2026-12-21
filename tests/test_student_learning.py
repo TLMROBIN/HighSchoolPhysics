@@ -35,7 +35,7 @@ class StudentLearningTests(unittest.TestCase):
         for answer in ('A', 'B'):
             learning.submit(self.repo, self.user['id'], dict(wrong_id=w['id'], answer=answer,
                             unified='1', request_key='redo-' + answer))
-        self.c.execute("update questions set stem='新版题干' where id=?", (w['question_id'],))
+        self.c.execute("update questions set stem='新版题干',analysis='新版解析' where id=?", (w['question_id'],))
         self.c.commit()
         home = student_learning.page(self.repo, self.user, {})
         links = re.findall(r'href="(app\?original=redo[^"]+)"', home)
@@ -51,7 +51,10 @@ class StudentLearningTests(unittest.TestCase):
             self.assertIn('我的作答：' + answer, page)
             self.assertIn(w['snapshot']['stem'], page)
             self.assertIn('href="app?module=today"', page)
-            for hidden in ('新版题干', 'question-solution', 'data-student-solution', '<form', 'diagnosis'):
+            self.assertIn('<summary>查看参考答案与解析</summary>', page)
+            self.assertIn('参考答案：', page)
+            self.assertIn('此版本未收录解析。', page)
+            for hidden in ('新版题干', '新版解析', 'data-student-solution', '<form', 'diagnosis'):
                 self.assertNotIn(hidden, page)
             with self.assertRaises(ResourceNotFound):
                 student_learning.page(self.repo, self.other, params)
@@ -69,12 +72,19 @@ class StudentLearningTests(unittest.TestCase):
 
     def test_personal_original_keeps_trial_version_after_mastery(self):
         trial = self.trial()
+        params = dict(original=['trial'], id=[trial['id']])
+        for opened in (False, True):
+            if opened:
+                student_learning.api(self.repo, self.user, 'bank-solution', dict(trial_id=trial['id']))
+            page = student_learning.page(self.repo, self.user, params)
+            self.assertNotIn('查看参考答案与解析', page)
+            self.assertNotIn('question-solution', page)
         student_learning.api(self.repo, self.user, 'bank-submit', dict(trial_id=trial['id'], answer='A'))
         student_learning.api(self.repo, self.user, 'bank-add-wrong', dict(trial_id=trial['id']))
         w = next(w for w in student_learning.wrongs(self.repo, self.user) if w['personal'])
         student_learning.api(self.repo, self.user, 'personal-submit', dict(wrong_id=w['id'], answer='B', request_key='personal'))
         learning.api(self.repo, self.user, 'wrong-mastered', dict(wrong_id=w['id'], confirmed=True))
-        self.c.execute("update questions set stem='修改后',version=version+1 where id=?", (trial['question_id'],))
+        self.c.execute("update questions set stem='修改后',analysis='修改后的解析',version=version+1 where id=?", (trial['question_id'],))
         self.c.commit()
         rid = self.c.execute('select id from student_personal_redos').fetchone()[0]
         self.assertIn('original=personal', student_learning.page(self.repo, self.user, {}))
@@ -85,7 +95,9 @@ class StudentLearningTests(unittest.TestCase):
             self.assertIn('试做独立新题', page)
             self.assertIn('我的作答：' + answer, page)
             self.assertIn('href="app?module=history"', page)
-            for hidden in ('修改后', '解析', '<form', 'data-student-solution', 'invalid.invalid'):
+            self.assertIn('<summary>查看参考答案与解析</summary>', page)
+            self.assertIn('<p>解析</p>', page)
+            for hidden in ('修改后', 'answer-review-note', '<form', 'data-student-solution', 'invalid.invalid'):
                 self.assertNotIn(hidden, page)
             with self.assertRaises(ResourceNotFound):
                 student_learning.page(self.repo, self.other, params)
@@ -94,13 +106,26 @@ class StudentLearningTests(unittest.TestCase):
     def test_original_response_preserves_child_and_exam_return(self):
         group = self.grouped_fixture()
         w = group['members'][1]
+        document = json.loads(self.c.execute('select document_json from question_content_revisions where id=?', (group['revision_id'],)).fetchone()[0])
+        document['children'][0]['analysis_md'] = '其余小问解析'
+        document['children'][1]['analysis_md'] = '本小问解析 $R=2\\Omega$\n\n![解析图](asset:solution-figure)'
+        self.c.execute('update question_content_revisions set document_json=? where id=?', (json.dumps(document), group['revision_id']))
         params = dict(original=['response'], id=[w['response_id']], back=['exam'])
         before = self.c.total_changes
-        page = student_learning.page(self.repo, self.user, params)
+        page = student_learning.page(self.repo, self.user, params, '/physics')
         self.assertIn(w['part_label'] + '小问', page)
         self.assertIn('exams?id=%s#exam-question-%s' % (w['assessment_id'], w['snapshot']['position']), page)
-        self.assertNotIn('question-solution', page)
+        self.assertIn('本小问解析', page)
+        self.assertIn('/physics/api/question-assets/solution-figure?snapshot_id=' + w['snapshot']['id'] + '&amp;solution=1', page)
+        self.assertNotIn('其余小问解析', page)
+        self.assertNotIn('此版本未收录解析', page)
         self.assertEqual(before, self.c.total_changes)
+        self.c.execute("update student_responses set outcome='pending' where id=?", (w['response_id'],))
+        self.assertNotIn('本小问解析', student_learning.page(self.repo, self.user, params))
+        self.c.execute("update assessment_participants set status='not_submitted' where assessment_id=? and student_id=?",
+                       (w['assessment_id'], self.user['id']))
+        with self.assertRaises(ResourceNotFound):
+            student_learning.page(self.repo, self.user, params)
 
     def test_question_reports_keep_child_identity_source_and_rendered_version(self):
         from html import unescape

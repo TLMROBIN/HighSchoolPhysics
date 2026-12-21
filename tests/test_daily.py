@@ -151,7 +151,8 @@ class DailyTaskTests(unittest.TestCase):
         seen = learning_views.student(self.repo, self.other, dict(original=['trial'], id=[tid], back=['today']))
         self.assertIn('相似的练习题', seen)
         self.assertIn('查看对应原错题', seen)
-        self.assertNotIn('question-solution', seen)
+        self.assertIn('<summary>查看参考答案与解析</summary>', seen)
+        self.assertIn('<p>解析</p>', seen)
         self.assertEqual(before, self.c.total_changes)
         self.assertGreaterEqual(daily.streak(self.c, self.other['id']), 1)
 

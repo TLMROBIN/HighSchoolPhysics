@@ -194,6 +194,9 @@ def _trial_report_buttons(c, user, trial, document, source, whole_group):
 def trial_render(trial, base_path='', solution=False, options=True, whole_group=False, *, report_view=None):
     url = lambda aid: base_path + '/api/student-question-assets/' + quote(aid) + '?trial_id=' + quote(trial['id'])
     document = loads(trial['document_json'], {})
+    if solution and not trial['revision_id'] and document.get('answer_md') and 'answer_state' not in document:
+        rule = loads(trial['rule_json'], {})
+        document['answer_state'] = 'verified' if rule.get('verified', True) else 'needs_review'
     reports = {}
     if report_view:
         c, user, source = report_view
@@ -1072,7 +1075,8 @@ def _similar_origin(c, user, tid, back):
 
 
 def _original_page(c, user, params, base_path):
-    """Resolve immutable evidence before any plan, practice, solution or diagnosis path."""
+    """Review submitted work using the frozen question and its authorized solution."""
+    from .fill_rules import reference_answer
     from .learning_views import question_fragment, question_part_context
     kind = params['original'][0]
     key = (params.get('id') or [''])[0]
@@ -1101,6 +1105,8 @@ def _original_page(c, user, params, base_path):
                 kind, key = 'response', row[0]
 
     related = ''
+    solution = None
+    solution_document, solution_child = {}, ''
     if kind == 'trial':
         t = owned_trial(c, user, key)
         title = '题库试做'
@@ -1111,11 +1117,15 @@ def _original_page(c, user, params, base_path):
             if part['key'] == t['child_key']:
                 title += ' · ' + part['label']
         body = trial_render(t, base_path, whole_group=True)
-        if not attempt and t['outcome']:
-            attempt = dict(t, self_reported=t['question_type'] not in CHOICE)
+        if t['outcome'] and t['submitted_at']:
+            payload = trial_solution_payload(t, base_path)
+            solution = payload['solution_html'] if payload['solution_available'] else ''
+            solution_document, solution_child = document, t['child_key']
+            if not attempt:
+                attempt = dict(t, self_reported=t['question_type'] not in CHOICE)
         related = _similar_origin(c, user, key, (params.get('back') or ['history'])[0])
     elif kind == 'response':
-        snapshot = c.execute("""select s.*, a.title from student_responses r
+        snapshot = c.execute("""select s.*, a.title, r.outcome as response_outcome from student_responses r
             join question_version_snapshots s on s.id=r.snapshot_id and s.assessment_id=r.assessment_id and s.question_id=r.question_id
             join assessment_sessions a on a.id=s.assessment_id and a.school_id=r.school_id
             join assessment_participants p on p.assessment_id=a.id and p.student_id=r.student_id
@@ -1125,6 +1135,14 @@ def _original_page(c, user, params, base_path):
             raise ResourceNotFound('原题不存在或尚未发布')
         title = '%s · 作答序号 %s' % (snapshot['title'], snapshot['position'])
         body = question_part_context(c, snapshot, school) + question_fragment(c, snapshot, user, base_path, whole_group=True)
+        if snapshot['response_outcome'] in ('correct', 'wrong', 'blank'):
+            binding = snapshot_content(c, snapshot['id'], school)
+            if binding:
+                solution_document, solution_child = binding['document'], binding['child_key']
+                solution = render_snapshot_solution(c, snapshot['id'], school, base_path) or ''
+            else:
+                answer = reference_answer(loads(snapshot['grading_rule_json'], {}))
+                solution = render_markdown('参考答案：' + str(answer)) if answer is not None and answer != '' else ''
         if params.get('back') == ['exam']:
             back = 'exams?id=%s#exam-question-%s' % (quote(snapshot['assessment_id']), snapshot['position'])
     else:
@@ -1135,6 +1153,13 @@ def _original_page(c, user, params, base_path):
         result = '<p>%s · %s · %s</p>' % (
             learning.instant(attempt['submitted_at']).astimezone(learning.TZ).strftime('%m月%d日 %H:%M'),
             esc(answer), esc(learning.LABELS[attempt['outcome']]))
+    if solution is not None:
+        part = next((p for p in solution_document.get('children', []) if p['key'] == solution_child), {})
+        if not solution:
+            solution = '<p>此版本未收录参考答案。</p>'
+        if not (solution_document.get('analysis_md', '').strip() or part.get('analysis_md', '').strip()):
+            solution += '<p>此版本未收录解析。</p>'
+        body += '<details><summary>查看参考答案与解析</summary>%s</details>' % solution
     return ('<section class="panel learning student-workspace"><article class="student-practice">'
             '<a class="daily-go" href="%s">← 返回列表</a><h2>%s</h2><p>原题回看 · 只读</p>%s%s%s'
             '</article></section><link rel="stylesheet" href="assets/student-learning.css?v=20261217-review">'
