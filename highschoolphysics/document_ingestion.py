@@ -76,11 +76,11 @@ def _require_teacher(actor):
         raise PermissionDenied("Teacher or admin access required")
 
 
-def _store_for_db(db_path=None, root=None):
+def _store_for_db(db_path=None, root=None, *, create=True):
     selected = root or os.environ.get("HSP_DOCUMENT_ROOT")
     if not selected and db_path and str(db_path) != ":memory:":
         selected = str(Path(db_path).resolve().parent / "documents")
-    return DocumentStore(selected)
+    return DocumentStore(selected, create=create)
 
 
 def _store_for_connection(conn):

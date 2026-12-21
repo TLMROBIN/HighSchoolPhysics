@@ -52,10 +52,11 @@ def sync_directory(path):
 
 
 @contextmanager
-def locked(directory):
+def locked(directory, *, create=True):
     directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (directory/'runner.lock').open('a') as stream:
+    if create:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (directory/'runner.lock').open('a' if create else 'r') as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:

@@ -312,38 +312,46 @@ def detail(repo, user, qid, base_path=''):
 
 def save_tags(repo, user, payload, agent_id=None):
     staff(user)
+    c = repo.conn
+    c.execute('begin immediate')
+    try:
+        result = _save_tags(repo, user, payload, agent_id)
+        c.commit()
+        return result
+    except BaseException:
+        c.rollback()
+        raise
+
+
+def _save_tags(repo, user, payload, agent_id=None):
+    """Validate and write in the caller's SQLite transaction."""
+    staff(user)
     entries = payload.get('entries')
     if not isinstance(entries, list) or not 1 <= len(entries) <= 500:
         raise InvalidRequest('请提交 1—500 道题的标签')
     c = repo.conn
-    c.execute('begin immediate')
-    try:
-        seen = set()
-        for e in entries:
-            if not isinstance(e, dict) or not isinstance(e.get('question_id'), str) or e['question_id'] in seen:
-                raise InvalidRequest('题目 ID 无效或重复')
-            seen.add(e['question_id'])
-            q = question(repo, user, e['question_id'])
-            if type(e.get('expected_revision')) is not int or e['expected_revision'] != tag_revision(c, q['id']):
-                raise StateConflict('标签已被其他人修改，请刷新后再保存')
-            if type(e.get('question_version')) is not int or e['question_version'] != q['version']:
-                raise StateConflict('题目内容已变化，请刷新后重新标注')
-            for family in ('knowledge','ability','literacy'):
-                ids = e.get(family)
-                if not isinstance(ids, list) or any(not isinstance(t, str) for t in ids):
-                    raise InvalidRequest('三类标签必须是标签 ID 数组，可以为空')
-                repo._validate_tag_limit(family, ids)
-                repo._assert_active_tags(user['school_id'], family, ids)
-        results = []
-        for e in entries:
-            tags = repo.confirm_question_tags(user['id'], e['question_id'], knowledge_node_ids=e['knowledge'], ability_tag_ids=e['ability'], literacy_tag_ids=e['literacy'], tag_source='agent' if agent_id else 'teacher_review', commit=False)
-            results.append({'question_id': e['question_id'], 'revision': tag_revision(c,e['question_id']), 'tags': tags})
-        repo.audit(user['id'], 'question_bank_tags_saved', 'question_bank', agent_id or user['id'], {'agent_token_id': agent_id, 'question_ids': sorted(seen)})
-        c.commit()
-        return {'items': results, 'message': '标签已保存；已发布考试保留原标签快照'}
-    except Exception:
-        c.rollback()
-        raise
+    seen = set()
+    for e in entries:
+        if not isinstance(e, dict) or not isinstance(e.get('question_id'), str) or e['question_id'] in seen:
+            raise InvalidRequest('题目 ID 无效或重复')
+        seen.add(e['question_id'])
+        q = question(repo, user, e['question_id'])
+        if type(e.get('expected_revision')) is not int or e['expected_revision'] != tag_revision(c, q['id']):
+            raise StateConflict('标签已被其他人修改，请刷新后再保存')
+        if type(e.get('question_version')) is not int or e['question_version'] != q['version']:
+            raise StateConflict('题目内容已变化，请刷新后重新标注')
+        for family in ('knowledge','ability','literacy'):
+            ids = e.get(family)
+            if not isinstance(ids, list) or any(not isinstance(t, str) for t in ids):
+                raise InvalidRequest('三类标签必须是标签 ID 数组，可以为空')
+            repo._validate_tag_limit(family, ids)
+            repo._assert_active_tags(user['school_id'], family, ids)
+    results = []
+    for e in entries:
+        tags = repo.confirm_question_tags(user['id'], e['question_id'], knowledge_node_ids=e['knowledge'], ability_tag_ids=e['ability'], literacy_tag_ids=e['literacy'], tag_source='agent' if agent_id else 'teacher_review', commit=False)
+        results.append({'question_id': e['question_id'], 'revision': tag_revision(c,e['question_id']), 'tags': tags})
+    repo.audit(user['id'], 'question_bank_tags_saved', 'question_bank', agent_id or user['id'], {'agent_token_id': agent_id, 'question_ids': sorted(seen)})
+    return {'items': results, 'message': '标签已保存；已发布考试保留原标签快照'}
 
 
 def queue_tags(repo, user, payload):

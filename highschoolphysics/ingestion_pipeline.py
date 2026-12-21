@@ -23,7 +23,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 
-from . import document_ingestion as ingestion, question_bank, verified_paper
+from . import document_ingestion as ingestion, ingestion_tags, question_bank, verified_paper
 from .batch_files import Halt, atomic_json, digest_file, locked
 from .db import connect
 from .document_models import canonical_sha256, validate_question_document, ASSET_URI_RE
@@ -277,21 +277,33 @@ def sample_ids(items, seed, rate=0.2):
 
 
 class Pipeline:
-    def __init__(self, directory, reviewer=None):
+    def __init__(self, directory, reviewer=None, *, read_only=False, expected_db=None):
         self.directory = Path(directory).resolve()
         self.path = self.directory/'state.json'
         self.state = json.loads(self.path.read_text())
         if self.state['version'] != VERSION:
             raise Halt('workflow_version_changed')
-        if not Path(self.state['db']).is_file():
+        db_path = Path(self.state['db']).resolve()
+        if expected_db is not None and db_path != Path(expected_db).resolve():
+            raise Halt('run_database_changed')
+        if not db_path.is_file():
             raise Halt('database_missing')
-        self.conn = connect(self.state['db'])
+        self.conn = read_only_db(db_path) if read_only else connect(db_path)
         self.repo = PhysicsRepository(self.conn)
-        self.actor = self.repo._require_question_bank_actor(self.state['actor_id'])
-        if self.actor['school_id'] != self.state['school_id']:
+        try:
+            self.require_active_actor()
+            self.reviewer = reviewer
+            self.store = ingestion._store_for_db(db_path, create=not read_only)
+        except BaseException:
+            self.conn.close()
+            raise
+
+    def require_active_actor(self):
+        actor = self.repo._require_question_bank_actor(self.state['actor_id'])
+        question_bank.staff(actor)
+        if actor['school_id'] != self.state['school_id']:
             raise Halt('actor_school_changed')
-        self.reviewer = reviewer
-        self.store = ingestion._store_for_db(self.state['db'])
+        self.actor = actor
 
     def close(self):
         self.conn.close()
@@ -311,7 +323,7 @@ class Pipeline:
         atomic_json(self.directory/'STOP.json', {'reason': reason, 'at': time.time(), 'stage': self.state['stage']}, exclusive=True)
 
     def key(self, name):
-        return 'pipeline-'+canonical_sha256([self.state['run_id'], name])[:48]
+        return ingestion_tags.run_key(self.state, name)
 
     def operation(self, name, payload, fn):
         """Persist exact request BEFORE mutation; replay the same request after a crash."""
@@ -1408,6 +1420,8 @@ class Pipeline:
                             '核对已登记的来源纠错和待补小问，保留具体抽查观察。')}
         if tags:
             packet['response_contract']['instruction'] = '核对实际标签与设问的关联，使用启用目录中的名称和路径。'
+            if self.state.get('pending_tag_history'):
+                packet.update(self.tag_watchdog_binding(item))
             packet['tag_proposals'] = {qid: self.state['tag_proposals'][qid] for qid in item['published_question_ids']}
             catalog = question_bank.taxonomy(self.repo, self.actor)
             # Only selected IDs with their authoritative names/paths. Passing the
@@ -1497,11 +1511,20 @@ class Pipeline:
     def preview_bindings(self):
         return {role:self.preview_binding(role) for role in ('paper','answers') if role+'_task' in self.state}
 
-    def audit_binding(self, item, previews):
-        return {'run_id':self.state['run_id'],'item_id':item['id'],'stage':self.state['stage'],
+    def audit_binding(self, item, previews, *, stage=None):
+        binding = {'run_id':self.state['run_id'],'item_id':item['id'],'stage':stage or self.state['stage'],
                 'document_sha256':canonical_sha256(item['document']),'review_revision':item['review_revision'],
                 'sources':{role:{key:value for key,value in info.items() if key != 'preview_key'}
                            for role,info in previews.items()}}
+        if binding['stage'] == 'watchdog_tags' and self.state.get('pending_tag_history'):
+            binding.update(self.tag_watchdog_binding(item))
+        return binding
+
+    def tag_watchdog_binding(self, item):
+        return {'pending_batch_sha256': canonical_sha256([len(self.state['pending_tag_history']),
+                                                        self.state['agent_tag_proposal_receipts']]),
+                'tag_proposals_sha256': canonical_sha256(
+                    {qid: self.state['tag_proposals'][qid] for qid in item['published_question_ids']})}
 
     def agent_packet(self):
         self.check_stop()
@@ -1534,8 +1557,8 @@ class Pipeline:
             output['tag_catalog'] = question_bank.taxonomy(self.repo,self.actor)
         return output
 
-    def require_agent_evidence(self, receipt, item, previews):
-        if receipt.get('binding') != self.audit_binding(item,previews):
+    def require_agent_evidence(self, receipt, item, previews, *, binding=None):
+        if receipt.get('binding') != (binding if binding is not None else self.audit_binding(item,previews)):
             raise Halt('agent_receipt_binding_changed')
         if (not isinstance(receipt.get('reviewer'),str) or not receipt['reviewer'].strip()
                 or not isinstance(receipt.get('note'),str) or len(receipt['note'].strip()) < 20):
@@ -1561,6 +1584,12 @@ class Pipeline:
         if item is None:
             raise Halt('agent_audit_item_not_pending')
         self.require_agent_evidence(receipt,item,self.preview_bindings())
+        if tags and self.state.get('pending_tag_history'):
+            proponents = {r['reviewer'].strip().casefold()
+                          for r in self.state['agent_tag_proposal_receipts'].values()}
+            proponents.update(r['reviewer'].strip().casefold() for r in self.state.get('tag_corrections', []))
+            if receipt['reviewer'].strip().casefold() in proponents:
+                raise Halt('tag_watchdog_requires_independent_reviewer')
         verdict=receipt.get('verdict')
         required = ('tags',) if tags else ('number','stem','options','formulas','figures','children','answer')
         checks=receipt.get('checks')
@@ -1602,51 +1631,43 @@ class Pipeline:
         return {'item_id':item_id,'verdict':verdict}
 
     def accept_agent_tag_proposal(self, receipt):
-        self.check_stop()
-        if self.state['stage'] != 'generate_tags':
-            raise Halt('agent_tag_proposal_wrong_stage')
-        item_id = receipt.get('binding', {}).get('item_id')
-        item = next((item for item in self.validate_inventory() if item['id']==item_id),None)
-        if item is None or not item['published_question_ids']:
-            raise Halt('agent_tag_proposal_item_not_published')
-        self.require_agent_evidence(receipt,item,self.preview_bindings())
-        entries=receipt.get('questions')
-        if (not isinstance(entries,list) or any(not isinstance(e,dict) for e in entries)
-                or sorted(e.get('question_id','') for e in entries)!=sorted(item['published_question_ids'])):
+        result = ingestion_tags.first_submissions(self, [receipt])
+        return {key: value for key, value in result['accepted'][0].items() if key != 'index'}
+
+    def tag_proposals_from_receipt(self, receipt, item, previews):
+        binding = self.audit_binding(item, previews, stage='generate_tags')
+        self.require_agent_evidence(receipt, item, previews, binding=binding)
+        entries = receipt.get('questions')
+        if (not item['published_question_ids'] or not isinstance(entries, list)
+                or any(not isinstance(e, dict) or not isinstance(e.get('question_id'), str) for e in entries)
+                or sorted(e['question_id'] for e in entries) != sorted(item['published_question_ids'])):
             raise Halt('agent_tag_proposal_questions_changed')
-        proposals=self.state.setdefault('tag_proposals',{})
-        additions={}
+        additions = {}
         for entry in entries:
-            qid=entry['question_id']
-            question=self.repo.get_question(qid)
-            revision=question_bank.tag_revision(self.conn,qid)
-            if question['version']!=entry.get('question_version') or revision!=entry.get('expected_revision'):
+            qid = entry['question_id']
+            question = question_bank.question(self.repo, self.actor, qid)
+            revision = question_bank.tag_revision(self.conn, qid)
+            if (type(entry.get('question_version')) is not int or question['version'] != entry['question_version']
+                    or type(entry.get('expected_revision')) is not int or revision != entry['expected_revision']):
                 raise Halt('agent_tag_proposal_version_changed')
-            prior=proposals.get(qid)
-            if revision != 0 and not prior:
+            if revision != 0 or ingestion_tags.tag_rows(self.conn, qid):
                 raise Halt('manual_tags_preserved')
-            selection={}
-            for family in ('knowledge','ability','literacy'):
-                ids=entry.get(family)
-                if (not isinstance(ids,list) or len(ids)>3
-                        or any(not isinstance(tid,str) for tid in ids) or len(set(ids))!=len(ids)):
+            selection = {}
+            for family in ('knowledge', 'ability', 'literacy'):
+                ids = entry.get(family)
+                if (not isinstance(ids, list) or len(ids) > 3
+                        or any(not isinstance(tid, str) for tid in ids) or len(set(ids)) != len(ids)):
                     raise Halt('invalid_tag_selection:'+family)
-                self.repo._assert_active_tags(self.actor['school_id'],family,ids)
-                selection[family]=ids
+                try:
+                    self.repo._assert_active_tags(self.actor['school_id'], family, ids)
+                except ValueError as exc:
+                    raise Halt('inactive_tag_catalog') from exc
+                selection[family] = ids
             if not selection['knowledge']:
                 raise Halt('knowledge_tags_required')
-            candidate={'question_id':qid,'question_version':question['version'],'expected_revision':revision,
-                       **selection,'candidate_id':None}
-            if prior and prior!=candidate:
-                raise Halt('agent_tag_proposal_already_received')
-            additions[qid]=candidate
-        if additions and all(qid in proposals for qid in additions):
-            return {'item_id':item_id,'question_ids':list(additions)}
-        proposals.update(additions)
-        self.state.setdefault('agent_tag_proposal_receipts',{})[item_id]=receipt
-        self.state.pop('waiting_agent',None)
-        self.save()
-        return {'item_id':item_id,'question_ids':list(additions)}
+            additions[qid] = {'question_id': qid, 'question_version': question['version'],
+                              'expected_revision': revision, **selection, 'candidate_id': None}
+        return additions
 
     def require_agent_audits(self, stage):
         """Recheck unfinished write stages that previously relied on model audits."""
@@ -1753,11 +1774,18 @@ class Pipeline:
             if set(self.state.get('watchdog_tags_done', [])) != set(self.state['sample']):
                 raise Halt('tag_watchdog_not_complete')
             self.validate_inventory()
+            if self.state.get('pending_tag_history'):
+                self.require_current_tag_audits()
             entries = [{k: v for k,v in e.items() if k != 'candidate_id'} for e in self.state['tag_proposals'].values()]
             if self.reviewer is None and not any(self.adoption_matches(entries)):
                 self.require_agent_audits('watchdog_tags')
-            self.operation(stage, {'entries': entries}, self.adopt)
+            payload = {'entries': entries, 'journal_version': 1}
+            if self.state.get('pending_tag_history'):
+                payload['pending_sha256'] = ingestion_tags.pending_digest(self.state)
+            self.operation(stage, payload, self.adopt)
         elif stage == 'verify':
+            if ingestion_tags.check_adopted_tags(self.conn, self.state):
+                raise Halt('tag_adoption_already_compensated')
             items = self.validate_inventory()
             if any(not i['published_question_ids'] for i in items):
                 raise Halt('publication_missing')
@@ -1801,14 +1829,26 @@ class Pipeline:
                            and self.repo.get_question(qid)['version'] == entry['question_version'])
         return matches
 
+    def require_current_tag_audits(self):
+        previews = self.preview_bindings()
+        done = set(self.state.get('watchdog_tags_done', []))
+        items = self.items()
+        if not done or not done <= {item['id'] for item in items}:
+            raise Halt('tag_watchdog_sample_changed')
+        for item in items:
+            if item['id'] not in done:
+                continue
+            packet, key = self.watchdog_packet(item, True)
+            saved = self.state.get('reviews', {}).get(key, {})
+            receipt = saved.get('agent_receipt', {})
+            binding = self.audit_binding(item, previews, stage='watchdog_tags')
+            if (saved.get('fingerprint') != canonical_sha256(['watchdog_tags', packet])
+                    or saved.get('result', {}).get('verdict') != 'pass'):
+                raise Halt('tag_watchdog_receipt_changed')
+            self.require_agent_evidence(receipt, item, previews, binding=binding)
+
     def adopt(self, payload):
-        # Recover an atomic prior save only when all versions and labels match.
-        matches = self.adoption_matches(payload['entries'])
-        if all(matches):
-            return {'recovered': True}
-        if any(matches):
-            raise Halt('tag_atomicity_or_concurrent_edit')
-        return question_bank.save_tags(self.repo, self.actor, payload)
+        return ingestion_tags.adopt(self, payload)
 
 
 def create_run(directory, db, actor_id, paper, review_provider_id=None, vision_provider_id=None):
@@ -1834,11 +1874,19 @@ def create_run(directory, db, actor_id, paper, review_provider_id=None, vision_p
             'review_provider_id': review_provider_id, 'vision_provider_id': vision_provider_id, 'stage': STAGES[0], 'created_at': time.time(), 'updated_at': time.time()})
 
 
+def read_only_db(path):
+    conn = sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro', uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute('begin')
+    return conn
+
+
 def monitor(directory, stale_seconds=600):
     """Separate watchdog; no runner lock, so it can stop a stalled model request."""
     directory = Path(directory)
     state = json.loads((directory/'state.json').read_text())
     reason = None
+    compensated = None
     waiting = state.get('waiting_agent') or {}
     awaiting_receipts = (state['stage'] in {'review_paper','review_answers','watchdog_content','generate_tags','watchdog_tags'}
                          and waiting.get('stage') == state['stage'] and waiting.get('item_ids'))
@@ -1851,9 +1899,8 @@ def monitor(directory, stale_seconds=600):
     if stage not in STAGES and stage != verified_paper.TERMINAL_STAGE:
         reason = 'unknown_stage'
     if stage in ('generate_tags','watchdog_tags','adopt_tags','verify','complete') or state.get('verified_publication'):
-        conn = sqlite3.connect('file:'+str(Path(state['db']).resolve())+'?mode=ro', uri=True)
+        conn = read_only_db(state['db'])
         try:
-            conn.execute('begin')
             stage = verified_paper.effective_stage(conn, state)
             published = stage in ('generate_tags','watchdog_tags','adopt_tags','verify','complete')
             if stage == verified_paper.TERMINAL_STAGE and reason == 'runner_stale':
@@ -1864,11 +1911,17 @@ def monitor(directory, stale_seconds=600):
                     where g.source_item_id=? and g.school_id=?""", (item_id, state['school_id'])).fetchall()
                 if len(rows) != 1 or canonical_sha256(json.loads(rows[0][0])) != fingerprint:
                     reason = 'published_content_drift:'+item_id
-            if stage == 'complete':
-                for qid, proposal in state.get('tag_proposals', {}).items():
-                    rows = conn.execute('select tag_type,tag_id from question_tags where question_id=? and enabled=1', (qid,)).fetchall()
-                    if any(sorted(t[1] for t in rows if t[0] == family) != sorted(proposal[family]) for family in ('knowledge','ability','literacy')):
-                        reason = 'published_tags_drift:'+qid
+            if stage in ('verify', 'complete'):
+                try:
+                    compensated = ingestion_tags.check_adopted_tags(conn, state)
+                except Halt as exc:
+                    reason = str(exc)
+                else:
+                    if compensated is None and stage == 'complete':
+                        for qid, proposal in state.get('tag_proposals', {}).items():
+                            rows = conn.execute('select tag_type,tag_id from question_tags where question_id=? and enabled=1', (qid,)).fetchall()
+                            if any(sorted(t[1] for t in rows if t[0] == family) != sorted(proposal[family]) for family in ('knowledge','ability','literacy')):
+                                reason = 'published_tags_drift:'+qid
         finally:
             conn.close()
     if reason:
@@ -1876,7 +1929,42 @@ def monitor(directory, stale_seconds=600):
     stopped = (directory/'STOP.json').exists()
     if stopped:
         reason = json.loads((directory/'STOP.json').read_text()).get('reason')
-    return {'stage': stage, 'stopped': stopped, 'reason': reason}
+    result = {'stage': stage, 'stopped': stopped, 'reason': reason}
+    if compensated:
+        result['compensated_questions'] = compensated
+    return result
+
+
+def tag_maintenance(args):
+    read_only = args.command == 'tag-preflight' or (
+        args.command == 'tag-compensate' and args.expect_adoption_sha is None)
+    try:
+        with locked(args.run, create=not read_only):
+            pipeline = Pipeline(args.run, read_only=read_only, expected_db=args.expect_db)
+            try:
+                if args.command == 'tag-preflight':
+                    current, _ = ingestion_tags.read_batch(Path(args.current_receipt), args.expect_current_receipt_sha)
+                    candidate, sha = ingestion_tags.read_batch(Path(args.receipt), args.expect_receipt_sha)
+                    result = ingestion_tags.preflight(pipeline, current, candidate, args.expect_publication_sha)
+                    result['receipt_sha256'] = sha
+                elif args.command == 'tag-compensate':
+                    result = ingestion_tags.compensate(pipeline, args.question_id, args.expect_adoption_sha)
+                elif args.command == 'tag-restore-pending':
+                    result = ingestion_tags.transition(pipeline, args.expect_pending_sha,
+                                                       publication_sha=args.expect_publication_sha)
+                else:
+                    receipts, sha = ingestion_tags.read_batch(Path(args.receipt), args.expect_receipt_sha)
+                    result = ingestion_tags.transition(pipeline, args.expect_pending_sha, receipts, sha,
+                                                       publication_sha=args.expect_publication_sha)
+            finally:
+                pipeline.close()
+        print(json.dumps(result))
+        return 0
+    except (Halt, DomainError, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        # Source errors may contain private paths and identifiers after the category.
+        reason = str(exc).split(':', 1)[0] if isinstance(exc, Halt) else getattr(exc, 'code', type(exc).__name__)
+        print(json.dumps({'status': 'blocked', 'reason': reason}))
+        return 2
 
 
 def main(argv=None):
@@ -1905,6 +1993,15 @@ def main(argv=None):
     p = sub.add_parser('agent-tag-review'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
     p = sub.add_parser('agent-packet'); p.add_argument('--run', required=True); p.add_argument('--output', required=True)
     p = sub.add_parser('agent-receipts'); p.add_argument('--run', required=True); p.add_argument('--receipt', required=True)
+    p.add_argument('--expect-pending-sha'); p.add_argument('--expect-receipt-sha'); p.add_argument('--expect-publication-sha'); p.add_argument('--expect-db')
+    p = sub.add_parser('tag-restore-pending'); p.add_argument('--run', required=True)
+    p.add_argument('--expect-pending-sha', required=True); p.add_argument('--expect-publication-sha'); p.add_argument('--expect-db')
+    p = sub.add_parser('tag-preflight'); p.add_argument('--run', required=True); p.add_argument('--expect-db', required=True)
+    p.add_argument('--current-receipt', required=True); p.add_argument('--expect-current-receipt-sha', required=True)
+    p.add_argument('--receipt', required=True); p.add_argument('--expect-receipt-sha', required=True)
+    p.add_argument('--expect-publication-sha')
+    p = sub.add_parser('tag-compensate'); p.add_argument('--run', required=True)
+    p.add_argument('--question-id', action='append'); p.add_argument('--expect-adoption-sha'); p.add_argument('--expect-db')
     args = parser.parse_args(argv)
     try:
         if args.command == 'inventory':
@@ -1921,8 +2018,11 @@ def main(argv=None):
         if args.command == 'status':
             state = json.loads((Path(args.run)/'state.json').read_text())
             print(json.dumps({'stage': state['stage'], 'title': state['paper']['title'], 'stopped': (Path(args.run)/'STOP.json').exists(), 'updated_at': state['updated_at'], 'waiting_agent': state.get('waiting_agent')}, ensure_ascii=False)); return
+        if (args.command in ('tag-preflight', 'tag-restore-pending', 'tag-compensate')
+                or (args.command == 'agent-receipts' and args.expect_pending_sha is not None)):
+            return tag_maintenance(args)
         with locked(args.run):
-            pipeline = Pipeline(args.run)
+            pipeline = Pipeline(args.run, expected_db=getattr(args, 'expect_db', None))
             try:
                 if args.command == 'resume':
                     if verified_paper.effective_stage(pipeline.conn, pipeline.state) == verified_paper.TERMINAL_STAGE:
@@ -1980,13 +2080,26 @@ def main(argv=None):
                     return
                 if args.command == 'agent-receipts':
                     pipeline.check_stop()
+                    if args.expect_publication_sha is not None:
+                        raise Halt('pending_tag_digest_required')
+                    if pipeline.state['stage'] == 'generate_tags':
+                        try:
+                            receipts, _ = ingestion_tags.read_batch(Path(args.receipt), args.expect_receipt_sha)
+                            result = ingestion_tags.first_submissions(pipeline, receipts)
+                        except (Halt, DomainError, KeyError, TypeError, ValueError) as exc:
+                            print(json.dumps({'accepted': [], 'rejected': [{'reason': str(exc) if isinstance(exc, Halt)
+                                                                            else getattr(exc, 'code', 'invalid_agent_receipt')}]}))
+                            return 2
+                        print(json.dumps(result, ensure_ascii=False))
+                        return 0
+                    if args.expect_receipt_sha is not None:
+                        raise Halt('tag_proposal_wrong_stage')
                     receipts=json.loads(Path(args.receipt).read_text())
                     if not isinstance(receipts,list) or not 1<=len(receipts)<=1000:
                         raise Halt('invalid_agent_receipt_batch')
                     handlers={'review_paper':pipeline.accept_agent_paper_review,
                               'review_answers':pipeline.accept_agent_answer_review,
                               'watchdog_content':pipeline.accept_agent_audit,
-                              'generate_tags':pipeline.accept_agent_tag_proposal,
                               'watchdog_tags':pipeline.accept_agent_audit}
                     handler=handlers.get(pipeline.state['stage'])
                     if handler is None:

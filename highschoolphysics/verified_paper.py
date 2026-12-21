@@ -360,6 +360,24 @@ def rollback(run, *, token=None):
             pipeline.close()
 
 
+def _verify_scope(pipeline, journal, previews):
+    c = pipeline.conn
+    result = journal['result']
+    if {role: info['preview_sha256'] for role, info in previews.items()} != journal['previews']:
+        raise Halt('publication_preview_files_changed')
+    scope = _scope(c, result)
+    if {table: _fingerprint(rows) for table, rows in scope.items()} != journal['fingerprints']:
+        raise Halt('publication_rows_changed')
+    receipt = c.execute(
+        "select rowid,result_json from content_operation_keys where school_id=? and actor_id=? "
+        "and operation='confirm_candidates' and request_key=?",
+        (pipeline.actor['school_id'], pipeline.actor['id'], pipeline.key('publish')),
+    ).fetchone()
+    if not receipt or json.loads(receipt['result_json']) != result:
+        raise Halt('publication_operation_changed')
+    return scope, receipt['rowid']
+
+
 def _rollback(pipeline, token):
     c, actor, state = pipeline.conn, pipeline.actor, pipeline.state
     c.execute('begin immediate')
@@ -385,19 +403,8 @@ def _rollback(pipeline, token):
             raise Halt('rollback_requires_publication_before_tag_work')
         pipeline.validate_inventory()
         previews = _verify_sources(pipeline)
-        if {role: info['preview_sha256'] for role, info in previews.items()} != journal['previews']:
-            raise Halt('publication_preview_files_changed')
-        scope = _scope(c, result)
-        if {table: _fingerprint(rows) for table, rows in scope.items()} != journal['fingerprints']:
-            raise Halt('publication_rows_changed')
-        receipt = c.execute(
-            "select rowid,result_json from content_operation_keys where school_id=? and actor_id=? "
-            "and operation='confirm_candidates' and request_key=?",
-            (actor['school_id'], actor['id'], pipeline.key('publish')),
-        ).fetchone()
-        if not receipt or json.loads(receipt['result_json']) != result:
-            raise Halt('publication_operation_changed')
-        _check_json_references(c, scope, result, receipt['rowid'])
+        scope, operation_row = _verify_scope(pipeline, journal, previews)
+        _check_json_references(c, scope, result, operation_row)
 
         # Count each expected row explicitly so unexpected cascades or trigger writes abort the whole inverse.
         started = c.total_changes
@@ -429,7 +436,7 @@ def _rollback(pipeline, token):
             c.rollback()
             return {**summary, 'status': 'preview', 'token': expected}
         c.execute('update content_operation_keys set result_json=? where rowid=?',
-                  (json.dumps({**result, 'rolled_back': True}), receipt['rowid']))
+                  (json.dumps({**result, 'rolled_back': True}), operation_row))
         c.execute('update verified_paper_undo set rolled_back=1 where batch_id=?', (result['batch_id'],))
         ingestion._audit(c, actor, 'verified_paper_rolled_back', 'document_parse_task', state['paper_task'], summary)
         c.commit()
