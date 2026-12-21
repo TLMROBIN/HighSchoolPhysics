@@ -24,13 +24,18 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from . import document_ingestion as ingestion, ingestion_tags, question_bank, verified_paper
-from .batch_files import BatchArgumentParser, Halt, atomic_json, check_lock, digest_file, emit_json, entry, failure_code, locked, observe_lock, require_same_entry, stopped, structured_cli, sync_directory
+from .batch_files import (
+    BatchArgumentParser, Halt, RESUME_BEFORE, RESUME_RECORD, RESUME_STOP, atomic_json, check_lock, digest_file,
+    emit_json, entry, failure_code, inode_id, locked, observe_lock, require_same_entry, resume_matches, resume_record, stopped,
+    structured_cli, sync_directory,
+)
 from .db import connect
 from .document_models import canonical_sha256, validate_question_document, ASSET_URI_RE
 from .repository import PhysicsRepository
 from .errors import DomainError
 
 VERSION = 1
+AGENT_WAIT_STAGES = {'review_paper', 'review_answers', 'watchdog_content', 'generate_tags', 'watchdog_tags'}
 STAGES = ('upload_paper', 'wait_paper', 'review_paper', 'confirm_paper',
           'upload_answers', 'wait_answers', 'attach_answers', 'review_answers',
           'watchdog_content', 'publish', 'generate_tags', 'watchdog_tags', 'adopt_tags', 'verify', 'complete')
@@ -1986,7 +1991,7 @@ def public_waiting(state):
     if not isinstance(waiting, dict) or not isinstance(waiting.get('item_ids'), list):
         raise Halt('invalid_run_state')
     ids = waiting['item_ids']
-    if waiting.get('stage') == state['stage'] and isinstance(ids, list) and ids:
+    if state['stage'] in AGENT_WAIT_STAGES and waiting.get('stage') == state['stage'] and ids:
         return {'stage': public_stage(state['stage']), 'items': len(ids)}
     return None
 
@@ -2052,14 +2057,39 @@ def _monitor(directory, stale_seconds, verify):
 def read_stop_for_resume(path, original):
     if not stat.S_ISREG(original.st_mode):
         raise Halt('stop_entry_invalid')
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)) as stream:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as stream:
         opened = os.fstat(stream.fileno())
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, original):
             raise Halt('stop_entry_changed')
-        return json.load(stream).get('reason', '')
+        return stream.read()
 
 
-def resume_run(pipeline, reason, agent_handoff):
+def verify_resume(pipeline, record, before_name):
+    directory = pipeline.directory
+    before = directory/before_name
+    if (not resume_matches(directory, record, before.name)
+            or digest_file(before) != record['before_sha256']
+            or digest_file(pipeline.path) != record['after_sha256']):
+        raise Halt('stop_resume_interrupted')
+    archived_stop = directory/RESUME_STOP
+    if record['stop_inode'] is not None:
+        original = entry(archived_stop)
+        if (original is None or inode_id(original) != record['stop_inode']
+                or hashlib.sha256(read_stop_for_resume(archived_stop, original)).hexdigest() != record['stop_sha256']):
+            raise Halt('stop_resume_interrupted')
+
+def finish_resume(pipeline, record):
+    directory = pipeline.directory
+    before = directory/'resume.before.json'
+    verify_resume(pipeline, record, before.name)
+    check_lock(directory)
+    if entry(directory/'STOP.json') is not None or entry(directory/'STOP.resume') is not None:
+        raise Halt('stop_entry_changed')
+    os.replace(before, directory/RESUME_BEFORE)
+    sync_directory(directory)
+
+
+def resume_run(pipeline, reason, agent_handoff, lock_info):
     if verified_paper.effective_stage(pipeline.conn, pipeline.state) == verified_paper.TERMINAL_STAGE:
         raise Halt('rolled_back_run_is_final')
     if len(reason.strip()) < 8:
@@ -2067,11 +2097,27 @@ def resume_run(pipeline, reason, agent_handoff):
     stop_path = pipeline.directory/'STOP.json'
     held_path = pipeline.directory/'STOP.resume'
     before_path = pipeline.directory/'resume.before.json'
-    if entry(held_path) is not None or entry(before_path) is not None:
-        raise Halt('stop_resume_interrupted')
+    request = canonical_sha256([reason, agent_handoff])
+    previous = resume_record(pipeline.directory)
     stopped_entry = entry(stop_path)
-    if stopped_entry is not None:
-        original_reason = str(read_stop_for_resume(stop_path, stopped_entry))
+    if entry(held_path) is not None or entry(before_path) is not None:
+        if (previous is None or previous.get('request_sha256') != request
+                or stopped_entry is not None or entry(held_path) is not None):
+            raise Halt('stop_resume_interrupted')
+        finish_resume(pipeline, previous)
+        return
+    if previous is not None and not resume_matches(pipeline.directory, previous):
+        raise Halt('stop_resume_interrupted')
+    stop_sha = None
+    if stopped_entry is None:
+        if (previous is not None and previous.get('request_sha256') == request
+                and previous.get('after_sha256') == digest_file(pipeline.path)):
+            verify_resume(pipeline, previous, RESUME_BEFORE)
+            return
+    else:
+        original_stop = read_stop_for_resume(stop_path, stopped_entry)
+        stop_sha = hashlib.sha256(original_stop).hexdigest()
+        original_reason = str(json.loads(original_stop).get('reason', ''))
         legacy_auto_resume = (original_reason.startswith('LLMProviderError')
                               or original_reason == 'conversion_wait_timeout')
         if legacy_auto_resume and not agent_handoff:
@@ -2130,10 +2176,41 @@ def resume_run(pipeline, reason, agent_handoff):
         sync_directory(pipeline.directory)
         raise
     if stopped_entry is not None:
-        require_same_entry(held_path, stopped_entry, 'stop_entry_changed')
-        held_path.unlink()
-    before_path.unlink()
-    sync_directory(pipeline.directory)
+        check_held_stop()
+        if hashlib.sha256(read_stop_for_resume(held_path, stopped_entry)).hexdigest() != stop_sha:
+            raise Halt('stop_entry_changed')
+        os.replace(held_path, pipeline.directory/RESUME_STOP)
+        sync_directory(pipeline.directory)
+
+    def before_finish():
+        check_lock(pipeline.directory)
+        if entry(stop_path) is not None or entry(held_path) is not None:
+            raise Halt('stop_entry_changed')
+
+    # The active before-image remains a stop until the final rename. The
+    # durable record fences that commit to the original lock and archived
+    # inode, so a replacement lock cannot inherit permission to run.
+    record = {
+        'version': 1, 'lock_inode': inode_id(lock_info), 'before_inode': inode_id(before_path.stat()),
+        'before_sha256': digest_file(before_path), 'after_sha256': digest_file(pipeline.path),
+        'stop_inode': inode_id(stopped_entry) if stopped_entry is not None else None,
+        'stop_sha256': stop_sha, 'request_sha256': request,
+    }
+    atomic_json(pipeline.directory/RESUME_RECORD, record, before_replace=before_finish)
+    finish_resume(pipeline, record)
+
+
+def resume_locked(args):
+    with locked(args.run, create=False) as lock:
+        pipeline = Pipeline(args.run)
+        try:
+            resume_run(pipeline, args.reason, args.agent_handoff, os.fstat(lock.fileno()))
+        finally:
+            pipeline.close()
+    if stopped(pipeline.directory):
+        raise Halt('watchdog_stop')
+    emit_json({'status': 'resumed'})
+
 
 
 def tag_maintenance(args):
@@ -2230,12 +2307,11 @@ def formal_main(argv):
         if (args.command in ('tag-preflight', 'tag-restore-pending', 'tag-compensate')
                 or (args.command == 'agent-receipts' and args.expect_pending_sha is not None)):
             return tag_maintenance(args)
+        if args.command == 'resume':
+            return resume_locked(args)
         with locked(args.run, create=False):
             pipeline = Pipeline(args.run, expected_db=getattr(args, 'expect_db', None))
             try:
-                if args.command == 'resume':
-                    resume_run(pipeline, args.reason, args.agent_handoff)
-                    emit_json({'status': 'resumed'}); return
                 if args.command == 'defer-item':
                     pipeline.defer_item(args.item_id, args.reason)
                     emit_json({'status': 'deferred'}); return
@@ -2313,9 +2389,9 @@ def formal_main(argv):
                     return 2 if rejected else 0
                 for _ in range(max(1, min(args.steps, 10000))):
                     stage = pipeline.tick()
-                    waiting = pipeline.state.get('waiting_agent')
+                    waiting = public_waiting(pipeline.state)
                     check_lock(pipeline.directory)
-                    emit_json({'stage': public_stage(stage), 'waiting_agent': public_waiting(pipeline.state)})
+                    emit_json({'stage': public_stage(stage), 'waiting_agent': waiting})
                     if stage in ('complete', verified_paper.TERMINAL_STAGE) or waiting:
                         break
                     time.sleep(max(0, min(args.interval, 30)))

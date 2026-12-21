@@ -575,6 +575,19 @@ class PipelineTests(unittest.TestCase):
         Path(self.paper['files']['paper']['path']).write_bytes(b'changed')
         self.assertTrue(workflow.monitor(self.run)['reason'].startswith('source_file_changed'))
 
+    def test_watchdog_only_exempts_waiting_for_external_agent_stages(self):
+        path = self.run/'state.json'
+        state = json.loads(path.read_text())
+        state['updated_at'] = time.time()-700
+        for stage in ('review_paper', 'review_answers', 'watchdog_content', 'generate_tags', 'watchdog_tags'):
+            with self.subTest(stage=stage):
+                workflow.atomic_json(path, dict(state, stage=stage, waiting_agent={'stage': stage, 'item_ids': ['fixture']}))
+                self.assertEqual(workflow.monitor(self.run), {'stage': stage, 'stopped': False, 'reason': None})
+        workflow.atomic_json(path, dict(state, stage='adopt_tags',
+                                        waiting_agent={'stage': 'adopt_tags', 'item_ids': ['fixture-old']}))
+        self.assertEqual(workflow.monitor(self.run), {'stage': 'adopt_tags', 'stopped': True, 'reason': 'runner_stale'})
+        self.assertEqual(json.loads((self.run/'STOP.json').read_text())['reason'], 'runner_stale')
+
     def test_lock_excludes_second_runner(self):
         with workflow.locked(self.run):
             with self.assertRaisesRegex(workflow.Halt,'runner_already_active'):

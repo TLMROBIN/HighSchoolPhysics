@@ -341,6 +341,88 @@ class VerifiedPaperTests(unittest.TestCase):
         self.assertEqual(json.loads(stop.read_bytes())['reason'], 'late independent stop')
         self.assertEqual(json.loads((self.run/'STOP.resume').read_bytes())['reason'], 'replacement stop')
 
+    def test_resume_final_archive_keeps_evidence_on_new_stop_or_lock(self):
+        original = (self.run/'state.json').read_bytes()
+        replace = workflow.os.replace
+        for change in ('stop', 'lock'):
+            with self.subTest(change=change):
+                self.run = self.root/('resume-'+change)
+                self.run.mkdir()
+                (self.run/'state.json').write_bytes(original)
+                (self.run/'runner.lock').touch()
+                stop = self.run/'STOP.json'
+                workflow.atomic_json(stop, {'reason': 'original stop'})
+
+                def interrupt_rename(src, dest):
+                    if Path(dest).name == workflow.RESUME_BEFORE:
+                        if change == 'stop':
+                            workflow.atomic_json(stop, {'reason': 'new stop'})
+                        else:
+                            lock = self.run/'runner.lock'
+                            lock.rename(self.run/'retired.lock')
+                            lock.touch()
+                    replace(src, dest)
+
+                with patch.object(workflow.os, 'replace', side_effect=interrupt_rename):
+                    code, output = self.tag_cli('resume', '--reason', 'synthetic explicit resume')
+                self.assertEqual(code, 2)
+                self.assertEqual(output, [{'error': 'watchdog_stop' if change == 'stop' else 'runner_lock_changed'}])
+                self.assertEqual((self.run/workflow.RESUME_BEFORE).read_bytes(), original)
+                self.assertEqual(json.loads((self.run/workflow.RESUME_STOP).read_text())['reason'], 'original stop')
+                record = json.loads((self.run/workflow.RESUME_RECORD).read_text())
+                self.assertEqual(record['before_sha256'], workflow.digest_file(self.run/workflow.RESUME_BEFORE))
+                self.assertEqual(record['after_sha256'], workflow.digest_file(self.run/'state.json'))
+                self.assertEqual(record['stop_sha256'], workflow.digest_file(self.run/workflow.RESUME_STOP))
+                self.assertTrue(self.tag_cli('status')[1][0]['stopped'])
+                if change == 'stop':
+                    self.assertEqual(json.loads(stop.read_text())['reason'], 'new stop')
+                else:
+                    self.assertEqual(self.tag_cli('run')[0], 2)
+                    self.assertEqual(self.tag_cli('resume', '--reason', 'synthetic explicit resume'),
+                                     (2, [{'error': 'stop_resume_interrupted'}]))
+
+    def test_resume_cutover_reopens_only_from_replayable_checkpoint(self):
+        original = (self.run/'state.json').read_bytes()
+        replace = workflow.os.replace
+        args = ('--reason', 'synthetic explicit resume')
+        for moment in ('before_state', 'after_state', 'after_archive_stop', 'before_final', 'after_final'):
+            with self.subTest(moment=moment):
+                self.run = self.root/moment
+                self.run.mkdir()
+                path = self.run/'state.json'
+                path.write_bytes(original)
+                (self.run/'runner.lock').touch()
+                workflow.atomic_json(self.run/'STOP.json', {'reason': 'synthetic stop'})
+
+                def cut_at_rename(src, dest):
+                    name = Path(dest).name
+                    if ((moment == 'before_state' and name == 'state.json')
+                            or (moment == 'before_final' and name == workflow.RESUME_BEFORE)):
+                        raise SystemExit('fixture interruption')
+                    replace(src, dest)
+                    if ((moment == 'after_state' and name == 'state.json')
+                            or (moment == 'after_archive_stop' and name == workflow.RESUME_STOP)
+                            or (moment == 'after_final' and name == workflow.RESUME_BEFORE)):
+                        raise SystemExit('fixture interruption')
+
+                with patch.object(workflow.os, 'replace', side_effect=cut_at_rename):
+                    with self.assertRaisesRegex(SystemExit, 'fixture interruption'):
+                        self.tag_cli('resume', *args)
+                self.assertEqual(self.tag_cli('status')[1][0]['stopped'], moment != 'after_final')
+                before = self.run/(workflow.RESUME_BEFORE if moment == 'after_final' else 'resume.before.json')
+                self.assertEqual(before.read_bytes(), original)
+                interrupted_state = path.read_bytes()
+                if moment in ('before_final', 'after_final'):
+                    self.assertEqual(self.tag_cli('resume', *args), (None, [{'status': 'resumed'}]))
+                    self.assertEqual((self.run/workflow.RESUME_BEFORE).read_bytes(), original)
+                    self.assertEqual(len(json.loads(path.read_bytes())['resumes']), 1)
+                    self.assertEqual(self.tag_cli('resume', *args), (None, [{'status': 'resumed'}]))
+                else:
+                    self.assertEqual(self.tag_cli('resume', *args),
+                                     (2, [{'error': 'stop_resume_interrupted'}]))
+                    self.assertTrue(self.tag_cli('status')[1][0]['stopped'])
+                self.assertEqual(path.read_bytes(), interrupted_state)
+
     def test_tag_page_batch_and_final_adoption_fail_closed(self):
         old, new = self.pending_fixture()
         self.assertEqual(self.tag_cli('agent-receipts', '--receipt', old)[0], 0)

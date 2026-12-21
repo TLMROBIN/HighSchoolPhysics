@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import stat
@@ -196,9 +197,63 @@ def entry(path):
         return None
 
 
+RESUME_RECORD = 'resume.last.json'
+RESUME_BEFORE = 'resume.last.before.json'
+RESUME_STOP = 'resume.last.stop.json'
+
+
+def inode_id(info):
+    return [info.st_dev, info.st_ino]
+
+
+def resume_record(directory):
+    path = directory/RESUME_RECORD
+    if entry(path) is None:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError
+            data = stream.read(8193)
+            if len(data) > 8192:
+                raise ValueError
+            record = json.loads(data)
+        if not isinstance(record, dict) or record.get('version') != 1:
+            raise ValueError
+        hashes = [record.get(name) for name in ('before_sha256', 'after_sha256', 'request_sha256')]
+        stop_hash = record.get('stop_sha256')
+        if (record.get('stop_inode') is None) != (stop_hash is None):
+            raise ValueError
+        if stop_hash is not None:
+            hashes.append(stop_hash)
+        if any(not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{64}', value) is None for value in hashes):
+            raise ValueError
+    except (OSError, ValueError) as exc:
+        raise Halt('stop_resume_interrupted') from exc
+    return record
+
+
+def resume_matches(directory, record, before=RESUME_BEFORE):
+    expected = {'runner.lock': 'lock_inode', before: 'before_inode'}
+    if record.get('stop_inode') is not None:
+        expected[RESUME_STOP] = 'stop_inode'
+    for name, key in expected.items():
+        info = entry(directory/name)
+        if info is None or not stat.S_ISREG(info.st_mode) or inode_id(info) != record.get(key):
+            return False
+    return True
+
+
 def stopped(directory):
-    return any(entry(directory/name) is not None
-               for name in ('STOP.json', 'STOP.resume', 'resume.before.json'))
+    if any(entry(directory/name) is not None
+           for name in ('STOP.json', 'STOP.resume', 'resume.before.json')):
+        return True
+    try:
+        record = resume_record(directory)
+    except Halt:
+        return True
+    return record is not None and not resume_matches(directory, record)
 
 
 def require_same_entry(path, original, code):
