@@ -701,7 +701,8 @@ class PipelineTests(unittest.TestCase):
         p.halt('later_generic_stop')
         p.state['updated_at'] = time.time()-700
         workflow.atomic_json(p.path,p.state)
-        self.assertEqual(workflow.monitor(self.run)['reason'], 'first_quality_failure')
+        self.assertEqual(workflow.monitor(self.run)['reason'], 'watchdog_stop')
+        self.assertEqual(json.loads((self.run/'STOP.json').read_text())['reason'], 'first_quality_failure')
 
     def test_tag_watchdog_receives_only_selected_authoritative_names(self):
         self.advance('watchdog_tags')

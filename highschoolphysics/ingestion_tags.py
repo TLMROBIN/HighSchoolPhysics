@@ -92,7 +92,7 @@ def first_submissions(p, receipts):
             state.update(after)
             state.pop('waiting_agent', None)
             p.check_stop()
-            p.save()
+            p.save(stop_guard=True)
         accepted = [{'index': index, 'item_id': item_id, 'question_ids': [e['question_id'] for e in receipt['questions']]}
                     for index, (item_id, receipt) in enumerate(additions['agent_tag_proposal_receipts'].items())]
         return {'accepted': accepted, 'rejected': []}
@@ -151,7 +151,7 @@ def transition(p, expected, receipts=None, file_sha=None, *, publication_sha=Non
         state.setdefault('pending_tag_history', []).append(record)
         record['result'] = pending_digest(state)
         p.check_stop()
-        p.save()
+        p.save(stop_guard=True)
         return {'status': 'replaced' if receipts is not None else 'restored',
                 'pending_sha256': record['result'], 'receipts': len(after.get(PENDING_KEYS[0], {})),
                 'questions': len(after.get(PENDING_KEYS[1], {}))}
@@ -176,6 +176,54 @@ def publication_guard(p, expected=None):
     return fingerprint, previews
 
 
+# This publication was reviewed in full. Identify it by the frozen original and
+# answer hashes, independent of the run directory and mutable audit checkpoints.
+FULL_2023B_SOURCES = {
+    'paper': '84df834ab12ad0726d5b09681d00e4cbea3528c4738d07fa9ce16fd77b2d5c51',
+    'answers': '4390b99ef7dd2dfc4f7ff5f3d71722857625e35bbe425a7ac7bf8c414acd3741',
+}
+
+
+def source_hashes(state):
+    return {role: info['sha256'] for role, info in state['paper']['files'].items()}
+
+
+def require_bound_audits(state):
+    return (state.get('verified_publication') or state.get('pending_tag_history')
+            or source_hashes(state) == FULL_2023B_SOURCES)
+
+
+def required_audit_ids(p, items, *, require_done=False):
+    state = p.state
+    published = {item['id']: item['published_question_ids'] for item in items}
+    sources = source_hashes(state)
+    if state.get('verified_publication'):
+        loaded = verified_paper._receipt(p.conn, state)
+        if (not loaded or loaded[2] or state.get('publication') != loaded[0]['result']
+                or {item['item_id']: item['question_ids'] for item in loaded[0]['result']['published']} != published):
+            raise Halt('tag_audit_publication_changed')
+        sources = loaded[0]['files']
+    questions = [qid for ids in published.values() for qid in ids]
+    proposals = state.get('tag_proposals', {})
+    if (not questions or len(questions) != len(set(questions)) or any(not ids for ids in published.values())
+            or proposals.keys() != set(questions) or any(row.get('question_id') != qid for qid, row in proposals.items())
+            or set(state.get('agent_tag_proposal_receipts', {})) != published.keys()):
+        raise Halt('tag_audit_publication_changed')
+    if sources == FULL_2023B_SOURCES:
+        if not state.get('verified_publication') or len(published) != 16 or len(questions) != 21:
+            raise Halt('tag_audit_publication_changed')
+        expected = set(published)
+    else:
+        expected = set(p.source_watchdog_sample(items))
+    for name in ('sample', 'watchdog_content_done', 'watchdog_tags_done'):
+        values = state.get(name, [])
+        actual = set(values)
+        complete = name != 'watchdog_tags_done' or require_done
+        if not expected or len(values) != len(actual) or not actual <= expected or (complete and actual != expected):
+            raise Halt('tag_watchdog_sample_changed')
+    return expected
+
+
 def preflight(p, old, new, expected_publication=None):
     """Read-only transaction + runner lock supplied by the CLI."""
     check_pending_stage(p)
@@ -189,11 +237,7 @@ def preflight(p, old, new, expected_publication=None):
         raise Halt('pending_tag_batch_changed')
     if p.repo.active_ontology_version() is None:
         raise Halt('active_tag_ontology_missing')
-    sample = p.state.get('sample', [])
-    if (not sample or len(sample) != len(set(sample))
-            or set(sample) != set(p.state.get('watchdog_content_done', []))
-            or not set(sample) <= current['agent_tag_proposal_receipts'].keys()):
-        raise Halt('tag_watchdog_sample_changed')
+    sample = required_audit_ids(p, items)
     p.check_stop()
     return {'status': 'ready_for_replacement', 'pending_sha256': pending_digest(p.state),
             'publication_sha256': fingerprint, 'publication_tables': 12, 'sources': len(previews),
@@ -307,8 +351,10 @@ def adopt(p, payload):
 
 def compensate(p, qids, expected):
     c = p.conn
-    if not c.in_transaction:
-        c.execute('begin immediate' if expected is not None else 'begin')
+    if expected is not None:
+        c.execute('begin immediate')
+    elif not c.in_transaction:
+        c.execute('begin')
     try:
         p.check_stop()
         p.require_active_actor()
@@ -321,11 +367,12 @@ def compensate(p, qids, expected):
             raise Halt('rolled_back_run_is_final')
         items = record['questions']
         token = canonical_sha256(record)
-        if expected is not None and expected != token:
-            raise Halt('tag_adoption_journal_changed')
-        selected = qids or sorted(items)
+        selected = sorted(qids or items)
         if len(set(selected)) != len(selected) or not set(selected) <= items.keys():
             raise Halt('tag_compensation_selection_invalid')
+        approval = canonical_sha256(['tag-compensation-v1', token, selected])
+        if expected is not None and expected != approval:
+            raise Halt('tag_compensation_selection_changed')
         pending_ids = []
         for qid in selected:
             question_bank.question(p.repo, p.actor, qid)
@@ -334,13 +381,14 @@ def compensate(p, qids, expected):
             if previous:
                 if previous['request_hash'] != token:
                     raise Halt('tag_compensation_journal_changed')
-                continue
-            if (not postimage_matches(c, p.state, qid, item) or snapshot_sha(c, qid) != item['snapshots_sha256']):
+            if (not postimage_matches(c, p.state, qid, item, compensated=previous is not None)
+                    or snapshot_sha(c, qid) != item['snapshots_sha256']):
                 raise Halt('tag_compensation_version_or_snapshot_changed')
-            pending_ids.append(qid)
+            if previous is None:
+                pending_ids.append(qid)
         p.check_stop()
         if expected is None:
-            return {'status': 'preview', 'selected': len(selected), 'pending': len(pending_ids), 'adoption_sha256': token}
+            return {'status': 'preview', 'selected': len(selected), 'pending': len(pending_ids), 'compensation_sha256': approval}
         for qid in pending_ids:
             item = items[qid]
             c.execute('delete from question_tags where question_id=?', (qid,))
@@ -359,7 +407,7 @@ def compensate(p, qids, expected):
         p.check_stop()
         c.commit()
         return {'status': 'compensated' if pending_ids else 'already_compensated',
-                'selected': len(selected), 'restored': len(pending_ids), 'adoption_sha256': token}
+                'selected': len(selected), 'restored': len(pending_ids), 'compensation_sha256': approval}
     finally:
         c.rollback()
 

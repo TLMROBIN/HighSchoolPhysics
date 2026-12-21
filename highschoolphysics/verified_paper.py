@@ -1,6 +1,5 @@
 """Receipts and precise undo for an explicitly selected complete paper run."""
 
-import argparse
 import copy
 import json
 import sqlite3
@@ -8,7 +7,7 @@ import re
 from hashlib import sha256
 
 from . import document_ingestion as ingestion
-from .batch_files import Halt, locked
+from .batch_files import BatchArgumentParser, Halt, failure_code, locked
 from .document_models import canonical_sha256
 from .errors import DomainError
 
@@ -247,6 +246,7 @@ def publish(pipeline, payload):
         c.execute('insert into verified_paper_undo values(?,?,?,?,?,?,0)',
                   (result['batch_id'], actor['id'], actor['school_id'], request_key,
                    ingestion.canonical_json(receipt), canonical_sha256(receipt)))
+        pipeline.check_stop()
 
     result = ingestion.confirm_candidates(c, actor, state['paper_task'], payload, record_publication=record)
     verify_result(pipeline, result)
@@ -439,6 +439,7 @@ def _rollback(pipeline, token):
                   (json.dumps({**result, 'rolled_back': True}), operation_row))
         c.execute('update verified_paper_undo set rolled_back=1 where batch_id=?', (result['batch_id'],))
         ingestion._audit(c, actor, 'verified_paper_rolled_back', 'document_parse_task', state['paper_task'], summary)
+        pipeline.check_stop()
         c.commit()
         reconcile(pipeline)
         return {**summary, 'status': 'rolled_back'}
@@ -451,7 +452,7 @@ def _rollback(pipeline, token):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = BatchArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     for command in ('arm', 'restore-sources', 'rollback'):
         action = sub.add_parser(command)
@@ -482,8 +483,7 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except (Halt, DomainError, OSError, sqlite3.Error, ValueError, KeyError) as exc:
-        print(json.dumps({'error': str(exc) if isinstance(exc, Halt) else
-                          getattr(exc, 'code', type(exc).__name__)}, ensure_ascii=False))
+        print(json.dumps({'error': failure_code(exc)}, ensure_ascii=False))
         return 2
 
 

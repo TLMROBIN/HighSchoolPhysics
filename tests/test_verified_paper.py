@@ -198,9 +198,93 @@ class VerifiedPaperTests(unittest.TestCase):
         self.assertFalse(self.tag_cli('watchdog')[1][0]['stopped'])
         code, (preview,) = self.tag_cli('tag-compensate')
         self.assertEqual((code, preview['pending']), (0, 20))
-        code, (restored,) = self.tag_cli('tag-compensate', '--expect-adoption-sha', preview['adoption_sha256'])
+        code, (restored,) = self.tag_cli('tag-compensate', '--expect-compensation-sha', preview['compensation_sha256'])
         self.assertEqual((code, restored['restored']), (0, 20))
         self.assertEqual(self.tag_cli('watchdog')[1][0]['compensated_questions'], 20)
+
+    def test_stop_directory_entries_and_lock_replacement_fail_closed(self):
+        from highschoolphysics import ingestion_tags
+
+        old, new = self.pending_fixture()
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', old)[0], 0)
+        state_path = self.run/'state.json'
+        before = state_path.read_bytes()
+        stop = self.run/'STOP.json'
+        private = self.root/'private-evidence'
+        for target in (private, self.root/'never-created'):
+            if target == private:
+                target.write_text('{"reason":"private_identifier:/private/evidence"}')
+            stop.symlink_to(target)
+            self.assertEqual(self.replacement_plan(old, new)[1][0]['reason'], 'watchdog_stop')
+            self.assertEqual(self.tag_cli('watchdog')[1][0]['reason'], 'watchdog_stop')
+            self.assertTrue(self.tag_cli('status')[1][0]['stopped'])
+            self.assertEqual(self.tag_cli('resume', '--reason', 'fixture explicit resume')[0], 2)
+            self.assertTrue(stop.is_symlink())
+            stop.unlink()
+        self.assertIn('private_identifier', private.read_text())
+        stop.mkdir()
+        self.assertEqual(self.tag_cli('run')[0], 2)
+        self.assertEqual(self.tag_cli('watchdog')[1][0]['reason'], 'watchdog_stop')
+        stop.rmdir()
+        workflow.atomic_json(stop, {'reason': 'private_identifier:/private/evidence'})
+        self.assertEqual(self.tag_cli('watchdog')[1][0]['reason'], 'watchdog_stop')
+        self.assertNotIn('private_identifier', str(self.tag_cli('status')))
+        stop.unlink()
+
+        lock = self.run/'runner.lock'
+        real_preflight = ingestion_tags.preflight
+
+        def insert_stop(*args, **kwargs):
+            result = real_preflight(*args, **kwargs)
+            stop.symlink_to(self.root/'late-missing-target')
+            return result
+
+        with patch.object(ingestion_tags, 'preflight', side_effect=insert_stop):
+            self.assertEqual(self.replacement_plan(old, new),
+                             (2, [{'status': 'blocked', 'reason': 'watchdog_stop'}]))
+        stop.unlink()
+
+        def replace_lock(*args, **kwargs):
+            result = real_preflight(*args, **kwargs)
+            lock.rename(lock.with_suffix('.original'))
+            lock.touch()
+            return result
+        with patch.object(ingestion_tags, 'preflight', side_effect=replace_lock):
+            self.assertEqual(self.replacement_plan(old, new),
+                             (2, [{'status': 'blocked', 'reason': 'runner_lock_changed'}]))
+        self.assertEqual(state_path.read_bytes(), before)
+        code, (plan,) = self.replacement_plan(old, new)
+        self.assertEqual(code, 0)
+        real_write = workflow.atomic_json
+        def replace_before_write(*args, **kwargs):
+            lock.rename(lock.with_suffix('.second'))
+            lock.touch()
+            return real_write(*args, **kwargs)
+        with patch.object(workflow, 'atomic_json', side_effect=replace_before_write):
+            self.assertEqual(self.tag_cli('agent-receipts', '--receipt', new, '--expect-pending-sha',
+                                          plan['pending_sha256']),
+                             (2, [{'status': 'blocked', 'reason': 'runner_lock_changed'}]))
+        self.assertEqual(state_path.read_bytes(), before)
+
+    def test_audit_set_cannot_be_reduced_or_duplicated(self):
+        old, new = self.pending_fixture()
+        self.assertEqual(self.tag_cli('agent-receipts', '--receipt', old)[0], 0)
+        state_path = self.run/'state.json'
+        clean = json.loads(state_path.read_bytes())
+        self.assertGreater(len(clean['sample']), 1)
+        for sample in (clean['sample'][:1], clean['sample'] + clean['sample'][:1]):
+            changed = dict(clean, sample=sample, watchdog_content_done=sample)
+            workflow.atomic_json(state_path, changed)
+            self.assertEqual(self.replacement_plan(old, new)[1][0]['reason'], 'tag_watchdog_sample_changed')
+            changed.update(stage='adopt_tags', watchdog_tags_done=sample)
+            workflow.atomic_json(state_path, changed)
+            self.assertEqual(self.tag_cli('run')[1][0]['reason'], 'tag_watchdog_sample_changed')
+            (self.run/'STOP.json').unlink()
+        workflow.atomic_json(state_path, dict(clean, stage='adopt_tags', watchdog_tags_done=clean['sample']))
+        self.assertEqual(self.tag_cli('run')[1][0]['reason'], 'tag_watchdog_receipt_changed')
+        c = connect(self.db)
+        self.addCleanup(c.close)
+        self.assertIsNone(c.execute("select 1 from content_operation_keys where operation='ingestion_tag_adoption'").fetchone())
 
     def test_partial_legacy_pending_batch_restores_without_leaving_new_rows(self):
         from highschoolphysics import ingestion_tags
@@ -285,21 +369,27 @@ class VerifiedPaperTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'cut'):
                 p.adopt(payload)
         self.assertEqual(tuple(p.conn.iterdump()), db_before)
-        adopted = p.adopt(payload)
+        p.adopt(payload)
         fresh = workflow.Pipeline(self.run)
         self.addCleanup(fresh.close)
         self.assertTrue(fresh.adopt(payload)['recovered'])  # SQLite committed, state file has no result.
-        token = adopted['adoption_sha256']
         q1, q2, q3, q4 = qids
         preview = self.tag_cli('tag-compensate')
         self.assertEqual(preview[1][0]['pending'], 4)
+        one = self.tag_cli('tag-compensate', '--question-id', q1)[1][0]['compensation_sha256']
+        scope = ('--question-id', q1, '--question-id', q3)
+        token = self.tag_cli('tag-compensate', *scope)[1][0]['compensation_sha256']
+        q4_token = self.tag_cli('tag-compensate', '--question-id', q4)[1][0]['compensation_sha256']
+        wider = self.tag_cli('tag-compensate', '--expect-compensation-sha', one)
+        self.assertEqual(wider, (2, [{'status': 'blocked', 'reason': 'tag_compensation_selection_changed'}]))
         question_bank.save_tags(p.repo, p.actor, {'entries': [dict(entries[1], expected_revision=2, knowledge=[])]})
-        self.assertEqual(self.tag_cli('tag-compensate', '--expect-adoption-sha', token)[0], 2)
+        self.assertEqual(self.tag_cli('tag-compensate', '--expect-compensation-sha',
+                                      preview[1][0]['compensation_sha256'])[0], 2)
         self.assertEqual(question_bank.tag_revision(p.conn, q1), 2)
         p.conn.execute("""create trigger fixture_abort before delete on question_tags
                           when old.question_id = '%s' begin select raise(abort,'fixture'); end""" % q3)
         p.conn.commit()
-        apply = ('--question-id', q1, '--question-id', q3, '--expect-adoption-sha', token)
+        apply = (*scope, '--expect-compensation-sha', token)
         self.assertEqual(self.tag_cli('tag-compensate', *apply)[0], 2)
         self.assertEqual(question_bank.tag_revision(p.conn, q1), 2)
         p.conn.execute('drop trigger fixture_abort')
@@ -315,9 +405,13 @@ class VerifiedPaperTests(unittest.TestCase):
         p.repo.create_assessment_from_paper(p.actor['id'], paper['paper']['id'], 'class-physics-1',
                                             'Snapshot fixture', '', '高二', '2026-01-01')
         snapshot = ingestion_tags.snapshot_sha(p.conn, q4)
-        self.assertEqual(self.tag_cli('tag-compensate', '--question-id', q4, '--expect-adoption-sha', token),
+        self.assertEqual(self.tag_cli('tag-compensate', '--question-id', q4, '--expect-compensation-sha', q4_token),
                          (2, [{'status': 'blocked', 'reason': 'tag_compensation_version_or_snapshot_changed'}]))
         self.assertEqual(ingestion_tags.snapshot_sha(p.conn, q4), snapshot)
+        question_bank.save_tags(p.repo, p.actor, {'entries': [dict(entries[0], expected_revision=3, knowledge=[])]})
+        self.assertEqual(self.tag_cli('tag-compensate', *apply),
+                         (2, [{'status': 'blocked', 'reason': 'tag_compensation_version_or_snapshot_changed'}]))
+        self.assertEqual(question_bank.tag_revision(p.conn, q1), 4)
         self.assertEqual(p.conn.execute("select count(*) from audit_events where "
                                         "action='ingestion_question_tags_compensated'").fetchone()[0], 2)
         self.assertFalse(p.conn.execute('pragma foreign_key_check').fetchall())

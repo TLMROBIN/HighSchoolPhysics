@@ -121,20 +121,20 @@ python3 -m highschoolphysics.ingestion_pipeline agent-receipts --run "$RUN" --ex
   --expect-publication-sha "$PUBLICATION_SHA" --expect-pending-sha "$PENDING_SHA"
 ```
 
-`PUBLICATION_SHA` 是标签预检输出的发布绑定摘要，以既有 arm 回执摘要另行派生。`PENDING_SHA` 取自本次预检。替换在同一个状态文件更新中登记整批提案与页面证据，保留前一批及失效的标签抽查。进入 `watchdog_tags` 后用 `agent-packet` 导出新包，交独立审核人按原卷和解析页完成抽查，再用 `agent-receipts` 提交抽查回执。使用 `run` 推进并由正式 `watchdog` 回读。发现阻断时保留首个 STOP。
+`PUBLICATION_SHA` 是标签预检输出的发布绑定摘要，以既有 arm 回执摘要另行派生。`PENDING_SHA` 取自本次预检。替换在同一个状态文件更新中登记整批提案与页面证据，保留前一批及失效的标签抽查。进入 `watchdog_tags` 后用 `agent-packet` 导出新包，交独立审核人按原卷和解析页完成抽查，再用 `agent-receipts` 提交抽查回执。使用 `run` 推进并由正式 `watchdog` 回读。发现阻断时保留首个 STOP。watchdog 和状态命令只返回状态与固定代码，详细证据保存在运行目录。STOP 路径上的任何目录项都会阻断。
 
 采纳前可用 `tag-restore-pending --run "$RUN" --expect-db "$DB" --expect-pending-sha "$REPLACEMENT_SHA"` 恢复上一批提案和原回执。`REPLACEMENT_SHA` 取自替换结果。恢复后的批次仍须重新审查。
 
 ### 精确补偿已采纳标签
 
-流水线采纳时在同一个 SQLite 事务保存逐题标签前像、后像、版本、修订和考试快照指纹。用 `tag-compensate` 预演，再以预演输出的 `adoption_sha256` 执行。省略 `--question-id` 选中整批，重复提供该参数可选定若干题。每次执行对所选题原子生效。
+流水线采纳时在同一个 SQLite 事务保存逐题标签前像、后像、版本、修订和考试快照指纹。用 `tag-compensate` 预演，再以预演输出的 `compensation_sha256` 执行。预演和执行必须选择同一组题。省略 `--question-id` 选中整批，重复提供该参数可选定若干题。每次执行对所选题原子生效。
 
 ```bash
 python3 -m highschoolphysics.ingestion_pipeline tag-compensate --run "$RUN" --expect-db "$DB" \
   --question-id "$QUESTION_ID"
 
 python3 -m highschoolphysics.ingestion_pipeline tag-compensate --run "$RUN" --expect-db "$DB" \
-  --question-id "$QUESTION_ID" --expect-adoption-sha "$ADOPTION_SHA"
+  --question-id "$QUESTION_ID" --expect-compensation-sha "$COMPENSATION_SHA"
 ```
 
 存在后续人工编辑、题目改版或考试快照变化时，需要另行核对冲突题。补偿保留历史标签行的元数据，修订号再前进一步，并记录逐题审计。历史采纳缺少事务前像时，入口返回 `tag_adoption_before_image_unavailable`。整卷撤销继续使用原有入口。
