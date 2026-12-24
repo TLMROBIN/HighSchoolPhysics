@@ -931,6 +931,26 @@ class ServerRenderingTests(unittest.TestCase):
         self.assertNotIn("<课程标准>", html)
         self.assertNotIn("/private/source.pdf", teacher_html)
 
+    def test_layout_renders_github_pr_footer_as_text(self):
+        teacher = self.auth.login("teacher_li", "teacher123", "unit-test").user
+        student = self.auth.login("stu_1001", "student123", "unit-test").user
+        admin = self.auth.login("admin", "admin123", "unit-test").user
+
+        pages = (
+            render_login_page(""),
+            render_student_app(student, self.repo.student_dashboard(student["id"]), self.conn),
+            render_teacher_app(teacher, self.repo.teacher_dashboard(teacher["id"])),
+            render_admin_app(admin, self.repo.admin_dashboard()),
+        )
+        for html in pages:
+            _, footer_start, after = html.partition('<footer class="site-footer">')
+            self.assertTrue(footer_start)
+            footer = after.split("</footer>", 1)[0]
+            self.assertIn('<span class="site-footer-repo">', footer)
+            self.assertIn("GitHub: github.com/TLMROBIN/HighSchoolPhysics · 欢迎提交 PR 共创", footer)
+            self.assertNotRegex(footer, r'(?i)<a\b|\b(?:href|onclick|target|rel)\s*=|window\.open')
+            self.assertNotRegex(html, r"""(?i)\bhref\s*=\s*["']?[^\s"'>]*github\.com""")
+
 
 class AdminUsersApiHttpTests(unittest.TestCase):
     def setUp(self):

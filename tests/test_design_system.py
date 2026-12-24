@@ -37,6 +37,8 @@ class DesignSystemTests(unittest.TestCase):
             ".pdf-export-panel",
             ".job-timeline",
             ".pdf-preview-panel",
+            ".site-footer",
+            ".site-footer-repo",
             "@media print",
         ):
             self.assertIn(selector, css)

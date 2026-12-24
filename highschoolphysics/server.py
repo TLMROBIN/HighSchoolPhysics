@@ -64,7 +64,7 @@ from .question_export import (
 from .question_content import visible_question_asset_ids
 
 
-ASSET_VERSION = "20261216-admin-provider-v4"
+ASSET_VERSION = "20261224-github-footer-v2"
 QUESTION_ASSET_VERSION = "20261217-review"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
@@ -102,6 +102,21 @@ def _list_has_math(body):
     # Plain workbench/list pages have no dynamic questions. Titles can still
     # contain any of the opening delimiters from question-rendering.js.
     return any(mark in body for mark in ("$", r"\(", r"\["))
+
+
+_GITHUB_FOOTER_HTML = (
+    '<footer class="site-footer">'
+    '<div class="site-footer-inner">'
+    '<span class="site-footer-meta">高中物理闭环系统</span>'
+    '<span class="site-footer-repo">'
+    '<svg class="site-footer-gh-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">'
+    '<path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>'
+    '</svg>'
+    '<span>GitHub: github.com/TLMROBIN/HighSchoolPhysics · 欢迎提交 PR 共创</span>'
+    '</span>'
+    '</div>'
+    '</footer>'
+)
 
 
 def render_layout(title, user, body, active="", question_math=False):
@@ -142,6 +157,7 @@ def render_layout(title, user, body, active="", question_math=False):
     {user_text}
   </header>
   <main>{body}</main>
+  {site_footer}
   {report_dialog}
   <script src="/assets/app.js?v={asset_version}"></script>
   {math_scripts}
@@ -156,6 +172,7 @@ def render_layout(title, user, body, active="", question_math=False):
         toolbox_html=toolbox_html,
         user_text=user_text,
         body=body,
+        site_footer=_GITHUB_FOOTER_HTML,
         report_dialog=question_reports.dialog_html() if user and user["role"] == "student" else "",
         bank_styles='<link rel="stylesheet" href="/assets/question-bank.css?v=20261202-tag-jump-v1">' if 'data-question-bank' in body else '',
         bank_scripts='<script defer src="/assets/question-bank.js?v=20261202-tag-jump-v1"></script>' if 'data-question-bank' in body else '',
