@@ -21,6 +21,28 @@ from . import learning
 DEFAULT_SIZE = learning.DEFAULT_CHOICE_LIMIT
 MAJOR_KINDS = frozenset({'experiment', 'structured', 'solution', 'short_answer'})
 
+# Report only direct bank work or one verified step from an exam/bank wrong.
+# Pre-migration links can be labelled legacy. A linked parent is never a root,
+# even if its own source was imported as bank/legacy. Do not follow cycles.
+REPORT_TRIAL = """(
+    (t.source in ('legacy','bank') and t.request_key not like 'similar-%'
+      and not exists(select 1 from daily_similar_links l0 where l0.trial_id=t.id))
+    or (t.source in ('legacy','similar') and exists (
+      select 1 from daily_similar_links link
+      where link.trial_id=t.id and link.student_id=t.student_id and (
+        (exists(select 1 from wrong_questions ow where ow.id=link.wrong_id
+           and ow.school_id=t.school_id and ow.student_id=t.student_id and ow.question_id=link.question_id)
+         and not exists(select 1 from student_personal_wrongs pw where pw.id=link.wrong_id))
+        or (exists(select 1 from student_personal_wrongs pw join student_bank_trials ot on ot.id=pw.trial_id
+           where pw.id=link.wrong_id and pw.student_id=t.student_id and ot.student_id=t.student_id
+             and ot.school_id=t.school_id and ot.question_id=link.question_id
+             and ot.source in ('legacy','bank') and ot.request_key not like 'similar-%'
+             and not exists(select 1 from daily_similar_links parent where parent.trial_id=ot.id))
+         and not exists(select 1 from wrong_questions ow where ow.id=link.wrong_id))
+      )
+    ))
+)"""
+
 
 def migrate(c):
     c.execute('''create table if not exists student_daily_plans(
@@ -479,9 +501,13 @@ def api(repo, user, action, p, groups, due):
         if not g:
             raise StateConflict('错题不存在或已移出待复习队列')
         trial_key = 'similar-' + key
-        old = c.execute('''select l.trial_id from daily_similar_links l join student_bank_trials t on t.id=l.trial_id
-            where l.student_id=? and t.request_key=?''', (uid, trial_key)).fetchone()
+        old = c.execute(f'''select l.trial_id,l.wrong_id from daily_similar_links l
+            join student_bank_trials t on t.id=l.trial_id
+            where l.student_id=? and t.school_id=? and t.request_key=? and {REPORT_TRIAL}''',
+            (uid, user['school_id'], trial_key)).fetchone()
         if old:
+            if not any(w['id'] == old['wrong_id'] and not w['personal'] for w in g['members']):
+                raise StateConflict('重复请求内容不一致')
             return {'url': 'app?trial=' + quote(old[0]) + '&back=today'}
         w = _eligible_member(g)
         if not w:

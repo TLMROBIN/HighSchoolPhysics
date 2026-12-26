@@ -472,6 +472,48 @@ class Practice(unittest.TestCase):
         with self.assertRaises(Error):
             resources.source(self.repo, self.user, ref)
 
+    def test_report_trial_requires_a_single_unambiguous_root(self):
+        c, uid = self.c, self.user["id"]
+        now = learning.now()
+
+        def trial(key, source="similar", parent=None):
+            c.execute("""insert into student_bank_trials(id,school_id,student_id,question_id,
+                question_version,document_json,rule_json,tags_json,question_type,request_key,
+                source,submitted_at,outcome) values(?,?,?,?,1,'{}','{}','[]','fill',?,?,?,'wrong')""",
+                (key, SCHOOL, uid, self.q, key, source, now))
+            c.execute("insert into student_personal_wrongs values(?,?,?,?)", ("w-" + key, uid, key, now))
+            if parent:
+                c.execute("insert into daily_similar_links values(?,?,?,?,?,?)",
+                          ("l-" + key, uid, "w-" + parent, self.q, key, now))
+
+        def visible():
+            return {r[0] for r in c.execute(f"select t.id from student_bank_trials t where {teacher_progress._REPORT_TRIAL}")}
+
+        def sources(*keys):
+            return wrong_causes.teacher_sources(c, SCHOOL, uid, jcs([["w-" + k, self.q, k] for k in keys]))
+
+        for root in ("bank", "legacy", "self", "studyagent", "edusimu"):
+            trial(root, root)
+            trial(root + "-child", parent=root)
+            trial(root + "-grandchild", parent=root + "-child")
+        trial("old-linked", "legacy", "self")
+        trial("old-linked-child", parent="old-linked")
+        trial("missing")
+        trial("dangling", parent="missing-wrong")
+        trial("cycle-a", "legacy", "cycle-b")
+        trial("cycle-b", "legacy", "cycle-a")
+        trial("self-cycle", "legacy", "self-cycle")
+        trial("cross-student", parent="bank")
+        c.execute("update daily_similar_links set student_id='stu-1002' where trial_id='cross-student'")
+        c.commit()
+        self.assertEqual({"bank", "legacy", "bank-child", "legacy-child"}, visible())
+        self.assertTrue(sources("legacy", "bank-child"))
+        for bad in ("self-child", "studyagent-grandchild", "edusimu-grandchild", "bank-grandchild",
+                    "old-linked-child", "missing", "dangling", "cycle-a", "cycle-b", "self-cycle"):
+            self.assertFalse(sources("bank", bad), bad)
+        with self.assertRaises(StateConflict):
+            sl.api(self.repo, self.user, "bank-add-wrong", dict(trial_id="self-grandchild"))
+
     def test_golden_reports(self):
         c = self.c
 

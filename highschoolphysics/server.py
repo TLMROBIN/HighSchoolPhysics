@@ -64,19 +64,28 @@ from .question_export import (
 from .question_content import visible_question_asset_ids
 
 
-ASSET_VERSION = "20261224-github-footer-v2"
+ASSET_VERSION = "20261226-campus-nav"
 QUESTION_ASSET_VERSION = "20261217-review"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
 
 
 def _platform_origin():
-    configured = integration.env("PUBLIC_ORIGIN")
+    # The original school directory is also the release script's fixed public
+    # base. Keep ordinary SSO available when all integration settings are unset.
+    configured = (os.getenv("HSP_SSO_PUBLIC_ORIGIN") or integration.env("PUBLIC_ORIGIN")
+                  or "http://10.50.159.62")
     try:
         integration.wire.origin(configured)
     except integration.Error:
         return ""
     return configured
+
+
+def _sso_callback_uri():
+    public = _platform_origin()
+    integration.require(public, "disabled")
+    return public + "/physics/sso/callback"
 
 
 def ensure_database(path, demo_mode=False, *, milestone=None):
@@ -3380,7 +3389,12 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                                 params["level"]=[integration.sp.LABELS[band]]
                         body = learning_views.student(repo, user, params, self._base_path())
                         parent=getattr(self,"_campus_parent",None) or ""
-                        body='<div data-campus-parent="'+escape(parent)+'" data-codes="'+escape(dumps(codes))+'" data-origin="'+escape(_platform_origin())+'"></div>'+body+'<script src="/assets/campus-navigation.js" defer></script>'
+                        body = (
+                            f'<div data-campus-parent="{escape(parent)}" data-codes="{escape(dumps(codes))}" '
+                            f'data-campus-owner="{integration.identities.nav_owner(user)}" '
+                            f'data-origin="{escape(integration.env("PUBLIC_ORIGIN"))}"></div>'
+                            + body + '<script src="/assets/campus-navigation.js?v=integration-v141-2" defer></script>'
+                        )
                         self._send_html(render_layout("我的学习", user, body, "app", question_math=True), no_store='original' in params)
                     else:
                         self._send_html(render_student_app(user, repo.student_dashboard(user["id"]), conn))
@@ -4420,9 +4434,9 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             if "resume" in query:
                 self._redirect(integration_flow.authorize(conn,repo,provider,query,integration.cookies(self.headers)))
                 return
-            redirect_uri=integration_flow.callback_uri()
+            redirect_uri = _sso_callback_uri()
             with auth_stage("oidc_state_write"):
-                login = repo.start_sso_login(provider["id"], redirect_uri)
+                login = repo.start_sso_login(provider["id"], redirect_uri, pin_callback=True)
             target = login["authorization_url"]
             if change_password:
                 target += "&kc_action=UPDATE_PASSWORD"
@@ -4453,7 +4467,15 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 for header in updates:self.send_header("Set-Cookie",header)
                 self.end_headers()
                 return
-            integration.require(state_row["redirect_uri"]==integration_flow.callback_uri(),"state_invalid")
+            # A rollback can remove the gateway origin between start and
+            # callback. Only new, server-pinned states can finish across it.
+            redirect_uri = state_row["redirect_uri"]
+            integration.require(
+                redirect_uri == _sso_callback_uri() or (
+                    not integration.env("PUBLIC_ORIGIN") and not os.getenv("HSP_SSO_PUBLIC_ORIGIN")
+                    and state_row["id"] == PhysicsRepository.ordinary_sso_state_id(state, redirect_uri)
+                ), "state_invalid"
+            )
             provider = conn.execute(
                 "select * from auth_provider_configs where id = ?",
                 (state_row["provider_config_id"],),
@@ -4495,13 +4517,13 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             self.send_header("Location", target)
             self.send_header(
                 "Set-Cookie",
-                integration.cookie("hsp_session",session.token,2592000),
+                integration.cookie("hsp_session",session.token,2592000, public=redirect_uri),
             )
             for line in updates:self.send_header("Set-Cookie",line)
             if id_token_hint:
                 self.send_header(
                     "Set-Cookie",
-                    integration.cookie("hsp_id_token_hint",id_token_hint,2592000),
+                    integration.cookie("hsp_id_token_hint",id_token_hint,2592000, public=redirect_uri),
                 )
             self.end_headers()
         except integration.Error as exc:

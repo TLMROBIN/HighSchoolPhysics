@@ -36,6 +36,18 @@ def terms(codes, body):
     return result[:12]
 
 
+def preview(stem, child=""):
+    def line(s):
+        s = re.sub(r"!\[[^\]]*\]\(asset:[^)]*\)", "[含图]", s)
+        return re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", s).strip()
+
+    common = line(stem)
+    if not child:
+        return common[:1200].rstrip()
+    # Reserve room for the requested child even with a long common stem.
+    return (common[:600].rstrip() + " " + line(child)[:600]).strip()[:1200].rstrip()
+
+
 def projection(q, codes):
     doc, u = sp.fields(q)
     stem = safe(doc["stem_md"])
@@ -52,7 +64,7 @@ def projection(q, codes):
             group_id=q["group_id"],
             child_key=q["child_key"],
             child_label=u.get("label", "") if child else "",
-            preview=stem[:600] + child[:600] if child else stem[:1200],
+            preview=preview(stem, child),
             codes=codes[:3],
             band=q["band"],
             question_type=q["question_type"],
@@ -130,28 +142,27 @@ def search(repo, p, peer):
     return dict(questions=list(out.values())[:3])
 
 
-def scan(repo, school):
-    """Call under a single writer lock. Retain tombstones and every prior cursor."""
+def _feed_changes(repo, school):
+    """Project and serialize candidate changes under the reader's snapshot."""
     c = repo.conn
     last = {
         r[0]: json.loads(r[1])
         for r in c.execute(
-            """select resource_id,change_json from integration_feed
-          where school_id=? order by seq""",
+            """select f.resource_id,f.change_json from integration_feed f join (
+                 select school_id,resource_id,max(seq) as seq from integration_feed
+                 where school_id=? group by school_id,resource_id
+               ) latest using (school_id,resource_id,seq) order by f.seq""",
             (school,),
         )
     }
-    seq = max((x["seq"] for x in last.values()), default=0)
+    head = max((x["seq"] for x in last.values()), default=0)
+    changes = []
 
     def emit(qid, v, payload=None):
-        nonlocal seq
-        seq += 1
+        seq = head + len(changes) + 1
         data = payload or dict(card=None, terms=[], index_text="")
         change = dict(seq=seq, op="upsert" if payload else "delete", resource_id=qid, version=v, **data)
-        c.execute(
-            "insert into integration_feed values(?,?,?,?)",
-            (school, seq, qid, jcs(validate("Change", change))),
-        )
+        changes.append((school, seq, qid, jcs(validate("Change", change))))
 
     for item in catalogue(repo, school, sp.nodes(c, school)):
         qid = item["card"]["question_id"]
@@ -164,6 +175,35 @@ def scan(repo, school):
     for qid, old in last.items():
         if old["card"]:
             emit(qid, old["version"])
+    return head, changes
+
+
+def scan(repo, school):
+    """Append only from a current snapshot. Never project or read files as a writer."""
+    c = repo.conn
+    if c.in_transaction:
+        raise RuntimeError("Feed scan needs its own read and write transactions")
+    for _ in range(3):
+        with c:
+            c.execute("begin")
+            version = c.execute("pragma data_version").fetchone()[0]
+            head, changes = _feed_changes(repo, school)
+        if not changes:
+            return
+        with c:
+            c.execute("begin immediate")
+            # On this same connection data_version covers other writers,
+            # including tag, publication and asset changes without a new q:V.
+            if c.execute("pragma data_version").fetchone()[0] != version:
+                continue
+            latest = c.execute(
+                "select coalesce(max(seq),0) from integration_feed where school_id=?", (school,)
+            ).fetchone()[0]
+            if latest != head:
+                continue
+            c.executemany("insert into integration_feed values(?,?,?,?)", changes)
+            return
+    raise Error("unavailable")
 
 
 def feed(repo, p):
@@ -176,11 +216,17 @@ def feed(repo, p):
                                   order by seq limit ?""",
         (p["school_id"], p["after"], limit + 1),
     ):
-        size += len(row[0].encode()) + 1
+        # Older immutable pages may contain a multiline preview. Repair just
+        # the wire copy, retaining the original event, cursor and index text.
+        item = json.loads(row[0])
+        if item["card"]:
+            card = item["card"]
+            card["preview"] = preview(card["preview"])
+        size += len(jcs(item).encode()) + 1
         if size > 4 * 1024**2 or len(items) >= limit:
             more = True
             break
-        items.append(json.loads(row[0]))
+        items.append(item)
     return dict(items=items, next_after=items[-1]["seq"] if items else p["after"], has_more=more)
 
 

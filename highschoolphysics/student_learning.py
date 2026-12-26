@@ -450,7 +450,7 @@ def _api(repo, user, action, p, base_path='', *, similar=False):
             raise InvalidRequest('缺少提交标识')
         old = c.execute('select * from student_bank_trials where student_id=? and request_key=?', (uid, key)).fetchone()
         if old:
-            if old['question_id'] != p.get('question_id'):
+            if similar or old['question_id'] != p.get('question_id'):
                 raise StateConflict('重复请求内容不一致')
             return {'url': 'app?trial=' + quote(old['id'])}
         frozen = frozen_question(repo, user, p.get('question_id', ''))
@@ -471,7 +471,13 @@ def _api(repo, user, action, p, base_path='', *, similar=False):
         if action == 'bank-add-wrong':
             if t['outcome'] not in ('wrong', 'blank'):
                 raise InvalidRequest('只有做错的试做题可以加入错题本')
-            legacy = " and t.source in ('legacy','bank','similar')" if learning.enabled(c) else ""
+            from .daily import REPORT_TRIAL
+            legacy = ""
+            if learning.enabled(c):
+                if not c.execute(f"select 1 from student_bank_trials t where t.id=? and {REPORT_TRIAL}",
+                                 (t['id'],)).fetchone():
+                    raise StateConflict('无法确认相似题的原错题')
+                legacy = " and " + REPORT_TRIAL
             existing = c.execute('''select w.id from student_personal_wrongs w join student_bank_trials t on t.id=w.trial_id
                  where w.student_id=? and t.question_id=? and t.question_version=?''' + legacy, (uid, t['question_id'], t['question_version'])).fetchone()
             if not existing:
@@ -1205,7 +1211,7 @@ def _original_page(c, user, params, base_path):
     return ('<section class="panel learning student-workspace"><article class="student-practice">'
             '<a class="daily-go" href="%s">← 返回列表</a><h2>%s</h2><p>原题回看 · 只读</p>%s%s%s'
             '</article></section><link rel="stylesheet" href="assets/student-learning.css?v=integration-v141">'
-            '<script src="assets/student-learning.js?v=integration-v141" defer></script>'
+            '<script src="assets/student-learning.js?v=integration-v141-2" defer></script>'
             % (esc(back), esc(title), result, body, related))
 
 
@@ -1989,6 +1995,6 @@ def page(repo,user,params,base_path=''):
     if wk_catalog is not None:
         out.append(weak_catalog_script(wk_catalog))
     out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261210-feedback-v1"><script src="assets/diagnosis.js?v=20261215-question-reports-v2" defer></script>')
-    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=integration-v141"><script src="assets/student-learning.js?v=integration-v141" defer></script>')
+    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=integration-v141"><script src="assets/student-learning.js?v=integration-v141-2" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()

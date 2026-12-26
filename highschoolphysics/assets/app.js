@@ -1,3 +1,14 @@
+// Pages outside the learning workspace also offer explicit logout.
+document.addEventListener("click", event => {
+  if (event.defaultPrevented || !event.target.closest('a[href$="/logout"]') ||
+      document.querySelector("[data-campus-parent]")) return;
+  try {
+    sessionStorage.removeItem("campus_learning_nav_stack");
+    sessionStorage.removeItem("hsp-nav-owner");
+    localStorage.setItem("hsp-logout", String(Date.now()));
+  } catch (_) {}
+});
+
 async function postJSON(url, payload) {
   let response;
   try {

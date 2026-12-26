@@ -150,6 +150,8 @@ def validate(kind, x):
         elif isinstance(v, str):
             if key == "version" and v.startswith("q:"):
                 require(int(v[2:]) < 2**53)
+            if key == "preview":
+                require(len(v) <= 1200 and not re.search(r"[\n\u2028\u2029]", v))
             if "\n" in v:
                 require(
                     key.endswith(("_md", "_html"))
@@ -158,7 +160,6 @@ def validate(kind, x):
                         "child_key",
                         "answer",
                         "markdown",
-                        "preview",
                         "index_text",
                         "child_label",
                         "summary",

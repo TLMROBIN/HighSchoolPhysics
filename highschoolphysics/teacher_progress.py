@@ -73,15 +73,7 @@ def _node_catalog(c, school_id):
     return result
 
 
-# A similar trial belongs to its original wrong, even though its question differs.
-_REPORT_TRIAL = """t.source in ('legacy','bank','similar') and not exists (
-    select 1 from daily_similar_links link where link.trial_id=t.id and
-      (link.student_id!=t.student_id or not (
-      exists(select 1 from wrong_questions ow where ow.student_id=t.student_id
-        and ow.school_id=t.school_id and ow.id=link.wrong_id and ow.question_id=link.question_id)
-      or exists(select 1 from student_personal_wrongs pw join student_bank_trials ot on ot.id=pw.trial_id
-        where pw.id=link.wrong_id and pw.student_id=t.student_id and ot.student_id=t.student_id
-          and ot.school_id=t.school_id and ot.question_id=link.question_id and ot.source in ('legacy','bank','similar')))))"""
+_REPORT_TRIAL = daily.REPORT_TRIAL
 
 
 def build(repo, user, params=None):

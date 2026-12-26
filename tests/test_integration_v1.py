@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import uuid
@@ -76,6 +77,31 @@ ENV = dict(
 
 
 class Contract(unittest.TestCase):
+    def test_navigation_contract(self):
+        subprocess.run(["node", str(Path(__file__).with_name("campus_navigation_contract.js"))],
+                       check=True, timeout=15)
+
+    @patch.dict(os.environ, ENV)
+    def test_flags_are_binary(self):
+        self.assertTrue(identity.active())
+        for key in ("INTEGRATION_ENABLED", "INTEGRATION_RECEIPTS_ENABLED",
+                    "INTEGRATION_RECOMMENDATIONS_ENABLED", "INTEGRATION_HANDOFF_ENABLED",
+                    "INTEGRATION_CAMPUS_BRIDGE_ENABLED", "INTEGRATION_ALLOW_INTRANET_HTTP",
+                    "HSP_SELF_PRACTICE_ENABLED"):
+            for value in ("", "2", "true", " 1", "0\n"):
+                with self.subTest(key=key, value=value), patch.dict(os.environ, {key: value}):
+                    self.assertFalse(identity.active())
+            with patch.dict(os.environ, {key: "0"}):
+                self.assertEqual(key != "INTEGRATION_ENABLED", identity.active())
+
+    def test_single_line_preview_limits(self):
+        self.assertEqual("甲 [含图] 乙 丙", resources.preview("甲\r\n![图 1](asset:abc)\t 乙\x00\x7f\x9f 丙"))
+        self.assertEqual("甲" * 600 + " " + "乙" * 599, resources.preview("甲" * 800, "乙" * 800))
+        self.assertEqual("甲" * 1200, resources.preview("甲" * 1201))
+        for bad in ("\n", "\r", "\t", "\x1f", "\x7f", "\x80", "\u2028", "字" * 1201):
+            with self.subTest(bad=bad[:1]), self.assertRaises(wire.Error):
+                wire.validate("QCard", dict(dict(DATA)["Questions"]["questions"][0], preview="甲" + bad))
+
     def test_hashes_58_round_trips_and_closed_objects(self):
         raw = (FIX / "integration_v1.schema.json").read_bytes()
         self.assertEqual("6689145cd340f6debec130066a50f114677cf6b96bbabee1674dac88fd00a4f4", wire.sha(raw))
@@ -389,6 +415,23 @@ class Handoff(unittest.TestCase):
         with self.assertRaises(wire.Error):
             self.use(token, user=user)
 
+    def test_return_parent_accepts_only_same_question_and_owner_on_new_trial(self):
+        result, _ = self.use(self.create())
+        parent = api.frame(self.c, result["nav_id"])
+        owner = identity.resolve(self.c, self.who)
+        other = dict(self.c.execute("select * from users where id='stu-1002'").fetchone())
+
+        def again(user, qid):
+            trial = sp.api(self.repo, user, "next", req(question_id=qid, again=True))["trial"]
+            return "/physics/app?trial=" + trial["trial_id"]
+
+        new = again(owner, self.q)
+        self.assertNotEqual(parent["dest"], new)
+        self.assertTrue(api.matches_destination(self.c, parent, new))
+        self.assertFalse(api.matches_destination(self.c, parent, new + "&back=today"))
+        self.assertFalse(api.matches_destination(self.c, parent, again(other, self.q)))
+        self.assertFalse(api.matches_destination(self.c, parent, again(owner, question(self.repo))))
+
     def test_invalid_proof_wrong_path_and_expiry(self):
         token = self.create()
         before = self.count()
@@ -451,6 +494,97 @@ class Handoff(unittest.TestCase):
         with self.assertRaises(wire.Error):
             identity.resolve(self.c, self.who)
 
+    def test_multiline_native_image_and_compound_question_feed(self):
+        c = self.c
+        native = "小车\n  速度"
+        c.execute("update questions set stem=? where id=?", (native, self.q))
+        c.execute("insert into exam_assets(id,school_id,question_id,png) values('fig',?,?,?)",
+                  (SCHOOL, self.q, b"synthetic"))
+        qid = question(self.repo)
+        doc = dict(stem_md="公共条件\n如下", children=[
+            dict(key="a", stem_md="另一问", kind="fill", answer_md="甲", answer_state="verified"),
+            dict(key="b", stem_md="目标\n 小问", kind="fill", answer_md="乙", answer_state="verified"),
+        ])
+        c.execute("insert into question_content_groups(id,school_id,created_by) values('g',?,?)",
+                  (SCHOOL, TEACHER))
+        c.execute("""insert into question_content_revisions(id,group_id,revision_no,document_json,
+                  content_sha256,review_state,answer_state,created_by,change_reason)
+                  values('rev1','g',1,?,?,'verified','missing',?,'test')""",
+                  (wire.jcs(doc), wire.sha(wire.jcs(doc)), TEACHER))
+        c.execute("update question_content_groups set current_revision_id='rev1' where id='g'")
+        c.execute("insert into question_content_bindings values(?,'g','b')", (qid,))
+        c.commit()
+        search = dict(school_id=SCHOOL, subject="physics", terms=[], codes=[CODE], candidates=[])
+        questions = resources.search(self.repo, search, "edusimu")
+        resources.scan(self.repo, SCHOOL)
+        params = dict(school_id=SCHOOL, subject="physics", after=0)
+        feed = resources.feed(self.repo, params)
+        expected = {self.q: "小车 速度 [含图]", qid: "公共条件 如下 目标 小问"}
+        for kind, body in (("Questions", questions), ("FeedResponse", feed)):
+            self.assertEqual(body, wire.validate(kind, wire.parse(wire.jcs(body))))
+            cards = body["questions"] if kind == "Questions" else [x["card"] for x in body["items"]]
+            self.assertEqual(expected, {x["question_id"]: x["preview"] for x in cards})
+            for x in cards:
+                self.assertNotRegex(x["preview"], r"[\x00-\x1f\x7f-\x9f]")
+                self.assertNotIn("asset:", x["preview"])
+                with self.assertRaises(wire.Error):
+                    wire.validate(kind, json.loads(wire.jcs(body).replace(x["preview"], "甲\\n乙")))
+        original = native + "\n\n![题图](asset:fig)"
+        self.assertEqual(original, sp.fields(sp.current(self.repo, SCHOOL, self.q))[0]["stem_md"])
+        indexed = {x["resource_id"]: x["index_text"] for x in feed["items"]}
+        self.assertTrue(indexed[self.q].startswith(original + "\n"))
+        self.assertTrue(indexed[qid].startswith("公共条件\n如下\n目标\n 小问\n"))
+
+        # A reader stuck on a pre-fix page can continue without mutating its event.
+        old = json.loads(wire.jcs(feed["items"][0]))
+        old["card"]["preview"] = original
+        c.execute("update integration_feed set change_json=? where seq=1", (wire.jcs(old),))
+        c.commit()
+        page = wire.validate("FeedResponse", resources.feed(self.repo, dict(params, limit=1)))
+        self.assertEqual("小车 速度 [含图]", page["items"][0]["card"]["preview"])
+        self.assertTrue(page["has_more"])
+        self.assertEqual(1, page["next_after"])
+        self.assertEqual(2, resources.feed(self.repo, dict(params, after=1))["next_after"])
+        self.assertEqual(wire.jcs(old), c.execute("select change_json from integration_feed where seq=1").fetchone()[0])
+
+    def test_feed_reader_allows_writer_and_discards_stale_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "feed.sqlite3"
+            reader = db.connect(path)
+            self.c.backup(reader)
+            writer = db.connect(path, busy_timeout_ms=100)
+            calls = []
+            project = resources.projection
+
+            def concurrent(q, codes):
+                item = project(q, codes)
+                calls.append(item["card"]["version"])
+                if len(calls) == 1:
+                    with writer:
+                        writer.execute("begin immediate")
+                        writer.execute("update questions set version=version+1,stem='新题面' where id=?", (self.q,))
+                return item
+
+            try:
+                repo = PhysicsRepository(reader)
+                with patch.object(resources, "projection", side_effect=concurrent):
+                    resources.scan(repo, SCHOOL)
+                self.assertEqual(["q:1", "q:2"], calls)
+                self.assertFalse(reader.in_transaction)
+                events = resources.feed(repo, dict(school_id=SCHOOL, after=0))["items"]
+                self.assertEqual([(1, "q:2", "新题面")],
+                                 [(x["seq"], x["version"], x["card"]["preview"]) for x in events])
+                with writer:
+                    writer.execute("update questions set version=version+1 where id=?", (self.q,))
+                resources.scan(repo, SCHOOL)
+                resources.scan(repo, SCHOOL)
+                events = resources.feed(repo, dict(school_id=SCHOOL, after=1))["items"]
+                self.assertEqual([(2, "delete", "q:2"), (3, "upsert", "q:3")],
+                                 [(x["seq"], x["op"], x["version"]) for x in events])
+            finally:
+                reader.close()
+                writer.close()
+
     def test_feed_and_search_withdraw(self):
         p = dict(school_id=SCHOOL, subject="physics", after=0)
         resources.scan(self.repo, SCHOOL)
@@ -466,6 +600,7 @@ class Handoff(unittest.TestCase):
             )["questions"]
         )
         self.c.execute("update question_tags set enabled=0 where question_id=?", (self.q,))
+        self.c.commit()
         resources.scan(self.repo, SCHOOL)
         deleted = resources.feed(self.repo, dict(p, after=first["next_after"]))
         self.assertEqual(["delete"], [r["op"] for r in deleted["items"]])
@@ -602,6 +737,9 @@ class Handoff(unittest.TestCase):
                 return flow.callback(handler, self.c, self.repo, kw, state)
 
             state = query["state"][0]
+            with patch.dict(os.environ, INTEGRATION_PUBLIC_ORIGIN=""), self.assertRaises(wire.Error) as err:
+                callback(state, code=["x"])
+            self.assertEqual("disabled", err.exception.code)
             _, resume = callback(state, error=["login_required"])
             with self.assertRaises(wire.Error):
                 callback(state, code=["x"])
@@ -622,6 +760,62 @@ class Handoff(unittest.TestCase):
 
 
 class Http(unittest.TestCase):
+    def test_ordinary_oidc_without_integration_and_during_rollback(self):
+        fixed = "http://10.50.159.62"
+        off = {k: ("0" if k.endswith("_ENABLED") or k.endswith("_HTTP") else "") for k in ENV}
+        off["HSP_SSO_PUBLIC_ORIGIN"] = ""
+        headers = {"Host": "invalid.example.test", "X-Forwarded-Host": "spoof.example.test",
+                   "X-Forwarded-Proto": "https", "X-Forwarded-Prefix": "/physics"}
+        claims = {"iss": ISSUER, "sub": "s1", "preferred_username": "stu_1001"}
+        with (tempfile.TemporaryDirectory() as tmp, LivePhysicsServer(Path(tmp) / "sso.sqlite3") as server,
+              patch.dict(os.environ, off),
+              patch("highschoolphysics.server.exchange_oidc_code_for_claims", return_value=(claims, "hint")) as exchange):
+            c = db.connect(server.db_path)
+            try:
+                learning.migrate(c)
+                PhysicsRepository(c).save_oidc_provider_config(
+                    "user-admin", "test", ISSUER, "highschoolphysics", "", ISSUER + "/auth",
+                    ISSUER + "/token", enabled=True)
+            finally:
+                c.close()
+
+            def start(public):
+                status, h, _ = server.request("GET", "/sso/login", headers=headers)
+                self.assertEqual(303, status)
+                self.assertTrue(h["Location"].startswith(ISSUER + "/auth?"))
+                params = parse_qs(urlsplit(h["Location"]).query)
+                self.assertEqual([public + "/physics/sso/callback"], params["redirect_uri"])
+                return "/sso/callback?code=ok&state=" + params["state"][0]
+
+            def finish(url, public):
+                status, h, _ = server.request("GET", url, headers=headers)
+                self.assertEqual(303, status)
+                self.assertEqual("/app", h["Location"])
+                self.assertEqual(public + "/physics/sso/callback", exchange.call_args.args[4])
+                self.assertEqual(public.startswith("https://"), "Secure" in h["Set-Cookie"])
+                self.assertEqual(409, server.request("GET", url, headers=headers)[0])
+
+            finish(start(fixed), fixed)
+            for path in ("/change-password", "/sso/change-password"):
+                status, response, _ = server.request("GET", path, headers=headers)
+                self.assertEqual((303, fixed + "/platform/"), (status, response["Location"]))
+            status, _, error = server.request("GET", "/sso/login?resume=" + wire.opaque(), headers=headers)
+            self.assertEqual((404, "disabled"), (status, wire.parse(error)["error"]))
+            with patch.dict(os.environ, ENV):
+                pending = start(HOST)
+            finish(pending, HOST)
+            with patch.dict(os.environ, HSP_SSO_PUBLIC_ORIGIN="https://school.example.test"):
+                finish(start("https://school.example.test"), "https://school.example.test")
+                with self.assertRaises(wire.Error):
+                    flow.callback_uri()
+            bad = start(fixed)
+            c = db.connect(server.db_path)
+            with c:
+                c.execute("update sso_login_states set redirect_uri='https://invalid.example.test/physics/sso/callback' where status='pending'")
+            c.close()
+            self.assertEqual(400, server.request("GET", bad, headers=headers)[0])
+            self.assertEqual(3, exchange.call_count)
+
     @patch.dict(os.environ, ENV)
     def test_http_signed_internal_and_browser(self):
         with tempfile.TemporaryDirectory() as tmp, LivePhysicsServer(Path(tmp) / "test.sqlite3") as server:
@@ -654,6 +848,13 @@ class Http(unittest.TestCase):
             self.assertTrue(
                 json.loads(server.request("GET", api.API + "config", headers=h)[2])["auto_expand"]
             )
+            for disabled in (dict(INTEGRATION_ENABLED="0"), dict(INTEGRATION_HANDOFF_ENABLED="on")):
+                with patch.dict(os.environ, disabled):
+                    status, _, raw = server.request("PUT", api.API + "preference", '{"auto_expand":false}', h)
+                    self.assertEqual((404, "disabled"), (status, wire.parse(raw)["error"]))
+                    cfg = wire.parse(server.request("GET", api.API + "config", headers=h)[2])
+                    self.assertFalse(cfg["enabled"])
+                    self.assertTrue(cfg["auto_expand"])
             route = api.INTERNAL + "questions/search"
             body = wire.jcs(
                 dict(school_id=SCHOOL, subject="physics", codes=[CODE], terms=[], candidates=[])
@@ -675,6 +876,16 @@ class Http(unittest.TestCase):
             self.assertEqual(
                 "nonce_replayed", wire.parse(server.request("POST", route, body, headers)[2])["error"]
             )
+            route = api.INTERNAL + "questions/feed"
+            body = wire.jcs(dict(school_id=SCHOOL, subject="physics", after=0, limit=1)).encode()
+            nonce = wire.opaque()
+            sig = wire.signature(secret(5), "studyagent", "hsp", stamp, nonce, route, body)
+            headers.update({"X-Integration-From": "studyagent", "X-Integration-Nonce": nonce,
+                            "X-Integration-Signature": sig})
+            status, _, raw = server.request("POST", route, body, headers)
+            self.assertEqual(200, status, raw)
+            self.assertEqual(q, wire.validate("FeedResponse", wire.parse(raw))["items"][0]["resource_id"])
+            route = api.INTERNAL + "questions/search"
             headers.update(dict(signed(b"{}", wire.opaque(), stamp, route)))
             self.assertEqual(422, server.request("POST", route, b"{}", headers)[0])
             self.assertEqual(
@@ -744,6 +955,14 @@ class Http(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = [pool.submit(consume) for _ in range(2)]
                 self.assertEqual([200, 401], sorted(r.result()[0] for r in results))
+                for future in results:
+                    status, headers, _ = future.result()
+                    self.assertNotIn("X-HSP-Nav-Switched", headers)
+                    if status == 200:
+                        self.assertEqual(identity.nav_owner({"id": "stu-1001", "school_id": SCHOOL}),
+                                         headers["X-HSP-Nav-Owner"])
+                    else:
+                        self.assertNotIn("X-HSP-Nav-Owner", headers)
             for table in ("auth_sessions", "student_bank_trials", "practice_requests"):
                 self.assertEqual(1, c.execute("select count(*) from " + table).fetchone()[0])
             self.assertEqual(

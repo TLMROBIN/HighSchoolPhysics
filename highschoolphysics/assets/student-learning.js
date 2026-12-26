@@ -805,7 +805,10 @@ window.HSPUUID = function () {
     }
     current=d.trial;
     const t=current, endpoint='trials/'+t.trial_id;
-    const nav=new URLSearchParams(location.search).get('nav_id');
+    // Keep only the parent resolved by the server for this landing.
+    const session=document.querySelector('[data-campus-parent]');
+    const nav=session && session.dataset.campusParent && new URLSearchParams(location.search).get('nav_id')===session.dataset.campusParent
+      ? session.dataset.campusParent : null;
     history.replaceState(null,'',base+'/app?trial='+t.trial_id+(nav?'&nav_id='+nav:''));
     make('h2',bands[t.band]+(t.estimated?'（预估）':''));
     formula(t.stem_html);

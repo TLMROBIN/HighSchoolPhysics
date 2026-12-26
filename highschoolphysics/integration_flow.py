@@ -16,6 +16,7 @@ def callback_uri():
 
 
 def authorize(c, repo, provider, query, jar):
+    redirect_uri = callback_uri()
     require(
         set(query) <= {"resume", "interactive"} and all(len(v) == 1 for v in query.values()), "state_invalid"
     )
@@ -42,7 +43,7 @@ def authorize(c, repo, provider, query, jar):
             identities.resolve(c, flow["identity"], allow_return=True)
             require(flow["identity"]["oidc_issuer"] == provider["issuer"], "identity_unbound")
         flow["nonce"] = opaque()
-        login = repo.start_sso_login(provider["id"], callback_uri(), flow_nonce=flow["nonce"])
+        login = repo.start_sso_login(provider["id"], redirect_uri, flow_nonce=flow["nonce"])
         c.execute("update integration_flow set state_hash=null where browser_hash=?", (browser,))
         field = "interactive_used" if interactive else "silent_used"
         require(
@@ -80,7 +81,7 @@ def destination(c, flow, uid):
     for k in ("nav_id", "back_id"):
         if flow[k]:
             row = api.frame(c, flow[k], k == "back_id")
-            require(row["user_key"] == uid and row["dest"] == dest, "identity_mismatch")
+            require(row["user_key"] == uid and api.matches_destination(c, row, dest), "identity_mismatch")
             main, sep, frag = dest.partition("#")
             return main + ("&" if "?" in main else "?") + k + "=" + flow[k] + sep + frag
     return dest

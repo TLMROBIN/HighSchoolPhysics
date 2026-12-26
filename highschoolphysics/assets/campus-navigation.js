@@ -5,6 +5,7 @@
   const base = document.body.dataset.basePath || '';
   const gateway = launch ? launch.dataset.campusLaunch : session.dataset.origin;
   const stackName = 'campus_learning_nav_stack';
+  const ownerName = 'hsp-nav-owner';
   const api = base + '/api/integration/v1/';
   const uri = new URL(location.href);
   const started = Date.now();
@@ -30,6 +31,41 @@
     return [];
   };
   const save = frames => {try {sessionStorage.setItem(stackName,JSON.stringify({v:1,frames:frames.slice(-5)}));} catch(e) {}};
+  function account(owner, switched) {
+    if (!owner) return;
+    try {
+      const previous=sessionStorage.getItem(ownerName);
+      if (switched || (previous && previous!==owner)) save([]);
+      sessionStorage.setItem(ownerName,owner);
+    } catch(e) {}
+  }
+  // NavStack has no private record fields. The anchor holds the question or
+  // wrong id; the clean path distinguishes the two namespaces.
+  function resource(f) {
+    const url=new URL(f.path,location.origin);
+    const params=url.searchParams;
+    const wrong=params.has('practice') || ['today','wrong'].includes(params.get('module'));
+    const key=f.anchor ? f.anchor.slice(2) : params.get(wrong?'practice':'start_question');
+    return key ? (wrong?'wrong:':'question:')+key : url.pathname+url.search;
+  }
+  function arrive(frames, question, path, nav, ret) {
+    const idx=frames.findIndex(f=>f.source_app==='hsp' &&
+      (resource(f)==='question:'+question || f.path.split('#')[0]===path));
+    if (idx>=0) return frames.slice(0,idx);
+    const top=frames[frames.length-1];
+    if (!top || top.nav_id!==nav || top.path!==ret) {
+      const app=ret.startsWith('/studyagent/')?'studyagent':'edusimu';
+      frames.push({nav_id:nav,source_app:app,title:titles[app],path:ret,filters:{},
+        anchor:ret.split('#')[1]||'',scroll_y:0,created_at:Date.now()});
+    }
+    return frames.slice(-5);
+  }
+  function depart(frame) {
+    const frames=stack();
+    const idx=frames.findIndex(f=>f.source_app==='hsp' && resource(f)===resource(frame));
+    // Only the destination may detect a loop back to its own resource.
+    save((idx<0?frames:frames.slice(0,idx)).concat(frame));
+  }
   const decorate = (p,k,v) => {
     const parts=p.split('#');
     return parts[0]+(parts[0].includes('?')?'&':'?')+k+'='+v+(parts.length>1?'#'+parts[1]:'');
@@ -47,14 +83,16 @@
       }
       throw Object.assign(Error(result.message),{status:r.status,code:result.error});
     }
+    if (endpoint.endsWith('/consume')) account(r.headers.get('X-HSP-Nav-Owner'),r.headers.get('X-HSP-Nav-Switched')==='1');
     return result;
   };
-  const signal = () => {try {localStorage.setItem('hsp-login-change',Date.now().toString());} catch(e) {}};
+  const signal = logout => {try {localStorage.setItem(logout?'hsp-logout':'hsp-login-change',String(Date.now()));} catch(e) {}};
   const mask = lock;
   window.addEventListener('pagehide',mask);
   window.addEventListener('pageshow',e=>{if(e.persisted){mask();location.reload();}});
-  window.addEventListener('storage',e=>{if(e.key==='hsp-login-change' && Number(e.newValue)>=started){
-    save([]);mask();location.reload();
+  window.addEventListener('storage',e=>{if(['hsp-login-change','hsp-logout'].includes(e.key) && Number(e.newValue)>=started){
+    if (e.key==='hsp-logout') clearSession();
+    mask();location.reload();
   }});
   async function begin() {
     try {if(localStorage.getItem('hsp-logout-pending')==='1'){logout();return;}} catch(e) {}
@@ -63,20 +101,15 @@
     check(new Set(keys).size===keys.length && location.href.length<=4096);
     let nav=query.get('nav_id'), back=query.get('back_id');
     const ticket=query.get('handoff_id'), ret=query.get('return_to');
-    let frames=stack(), target=uri.pathname+uri.search+uri.hash;
+    let target=uri.pathname+uri.search+uri.hash;
     if (query.has('handoff_id') || query.has('return_to')) {
       check(ticket && !back && id.test(nav) && safe(ret) && /^[A-Za-z0-9_-]{1,128}$/.test(query.get('start_question')||''));
       const start='/physics/app?start_question='+query.get('start_question');
       check(target===start+'&handoff_id='+ticket+'&nav_id='+nav+'&return_to='+encodeURIComponent(ret));
       const data=await fetchData(api+'handoffs/'+ticket+'/consume',{consume_id:nav,nav_id:nav,return_to:ret,target_path:start});
       check(data.nav_id===nav && data.return_to===ret && safe(data.path));
-      if (!frames.length || frames[frames.length-1].nav_id!==nav || frames[frames.length-1].path!==ret) frames=[];
-      const match=frames.findIndex(f=>f.source_app==='hsp' && (f.path.split('#')[0]===data.path ||
-        (f.path.indexOf('/physics/app?trial=')===0 && f.anchor==='q-'+query.get('start_question'))));
-      if (match>=0) {
-        frames=frames.slice(0,match);
-        nav=frames.length?frames[frames.length-1].nav_id:null;
-      }
+      const frames=arrive(stack(),query.get('start_question'),data.path,nav,ret);
+      nav=frames.length?frames[frames.length-1].nav_id:null;
       save(frames);
       target=nav?decorate(data.path,'nav_id',nav):data.path;
       history.replaceState(null,'',target);
@@ -92,7 +125,7 @@
         } else await fetchData(api+'config');
       } catch(e) {
         if (nav && (e.status===404 || e.code==='flow_expired') && clean.indexOf('/physics/app?trial=')===0) {
-          save([]);location.replace(clean);return;
+          save(stack().filter(f=>f.nav_id!==nav));location.replace(clean);return;
         }
         if (e.status!==401 && e.code!=='identity_mismatch') throw e;
         const data=await fetchData(api+'resume',{target_path:clean,back_id:back,nav_id:nav});
@@ -134,6 +167,7 @@
     });
     return;
   }
+  account(session.dataset.campusOwner);
   const back=query.get('back_id');
   let parent=session.dataset.campusParent||null;
   if (back) {
@@ -155,8 +189,12 @@
     document.body.prepend(link);
     document.addEventListener('fullscreenchange',()=>link.hidden=!!document.fullscreenElement);
   }).catch(()=>{});
+  function clearSession() {
+    save([]);
+    try {sessionStorage.removeItem(ownerName);} catch(e) {}
+  }
   function logout() {
-    save([]);mask();
+    clearSession();mask();
     const leave=()=>{
       try {localStorage.removeItem('hsp-logout-pending');} catch(e) {}
       location.replace(base+'/logout');
@@ -168,7 +206,7 @@
     }
   }
   window.addEventListener('click',e=>{
-    if(!e.defaultPrevented && e.target.closest('a[href$="/logout"]')) {e.preventDefault();logout();signal();}
+    if(!e.defaultPrevented && e.target.closest('a[href$="/logout"]')) {e.preventDefault();logout();signal(true);}
   });
   try {
     if (localStorage.getItem('hsp-logout-pending')==='1') logout();
@@ -220,12 +258,11 @@
             if (dest.length>1536)dest=dest.split('&')[0];
             const data=await fetchData(api+'open',{source,target,request_id:rid,return_to:dest,parent_id:parent});
             check(new URL(data.url).origin===gateway);
-            const frames=stack().filter(f=>f.nav_id!==data.nav_id);
             const saved=new URL(data.url).searchParams.get('return_to');
             check(safe(saved));
-            frames.push({nav_id:data.nav_id,source_app:'hsp',title:titles.hsp,path:saved,filters,
-              anchor:'q-'+source.question_id,scroll_y:Math.min(1e7,Math.max(0,Math.round(scrollY))),created_at:Date.now()});
-            save(frames);location.assign(data.url);
+            depart({nav_id:data.nav_id,source_app:'hsp',title:titles.hsp,path:saved,filters,
+              anchor:'q-'+(source.wrong_id||source.question_id),scroll_y:Math.min(1e7,Math.max(0,Math.round(scrollY))),created_at:Date.now()});
+            location.assign(data.url);
           } catch(e) {
             b.disabled=false;
             if (e.status && e.status<500 && e.status!==429) {rid=null;b.textContent=e.message;}

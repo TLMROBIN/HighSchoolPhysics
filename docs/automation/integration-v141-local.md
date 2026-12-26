@@ -32,6 +32,10 @@ curl --noproxy '*' -fsS http://127.0.0.1:18765/readyz
 
 本机启动脚本不会代启网关、模拟身份服务或其他业务端。合成学校和测试端点不得用于生产。业务端关闭开关后保留已有练习记录和安全返回。缺少固定网关地址时不生成跨系统入口，不从 Host 推断回调。
 
+普通统一登录和改密可用 `HSP_SSO_PUBLIC_ORIGIN` 单独指定学校已登记的固定基址。未设置时沿用 `INTEGRATION_PUBLIC_ORIGIN`，两者均空时沿用学校原目录基址 `http://10.50.159.62`。普通登录发起时固定回调地址，清空互通配置后仍可完成该次回调。互通 `resume` 始终要求有效的 `INTEGRATION_PUBLIC_ORIGIN`。本地模拟请显式指定回环基址。
+
+开关未设置时按 `0` 处理，显式设置只接受 `0` 或 `1`。开关取值无效或互通总开关关闭后，拒绝更改自动展开偏好，已保存的偏好仍可读取。
+
 ## 迁移与回退
 
 学习库通过 `student_learning.migrate` 调用 `db.migrate_integration_v1`。旧库若已有用户且无 `learning_state`，服务启动会停止，避免自动转换原成绩。增量迁移按列检查 SQLite 结构，在单一写事务里执行 SQL。现有试做默认归入 legacy，已有用户会话保留原来源。新增可空列 `auth_sessions.integration_binding` 只保存经核实的登录身份对摘要，用于后续重验，不存明文 token。不要单独用 executescript 运行迁移。

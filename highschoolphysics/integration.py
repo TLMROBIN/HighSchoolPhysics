@@ -44,11 +44,11 @@ def cookies(h):
     return out
 
 
-def cookie(name, value, age=None):
+def cookie(name, value, age=None, *, public=None):
     s = f"{name}={value}; Path=" + ("/physics" if name == FLOW else "/") + "; HttpOnly; SameSite=Lax"
     if age is not None:
         s += "; Max-Age=" + str(age)
-    if env("PUBLIC_ORIGIN").startswith("https://"):
+    if (public or env("PUBLIC_ORIGIN")).startswith("https://"):
         s += "; Secure"
     return s
 
@@ -236,6 +236,21 @@ def same(c, user, row):
     return True
 
 
+def matches_destination(c, row, dest):
+    """Re-entering the same question can legitimately create a new trial."""
+    if row["dest"] == dest:
+        return True
+    pattern = r"/physics/app\?trial=([A-Za-z0-9_-]{1,128})"
+    old, new = re.fullmatch(pattern, row["dest"]), re.fullmatch(pattern, dest)
+    if not old or not new or "ticket_hash" not in row:
+        return False
+    return bool(c.execute(
+        """select 1 from student_bank_trials a join student_bank_trials b
+           on a.school_id=b.school_id and a.student_id=b.student_id and a.question_id=b.question_id
+           where a.id=? and b.id=? and b.source in ('self','studyagent','edusimu')""", (old[1], new[1])
+    ).fetchone())
+
+
 def outbound(repo, user, p, jar, bridge, updates):
     c = repo.conn
     validate("Open", p)
@@ -379,6 +394,7 @@ def outbound(repo, user, p, jar, bridge, updates):
 
 
 def recovery(c, user, jar, updates, dest, *, row=None, back=None, nav=None, by_ticket=False):
+    wire.origin(env("PUBLIC_ORIGIN"))
     require(dest.split("?")[0].split("#")[0] == "/physics/app")
     path(dest)
     require(not user or (row and not same(c, user, row)), "invalid_transition")
@@ -423,7 +439,7 @@ def recovery(c, user, jar, updates, dest, *, row=None, back=None, nav=None, by_t
     return resume
 
 
-def consume(repo, user, hid, p, jar, bridge, updates):
+def consume(repo, user, hid, p, jar, bridge, updates, *, nav_headers=None):
     c = repo.conn
     validate("Consume", p)
     validate("Opaque", hid)
@@ -442,6 +458,10 @@ def consume(repo, user, hid, p, jar, bridge, updates):
     row["identity"] = json.loads(row["identity_json"])
     owner = identities.resolve(c, row["identity"], frozen=row["user_key"], allow_return=done)
     mine = same(c, user, row)
+    if nav_headers is not None:
+        nav_headers["X-HSP-Nav-Owner"] = identities.nav_owner(owner)
+        if user and identities.user_key(user) != row["user_key"]:
+            nav_headers["X-HSP-Nav-Switched"] = "1"
     clear = cookie(PROOF + nav, "", 0)
     if done:
         result = json.loads(row["result_json"])
@@ -509,24 +529,24 @@ def consume(repo, user, hid, p, jar, bridge, updates):
     return validate("Consumed", result)
 
 
-def browser(handler, repo, route, p, updates):
+def browser(handler, repo, route, p, updates, *, nav_headers=None):
     c = repo.conn
     method = handler.command
     jar = cookies(handler.headers)
-    bridge = flag("CAMPUS_BRIDGE_ENABLED") and trusted(handler)
+    bridge = identities.active() and flag("CAMPUS_BRIDGE_ENABLED") and trusted(handler)
     with c:
         if method != "GET" and route not in (API + "open", API + "recommendations"):
             c.execute("begin immediate")
         user = handler._current_user(c)
         match = re.fullmatch(API + r"handoffs/([A-Za-z0-9_-]+)/consume", route)
         if method == "POST" and match:
-            return consume(repo, user, match[1], p, jar, bridge, updates)
+            return consume(repo, user, match[1], p, jar, bridge, updates, nav_headers=nav_headers)
         if method == "POST" and route == API + "resume":
             validate("Resume", p)
             back, nav = p["back_id"], p["nav_id"]
             row = frame(c, back or nav, bool(back)) if back or nav else None
             if row:
-                require(row["dest"] == p["target_path"])
+                require(matches_destination(c, row, p["target_path"]))
             return dict(resume=recovery(c, user, jar, updates, p["target_path"], row=row, nav=nav, back=back))
         require(user, "login_required")
         require(user["role"] == "student" and not user.get("must_change_password"), "forbidden")
@@ -543,6 +563,7 @@ def browser(handler, repo, route, p, updates):
                 updates.append(cookie(EPOCH, opaque()))
             return identities.config(c, user)
         if method == "PUT" and route == API + "preference":
+            require(identities.active(), "disabled")
             validate("Preference", p)
             c.execute(
                 "insert or replace into integration_preference values(?,?)",
@@ -597,6 +618,7 @@ def handle(handler):
     h = handler.headers
     signed = None
     updates = []
+    nav_headers = {}
     status = 200
     c = connect(handler.db_path)
     try:
@@ -628,10 +650,14 @@ def handle(handler):
             wire.register_nonce(c, peer, nonce)
             incoming, outgoing = ROUTES[sub]
             p = validate(incoming, wire.parse(raw))
-            with c:
-                c.execute("begin immediate")
-                cleanup(c, ms())
+            if sub in ("questions/feed", "questions/search"):
+                # The initial feed scan owns its snapshot and short append.
                 data = validate(outgoing, internal(PhysicsRepository(c), sub, peer, p, raw))
+            else:
+                with c:
+                    c.execute("begin immediate")
+                    cleanup(c, ms())
+                    data = validate(outgoing, internal(PhysicsRepository(c), sub, peer, p, raw))
         else:
             require(
                 route.startswith((API, PRACTICE))
@@ -648,7 +674,7 @@ def handle(handler):
                 )
             raw = read(handler, 65536)
             p = wire.parse(raw) if handler.command != "GET" else None
-            data = browser(handler, PhysicsRepository(c), route, p, updates)
+            data = browser(handler, PhysicsRepository(c), route, p, updates, nav_headers=nav_headers)
             if isinstance(data, Error):
                 status, data = data.status, data.data
     except Exception as exc:
@@ -687,6 +713,9 @@ def handle(handler):
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("Referrer-Policy", "no-referrer")
     handler.send_header("Content-Length", str(len(body)))
+    if status == 200:
+        for name, value in nav_headers.items():
+            handler.send_header(name, value)
     if signed:
         peer, nonce, raw = signed
         for k, v in wire.headers(peer, nonce, route, body, status, raw).items():
@@ -704,8 +733,8 @@ def maintenance(db_path, stop):
             with c:
                 c.execute("begin immediate")
                 cleanup(c, ms())
-                if identities.active() and flag("RECOMMENDATIONS_ENABLED") and env("USER_KEYS"):
-                    resources.scan(PhysicsRepository(c), env("SCHOOL_ID"))
+            if identities.active() and flag("RECOMMENDATIONS_ENABLED") and env("USER_KEYS"):
+                resources.scan(PhysicsRepository(c), env("SCHOOL_ID"))
         except Exception as exc:
             logging.error("HSP integration maintenance failed (%s)", type(exc).__name__)
         finally:
@@ -730,7 +759,7 @@ def launch(handler, c, user, parsed):
             '<link rel="stylesheet" href="/assets/student-learning.css"><title>正在打开练习</title>'
             '<body><main class="drill" data-campus-launch="' + escape(env("PUBLIC_ORIGIN"), quote=True) + '">'
             '<p role="status">正在核对练习…</p><a href="/app">返回首页</a></main>'
-            '<script src="/assets/campus-navigation.js"></script></body></html>',
+            '<script src="/assets/campus-navigation.js?v=integration-v141-2"></script></body></html>',
             no_store=True,
         )
         return True
@@ -745,7 +774,8 @@ def launch(handler, c, user, parsed):
             require(same(c, user, row), "identity_mismatch")
             clean = parsed.query.split("&" + k + "=")[0] if not parsed.query.startswith(k + "=") else ""
             require(parsed.query == (clean + "&" if clean else "") + k + "=" + nav)
-            require(row["dest"].split("#")[0] == "/physics/app" + ("?" + clean if clean else ""), "not_found")
+            dest = "/physics/app" + ("?" + clean if clean else "")
+            require(row["dest"].split("#")[0] == dest or matches_destination(c, row, dest), "not_found")
             handler._campus_parent = row.get("parent_id") if k == "back_id" else nav
         return False
     except Error as exc:

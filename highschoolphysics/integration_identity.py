@@ -17,6 +17,11 @@ def user_key(user):
     return sha(jcs([user["school_id"], "hsp", str(user["id"])]))
 
 
+def nav_owner(user):
+    """Browser-only comparison tag, separate from the server's identity key."""
+    return sha("hsp-nav-owner-v1\n" + user_key(user))
+
+
 def issuer(c, school):
     rows = c.execute(
         "select issuer from auth_provider_configs where school_id=? and enabled=1", (school,)
@@ -243,7 +248,16 @@ def session_identity(c, user, *, allow_return=False):
     return result
 
 
+_SWITCHES = (
+    "INTEGRATION_ENABLED", "INTEGRATION_HANDOFF_ENABLED", "INTEGRATION_RECEIPTS_ENABLED",
+    "INTEGRATION_RECOMMENDATIONS_ENABLED", "INTEGRATION_CAMPUS_BRIDGE_ENABLED",
+    "INTEGRATION_ALLOW_INTRANET_HTTP", "HSP_SELF_PRACTICE_ENABLED",
+)
+
+
 def active():
+    if any(os.getenv(name, "0") not in ("0", "1") for name in _SWITCHES):
+        return False
     if not flag("ENABLED") or os.getenv("INTEGRATION_ENABLED_SUBJECTS", "physics") != "physics":
         return False
     try:

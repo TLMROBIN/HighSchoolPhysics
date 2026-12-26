@@ -5357,7 +5357,13 @@ class PhysicsRepository:
             ).fetchone()
         )
 
-    def start_sso_login(self, provider_config_id, redirect_uri, *, flow_nonce=None):
+    @staticmethod
+    def ordinary_sso_state_id(state, redirect_uri):
+        # Distinguish newly issued fixed callbacks from legacy header-derived
+        # rows, without a migration. The random state remains the one-time key.
+        return "sso-state-fixed-" + hashlib.sha256((state + "\n" + redirect_uri).encode()).hexdigest()
+
+    def start_sso_login(self, provider_config_id, redirect_uri, *, flow_nonce=None, pin_callback=False):
         provider = self.conn.execute(
             """
             select *
@@ -5372,7 +5378,11 @@ class PhysicsRepository:
         login_state = create_oidc_login_state()
         if flow_nonce:
             login_state["nonce"]=flow_nonce
-        state_id = ("sso-flow-" if flow_nonce else "sso-state-") + uuid.uuid4().hex[:12]
+            state_id = "sso-flow-" + uuid.uuid4().hex[:12]
+        elif pin_callback:
+            state_id = self.ordinary_sso_state_id(login_state["state"], redirect_uri)
+        else:
+            state_id = "sso-state-" + uuid.uuid4().hex[:12]
         self.conn.execute(
             """
             insert into sso_login_states(
