@@ -10,7 +10,8 @@
 --pace hourly or daily for uniform 136/h or 716/day spacing. Default is burst.
 18/19/20 are raw/zlib/B8. 20-zlib and 20-b4 retain the direct-read head.
 Cold = fresh Python process, OS cache uncontrolled. --http N also times N
-loopback GETs per authenticated role using the project's synthetic fixture. WAL is checkpointed explicitly between phases, never per request.
+loopback GETs per authenticated role. --http-writes N measures teacher saves.
+Direct workers checkpoint between phases. HTTP keeps application connection defaults.
 No source database, provider, server or persistent output is required.
 """
 import argparse
@@ -207,7 +208,8 @@ def cold_latest(path, count):
 
 def codec_samples(c, version, depths, expected, stats, repeat):
     """Isolate costs on our own checked fixture. Not a second end-to-end read."""
-    tail = max(range(len(depths)), key=lambda i: (depths[i], i))
+    # Compare identical bytes across formats. read_cases times deepest chains separately.
+    tail = len(depths)-1
     fields = ("codec,coalesce(payload,cast(graph_json as blob))" if version >= 19
               else "'raw-v1',cast(graph_json as blob)")
     for _ in range(repeat):
