@@ -9,8 +9,8 @@
 --writes counts total additional publications, shared between writers. Use
 --pace hourly or daily for uniform 136/h or 716/day spacing. Default is burst.
 18/19/20 are raw/zlib/B8. 20-zlib and 20-b4 retain the direct-read head.
-Cold = fresh Python process, OS cache uncontrolled. Timings are local calls,
-not HTTP. WAL is checkpointed explicitly between phases, never per request.
+Cold = fresh Python process, OS cache uncontrolled. --http N also times N
+loopback GETs per authenticated role using the project's synthetic fixture. WAL is checkpointed explicitly between phases, never per request.
 No source database, provider, server or persistent output is required.
 """
 import argparse
@@ -269,6 +269,23 @@ def read_cases(c, path, args, expected, stats, version):
     return plans, maximum
 
 
+def http_cases(path, args, stats):
+    from tests.http_support import LivePhysicsServer
+    with LivePhysicsServer(path, seed=False) as server:
+        for name, route, username, password, marker in (
+                ("http_student", "/app?module=graph", "stu_1001", "student123", b"data-starmap"),
+                ("http_teacher", "/teacher?module=graph", "teacher_li", "teacher123", b"data-graph-card")):
+            code, cookie, _ = server.login(username, password)
+            check(code == 303, "HTTP fixture login failed")
+            for i in range(args.warmup + args.http):
+                start = CLOCK()
+                status, _, page = server.request("GET", route, headers={"Cookie": cookie})
+                elapsed = (CLOCK() - start) * 1000
+                check(status == 200 and marker in page, "HTTP graph page unavailable")
+                if i >= args.warmup:
+                    stats[name].append(elapsed)
+
+
 def business_cases(c, user, params, count, args, stats):
     repo = PhysicsRepository(c)
     teacher = dict(c.execute("select * from users where id=?", (TEACHER,)).fetchone())
@@ -396,6 +413,8 @@ def run_group(args, variant, count, readers, writers):
                     validate(restored, count)
                     check([signature(r) for r in storage.iter_releases(restored)] == expected, "restore mismatch")
                     sample_disk(c, path, disk)
+            if args.http:
+                http_cases(path, args, stats)
             current = business_cases(c, user, params, count, args, stats)
             sample_disk(c, path, disk)
             before = disk["wal_bytes"]
@@ -431,12 +450,13 @@ def options(argv=None):
     p.add_argument("--readers", nargs="+", type=int, choices=(1, 4, 8), default=[1])
     p.add_argument("--writers", nargs="+", type=int, choices=(1, 2), default=[1])
     p.add_argument("--pace", choices=PACE, default="burst")
+    p.add_argument("--http", type=int, default=0, help="timed loopback GETs per role")
     p.add_argument("--backup", action="store_true", help="time SQLite backup and restore, without managed rotation")
     for key, default in dict(seed=20261226, rounds=1, warmup=1, reads=3, cold=1, heavy=1,
                              writes=2, size_kib=64, max_mib=256).items():
         p.add_argument("--"+key.replace("_", "-"), type=int, default=default)
     a = p.parse_args(argv)
-    if not (1 <= min(a.versions) <= max(a.versions) <= 1127 and 4 <= a.size_kib <= 30720
+    if not (0 <= a.http <= 10000 and 1 <= min(a.versions) <= max(a.versions) <= 1127 and 4 <= a.size_kib <= 30720
             and 1 <= a.rounds <= 100 and 0 <= a.warmup <= 10000 and 1 <= a.reads <= 100000
             and 0 <= a.cold <= 1000 and 1 <= a.heavy <= 1000 and max(a.writers) <= a.writes <= 716):
         p.error("invalid workload size, check --help")

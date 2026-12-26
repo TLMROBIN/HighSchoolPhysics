@@ -14,18 +14,18 @@ RELATIONS={'contains':'包含','prerequisite':'必要前置','supports':'有助�
 STATUS={'draft':'模型目标候选，待教师审核','curated':'系统整理，待教师确认','approved':'教师已确认','rejected':'已排除'}
 
 def migrate(c):
-    storage.preflight(c)
-    c.executescript('''create table if not exists learning_graph_releases (
-      id text primary key, school_id text not null references schools(id), version integer not null,
-      graph_json text not null, author_id text references users(id), source text not null, created_at text not null,
-      unique(school_id,version));
-      create trigger if not exists graph_release_no_update before update on learning_graph_releases
-      begin select raise(abort,'Graph publications are immutable'); end;
-      insert or ignore into app_schema_migrations(feature,version) values('connected_learning_graph',18);''')
-    columns={r[1] for r in c.execute('pragma table_info(diagnostic_sessions)')}
-    for column in ('effective_card_json','graph_mapping_json','graph_release_id'):
-        if column not in columns:c.execute('alter table diagnostic_sessions add column '+column+' text')
-    c.commit()
+    with storage.write_transaction(c):
+        storage.preflight(c)
+        if not c.execute("select 1 from sqlite_master where name='learning_graph_releases'").fetchone():
+            storage.create_schema(c, 18)
+            c.execute("insert into app_schema_migrations(feature,version) values(?,18)", (storage.FEATURE,))
+        c.execute("""create trigger if not exists graph_release_no_update before update on learning_graph_releases
+            begin select raise(abort,'Graph publications are immutable'); end""")
+        columns = {r[1] for r in c.execute('pragma table_info(diagnostic_sessions)')}
+        for column in ('effective_card_json', 'graph_mapping_json', 'graph_release_id'):
+            if column not in columns:
+                c.execute('alter table diagnostic_sessions add column ' + column + ' text')
+
 
 def catalog(c,school):
     nodes=[]
