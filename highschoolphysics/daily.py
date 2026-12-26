@@ -460,8 +460,9 @@ def similar_question(repo, user, w):
     if not ranked:
         return None
     ranked.sort(key=lambda r: (-r[0], r[1]))
-    from .self_practice import blocked
-    return next((qid for _,_,qid in ranked if not blocked(c,qid,user['school_id'])),None)
+    from .question_seal import StudentSeal
+    seal = StudentSeal(c, user['school_id'])
+    return next((qid for _,_,qid in ranked if not seal.blocks(qid)),None)
 
 
 def api(repo, user, action, p, groups, due):

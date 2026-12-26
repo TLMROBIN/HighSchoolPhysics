@@ -20,35 +20,11 @@ LABELS = dict(zip(ORDER, ["基础", "巩固", "送分", "拔高", "挑战"]))
 MANIFEST = json.loads(Path(__file__).with_name("data").joinpath("pep2019_knowledge.json").read_bytes())[
     "records"
 ]
-PROTECTED = """exists(
-  select 1 from question_version_snapshots s
-  join assessment_sessions a on a.id=s.assessment_id
-  left join snapshot_content_bindings sb on sb.snapshot_id=s.id
-  left join question_content_revisions sr on sr.id=sb.revision_id
-  where a.school_id=q.school_id and a.grading_status is not 'published' and
-   ((s.question_id=q.id and (s.question_version=q.version or s.stem=q.stem))
-    or sr.group_id=b.group_id
-    or exists(select 1 from question_content_bindings sibling where sibling.question_id=s.question_id
-                and sibling.group_id=b.group_id)))"""
+from .question_seal import StudentSeal
 
 
-def blocked(c, qid, school, revision=None, version=None):
-    if c.execute(
-        "select 1 from questions q left join question_content_bindings b on b.question_id=q.id "
-        "where q.id=? and q.school_id=? and " + PROTECTED,
-        (qid, school),
-    ).fetchone():
-        return True
-    return bool(
-        (revision or version)
-        and c.execute(
-            """select 1 from question_version_snapshots s
-      join assessment_sessions a on a.id=s.assessment_id left join snapshot_content_bindings b on b.snapshot_id=s.id
-      where a.school_id=? and a.grading_status is not 'published'
-      and (b.revision_id=? or (s.question_id=? and s.question_version=?))""",
-            (school, revision, qid, version),
-        ).fetchone()
-    )
+def blocked(c, qid, school, revision=None, version=None, *, frozen=None):
+    return StudentSeal(c, school).blocks(qid, revision=revision, frozen=frozen)
 
 
 def protected_versions(c, school):
@@ -88,20 +64,16 @@ def _protected_sets(scope, rows):
     return (*scope, sha(jcs(rows))), frozenset(ids), frozenset(versions), frozenset(revisions)
 
 
-def private_versions(c, user):
-    """Build the same embargo for a whole history page in one pass."""
+def private_versions(c, user, *, seal=None):
+    """Reuse the school seal and preserve the stricter V class scope."""
     from .integration_identity import class_allowed
 
+    seal = seal if seal is not None else StudentSeal(c, user["school_id"])
     restricted = not class_allowed(c, user)
-    _, ids, versions, revisions = protected_versions(c, user["school_id"])
 
     def hidden(row):
-        return (
-            (restricted and row["source"] in NEW)
-            or row["question_id"] in ids
-            or (row["question_id"], row["question_version"]) in versions
-            or row["revision_id"] in revisions
-        )
+        return ((restricted and row["source"] in NEW)
+                or seal.blocks(row["question_id"], revision=row["revision_id"], frozen=dict(row)))
 
     return hidden
 
@@ -253,13 +225,13 @@ def native_stem(c, school, qid, stem):
     return stem
 
 
-def eligible_question(repo, school, qid, *, stat=None, protected_ids=None, stamps=None):
+def eligible_question(repo, school, qid, *, stat=None, seal=None, stamps=None):
     """Return a validated frozen unit or None. A broken binding is never native."""
     c = repo.conn
     q = c.execute(
         "select * from questions where school_id=? and id=? and review_status='confirmed'", (school, qid)
     ).fetchone()
-    if not q or (blocked(c, qid, school) if protected_ids is None else qid in protected_ids):
+    if not q or (seal if seal is not None else StudentSeal(c, school)).blocks(qid):
         return None
     try:
         validate("Id", qid)
@@ -386,7 +358,7 @@ def trial(c, user, tid):
     require(t and t["source"] in NEW, "not_found")
     t = dict(t)
     require(
-        not blocked(c, t["question_id"], user["school_id"], t["revision_id"], t["question_version"]),
+        not blocked(c, t["question_id"], user["school_id"], t["revision_id"], t["question_version"], frozen=t),
         "resource_withdrawn",
     )
     q = c.execute(
@@ -547,8 +519,9 @@ def draw(repo, user, p, now):
     }
     ids = [qid for qid in codes if selected.intersection(codes[qid])]
     stats = question_difficulty.statistics(c, ids)
+    seal = StudentSeal(c, school)
     for qid in sorted(ids, key=lambda i: (i in done, i in active, sha(p["request_id"] + "/" + i))):
-        q = eligible_question(repo, school, qid, stat=stats[qid])
+        q = eligible_question(repo, school, qid, stat=stats[qid], seal=seal)
         if q and q["exposure_key"] not in exposed and p["band"] in (None, q["band"]):
             return q
 

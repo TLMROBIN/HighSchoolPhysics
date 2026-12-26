@@ -944,6 +944,11 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
                     left join snapshot_content_bindings binding on binding.snapshot_id=s.id
                     left join question_content_revisions revision on revision.id=binding.revision_id
                     where s.assessment_id=? order by s.position''',(aid,)).fetchall()
+    sealed = set()
+    if not staff:
+        from .question_seal import StudentSeal
+        seal = StudentSeal(c, user['school_id'])
+        sealed = {q['id'] for q in qs if seal.blocks(q['question_id'], snapshot=dict(q))}
     question_groups=[]
     groups_by_key={}
     for question in qs:
@@ -1035,6 +1040,7 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         headings=[];results=[]
         for question_group in question_groups:
             first=question_group[0]
+            sealed_group=any(q['id'] in sealed for q in question_group)
             content=snapshot_content(c,first['id'],user['school_id'])
             number=(content['document'] if content else {}).get('number') or first['original_question_number'] or first['position']
             for q in question_group:
@@ -1061,12 +1067,17 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
                     maximum=evidence['imported_max_score'] if evidence and evidence['imported_score'] is not None else r['max_score']
                     result=('%g%s 分' % (score,(' / %g' % maximum) if maximum is not None else '')) if score is not None else '未导入得分'
                     if r['outcome']=='pending': result+=' · 待确认'
-                headings.append('<th scope="col"><a href="#exam-question-%s" data-exam-question aria-controls="student-exam-group-%s" aria-expanded="false">%s</a></th>' % (q['position'],first['position'],esc(label)))
+                if sealed_group:
+                    headings.append('<th scope="col">%s</th>' % esc(label))
+                else:
+                    headings.append('<th scope="col"><a href="#exam-question-%s" data-exam-question aria-controls="student-exam-group-%s" aria-expanded="false">%s</a></th>' % (q['position'],first['position'],esc(label)))
                 results.append('<td data-outcome="%s">%s</td>' % (esc(state),esc(result)))
-        body.append('<nav class="student-exam-nav" aria-label="本次考试题号与结果"><p>本次考试结果 · 点击题号查看题目、正确答案与解析及首次作答</p><div class="student-exam-nav-scroll"><table><thead><tr><th scope="row">题号</th>%s</tr></thead><tbody><tr><th scope="row">结果</th>%s</tr></tbody></table></div></nav><p class="student-exam-empty" role="status">请选择上方题号查看详情。</p>' % (''.join(headings),''.join(results)))
+        note = '本次考试结果 · 部分题目详情暂不可查看' if sealed else '本次考试结果 · 点击题号查看题目、正确答案与解析及首次作答'
+        body.append('<nav class="student-exam-nav" aria-label="本次考试题号与结果"><p>%s</p><div class="student-exam-nav-scroll"><table><thead><tr><th scope="row">题号</th>%s</tr></thead><tbody><tr><th scope="row">结果</th>%s</tr></tbody></table></div></nav><p class="student-exam-empty" role="status">请选择上方题号查看详情。</p>' % (note,''.join(headings),''.join(results)))
     included={p['student_id'] for p in present}
-    difficulty_stats = statistics(c, [q['question_id'] for q in qs])
-    for group_index, question_group in enumerate(question_groups):
+    visible_groups = [group for group in question_groups if not any(q['id'] in sealed for q in group)]
+    difficulty_stats = statistics(c, [q['question_id'] for group in visible_groups for q in group])
+    for group_index, question_group in enumerate(visible_groups):
         first=question_group[0]
         first_content=snapshot_content(c,first['id'],user['school_id'])
         document=first_content['document'] if first_content else {}
@@ -1129,11 +1140,17 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
 def export_wrong_book(repo,user,aid,student_id=None,class_id=None,base_path=""):
     c=repo.conn;repo.assessment_detail(user['id'],aid)
     rows=c.execute('select w.*,u.display_name,u.class_id from wrong_questions w join users u on u.id=w.student_id where w.is_active=1 and w.assessment_id=? order by u.display_name,w.id',(aid,)).fetchall()
-    if user['role']=='student': student_id=user['id'];class_id=None
+    seal = None
+    if user['role']=='student':
+        from .question_seal import StudentSeal
+        student_id=user['id'];class_id=None
+        seal = StudentSeal(c, user['school_id'])
     rows=[r for r in rows if (not student_id or r['student_id']==student_id) and (not class_id or r['class_id']==class_id)]
     out=['<section class="panel learning"><h1>错题学习单</h1><p>首次作答与复习记录分开保存。请先尝试回想，再参考答案。</p>']
     for w in rows:
         s=snapshot(c,w)
+        if seal and seal.blocks(w['question_id'], snapshot=s):
+            continue
         content = question_fragment(c,s,user,base_path,include_solution=True,whole_group=True,report_source='study_sheet',report_context=w['id'])
         out.append('<article><h2>%s</h2>%s%s%s%s<p>首次作答：%s</p><p>参考答案：%s</p></article>'%(esc(w['display_name']),question_part_context(c,s,user['school_id']),content,fill_question_context(s),tags(s, user),first_answer_label(c,w['response_id'],w['wrong_answer']),esc(reference_answer(loads(s['grading_rule_json'],{})))))
         if user['role']=='student':

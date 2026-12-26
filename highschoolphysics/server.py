@@ -5315,6 +5315,12 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             raise ResourceNotFound("Question asset not found")
         if not AuthService(conn).can_assessment(user, "view", asset["assessment_id"]):
             raise PermissionDenied("You do not have access to this question asset")
+        if user['role'] == 'student':
+            from .question_seal import StudentSeal
+            snapshot = conn.execute('select * from question_version_snapshots where id=?', (snapshot_id,)).fetchone()
+            if StudentSeal(conn, user['school_id']).blocks(snapshot['question_id'], snapshot=dict(snapshot)):
+                from .errors import ResourceNotFound
+                raise ResourceNotFound('Question asset not found')
         payload = document_ingestion._store_for_db(self.db_path).read(asset["storage_key"], asset["sha256"], max_bytes=25 * 1024 * 1024)
         self._send_document_bytes(payload, asset["mime_type"], match.group(1), inline=True)
 

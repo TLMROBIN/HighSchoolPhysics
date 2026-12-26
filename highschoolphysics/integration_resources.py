@@ -166,12 +166,13 @@ def catalogue(repo, school, allowed, ids=None, *, wanted=None, query=None, fallb
     if not codes:
         return
     scope, protected, _, _ = sp.protected_versions(c, school)
+    seal = sp.StudentSeal(c, school)
     ids = [qid for qid in codes if qid not in protected]
     stats = question_difficulty.statistics(c, ids)
     if query:
         ids = _ranked_ids(c, school, ids, codes, stats, query, fallback)
     for qid in ids:
-        q = sp.eligible_question(repo, school, qid, stat=stats[qid], protected_ids=protected, stamps=stamps[qid])
+        q = sp.eligible_question(repo, school, qid, stat=stats[qid], seal=seal, stamps=stamps[qid])
         if q:
             try:
                 yield _project(scope, q, codes[qid], stamps[qid])
@@ -179,19 +180,22 @@ def catalogue(repo, school, allowed, ids=None, *, wanted=None, query=None, fallb
                 continue
 
 
-def search(repo, p, peer):
-    c = repo.conn
+def _read_current(c, read):
     if c.in_transaction:
-        return _search(repo, p, peer)
+        return read()
     # Discard a read snapshot if a concurrent writer could have withdrawn a result.
     for _ in range(3):
         with c:
             c.execute("begin")
             version = c.execute("pragma data_version").fetchone()[0]
-            result = _search(repo, p, peer)
+            result = read()
         if c.execute("pragma data_version").fetchone()[0] == version:
             return result
     raise Error("unavailable")
+
+
+def search(repo, p, peer):
+    return _read_current(repo.conn, lambda: _search(repo, p, peer))
 
 
 def _first_three(cards):
@@ -304,23 +308,37 @@ def scan(repo, school):
 
 
 def feed(repo, p):
+    return _read_current(repo.conn, lambda: _feed_page(repo, p))
+
+
+def _feed_page(repo, p):
+    c = repo.conn
+    school = p["school_id"]
     limit = p.get("limit", 100)
+    changes = [json.loads(row[0]) for row in c.execute(
+        """select change_json from integration_feed where school_id=? and seq>?
+                                  order by seq limit ?""",
+        (school, p["after"], limit + 1),
+    )]
+    ids = list({item["resource_id"] for item in changes[:limit] if item["card"]})
+    current = {item["card"]["question_id"]: item
+               for item in catalogue(repo, school, sp.nodes(c, school), ids)} if ids else {}
     items = []
     more = False
     size = 128
-    for row in repo.conn.execute(
-        """select change_json from integration_feed where school_id=? and seq>?
-                                  order by seq limit ?""",
-        (p["school_id"], p["after"], limit + 1),
-    ):
-        # Older immutable pages may contain a multiline preview. Repair just
-        # the wire copy, retaining the original event, cursor and index text.
-        item = json.loads(row[0])
+    for item in changes:
+        if len(items) >= limit:
+            more = True
+            break
         if item["card"]:
-            card = item["card"]
-            card["preview"] = preview(card["preview"])
+            live = current.get(item["resource_id"])
+            if not live or live["card"]["version"] != item["version"]:
+                item.update(op="delete", card=None, terms=[], index_text="")
+            else:
+                # The event and cursor stay on disk; the response uses only the live projection.
+                item.update(live)
         size += len(jcs(item).encode()) + 1
-        if size > 4 * 1024**2 or len(items) >= limit:
+        if size > 4 * 1024**2:
             more = True
             break
         items.append(item)
@@ -420,7 +438,7 @@ def source(repo, user, ref):
                 if t["question_type"] not in sl.CHOICE:
                     status = "self_wrong" if status == "wrong" else "self_mastered"
                 attempt = dict(answer=t["answer"] or ("" if status == "blank" else None), status=status)
-    require(not sp.blocked(c, qid, school, t["revision_id"], t["question_version"]), "resource_withdrawn")
+    require(not sp.blocked(c, qid, school, t["revision_id"], t["question_version"], frozen=t), "resource_withdrawn")
     require(
         c.execute(
             "select 1 from questions where school_id=? and id=? and review_status='confirmed'", (school, qid)

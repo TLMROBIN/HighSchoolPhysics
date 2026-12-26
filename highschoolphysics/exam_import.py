@@ -208,13 +208,27 @@ def get_asset(repo, actor_id, asset_id):
     row=repo.conn.execute('select * from exam_assets where id=?',(asset_id,)).fetchone()
     if not row or row['school_id'] != user['school_id']:
         raise PermissionDenied('不能查看此图片')
+    if user['role']=='student':
+        from .question_seal import StudentSeal
+        seal = StudentSeal(repo.conn, user['school_id'])
+        if row['question_id'] and seal.blocks(row['question_id']):
+            raise PermissionDenied('不能查看此图片')
     if row['student_id']:
         if user['role']=='student':
             if str(asset_id).startswith('card-'):
                 raise PermissionDenied('整页扫描原件仅供教师复核')
             if row['student_id']!=actor_id:
                 raise PermissionDenied('仅能查看自己的答题图')
-            repo.assessment_detail(actor_id,row['assessment_id'])
+            assessment = repo.assessment_detail(actor_id,row['assessment_id'])
+            if assessment['grading_status'] != 'published':
+                raise PermissionDenied('题目尚未向你发布')
+            for cited in repo.conn.execute('''select s.* from student_responses r
+                    join question_version_snapshots s on s.id=r.snapshot_id
+                    where r.assessment_id=? and r.student_id=? and json_extract(
+                        case when json_valid(r.ocr_payload_json) then r.ocr_payload_json else '{}' end,
+                        '$.media_id')=?''', (row['assessment_id'], actor_id, asset_id)):
+                if seal.blocks(cited['question_id'], snapshot=dict(cited)):
+                    raise PermissionDenied('不能查看此图片')
         else:
             repo.assessment_detail(actor_id,row['assessment_id'])
     elif user['role']=='student' and row['question_id'] not in repo.student_published_question_ids(actor_id):

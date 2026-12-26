@@ -4,6 +4,8 @@ import json
 from urllib.parse import quote
 from .repository import loads
 from .errors import PermissionDenied
+from .learning import LABELS
+from .question_seal import StudentSeal
 from .question_difficulty import statistics, badge
 from .question_reports import button as report_button
 
@@ -42,6 +44,10 @@ def render_exams(repo, user, assessment_id=None):
         if not staff and a['grading_status']!='published': raise PermissionDenied('考试尚未发布')
         body.append('<a href="exams">所有考试</a><h2>%s</h2><p>本系统范围满分 %s 分。按实际纳入的选择题、填空题统计，未纳入的学生不计零分。</p>'%(esc(a['title']),a['full_score']))
         questions=[dict(r) for r in repo.conn.execute('select s.*,q.original_question_number,q.analysis from question_version_snapshots s join questions q on q.id=s.question_id where assessment_id=? order by position',(assessment_id,))]
+        sealed = set()
+        if not staff:
+            seal=StudentSeal(repo.conn,user['school_id'])
+            sealed={q['id'] for q in questions if seal.blocks(q['question_id'], snapshot=q)}
         params=[assessment_id]
         filt=''
         if not staff: filt=' and r.student_id=?';params.append(actor)
@@ -55,14 +61,25 @@ def render_exams(repo, user, assessment_id=None):
             body.append('</tbody></table></details>')
         else:
             body.append('<p>我的得分：<strong>%s / %s</strong> · <a href="app#wrong">去错题本</a></p>' % (sum(r['score'] or 0 for r in responses),a['full_score']))
-        difficulty = statistics(repo.conn, [q['question_id'] for q in questions])
+        difficulty = statistics(repo.conn, [q['question_id'] for q in questions if q['id'] not in sealed])
         for q in questions:
+            if q['id'] in sealed:
+                r = next((r for r in responses if r['snapshot_id'] == q['id']), None)
+                body.append('<article class="exam-question"><h3>第%s题 · %s分</h3>' %
+                            (esc(q['original_question_number'] or q['position']), q['points']))
+                if r:
+                    body.append('<p data-outcome="%s">%s · %s/%s 分</p>' %
+                                (esc(r['outcome']), esc(LABELS.get(r['outcome'], r['outcome'])),
+                                 esc(r['score'] if r['score'] is not None else '—'), esc(r['max_score'])))
+                else:
+                    body.append('<p>缺失记录</p>')
+                body.append('</article>')
+                continue
             rule=loads(q['grading_rule_json'],{})
             tags=loads(q['tag_snapshot_json'],[])
             ans=rule.get('answer','')
             if isinstance(ans,list):ans=' / '.join(str(x) for x in ans)
             rows=[r for r in responses if r['question_id']==q['question_id']]
-            wrong=sum((r['score'] or 0)<r['max_score'] for r in rows)
             body.append('<article class="exam-question" id="exam-question-%s"><h3>第%s题 · %s分</h3><p>%s</p>' % (q['position'],esc(q['original_question_number'] or q['position']),q['points'],esc(q['stem'])))
             body.append(report_button(repo.conn, user, 'assessment', q['question_id'], q['question_version'],
                                       label='作答序号 %s' % q['position'], snapshot=q['id'], assessment=assessment_id))
@@ -71,7 +88,10 @@ def render_exams(repo, user, assessment_id=None):
             for im in repo.conn.execute('select id from exam_assets where question_id=? order by rowid',(q['question_id'],)):
                 body.append(image_html(im['id']))
             body.append('<p>标准答案：%s</p><p>%s</p>'%(esc(ans),esc(q['analysis'])))
-            if staff: body.append('<p>未完全答对：%s / %s 人</p>'%(wrong,len(rows)))
+            if staff:
+                scored=[r for r in rows if r['max_score'] is not None]
+                wrong=sum((r['score'] or 0)<r['max_score'] for r in scored)
+                body.append('<p>未完全答对：%s / %s 人</p>'%(wrong,len(scored)))
             body.append('<details%s><summary>%s</summary><div class="exam-table-scroll"><table><thead><tr><th>学生</th><th>实际作答</th><th>得分</th><th>依据</th></tr></thead><tbody>'%(' open' if not staff else '', '我的作答' if not staff else '查看全班本题作答'))
             for r in rows:
                 media=loads(r['ocr_payload_json'],{}).get('media_id')

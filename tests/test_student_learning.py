@@ -177,6 +177,9 @@ class StudentLearningTests(unittest.TestCase):
         from tests.http_support import LivePhysicsServer, seed_other_class
 
         seed_other_class(self.c)
+        # This shared paper must be released in both classes for the report test.
+        self.c.execute("update assessment_sessions set status='已发布', grading_status='published' where id='assess-week-2'")
+        self.c.commit()
         baseline = [tuple(row) for row in self.c.execute('select * from student_responses')]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'question-reports.sqlite3'

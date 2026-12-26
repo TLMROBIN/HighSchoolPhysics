@@ -214,6 +214,8 @@ class WeakKnowledgeTests(unittest.TestCase):
 
     def test_starmap_self_weak_integration_and_isolation(self):
         seed_other_class(self.c)
+        # Keep the shared question visible in this published-results scenario.
+        self.c.execute("update assessment_sessions set status='已发布',grading_status='published' where id='assess-week-2'")
         self.c.commit()
         before = [tuple(r) for r in self.c.execute('select * from student_responses')]
         self.save([self.tags[0]])

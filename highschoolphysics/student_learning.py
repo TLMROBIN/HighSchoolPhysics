@@ -100,7 +100,7 @@ def owned_trial(c, user, tid):
             return trial(c,user,tid)
         except Error:
             raise ResourceNotFound("试做记录不存在") from None
-    if blocked(c,row["question_id"],user["school_id"],row["revision_id"],row["question_version"]):
+    if blocked(c,row["question_id"],user["school_id"],row["revision_id"],row["question_version"],frozen=dict(row)):
         raise ResourceNotFound("试做记录不存在")
     return dict(row)
 
@@ -616,7 +616,7 @@ def personal_progress(c, w, *, redo_rows=None, is_mastered=False, is_deleted=Fal
     )
 
 
-def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, include_deleted=False):
+def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, include_deleted=False, include_sealed=False):
     c=repo.conn
     rows=c.execute('''select w.*,
             s.id as _snap_id, s.assessment_id as _snap_assessment_id, s.question_id as _snap_question_id,
@@ -641,6 +641,8 @@ def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, inclu
     policy = learning.student_policy(c, user['id'])
     unique={}
     exam_items=[]
+    from .question_seal import StudentSeal
+    seal = StudentSeal(c, user['school_id'])
     for row in rows:
         raw=dict(row)
         s={
@@ -657,6 +659,10 @@ def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, inclu
             'ontology_version_id': raw.pop('_snap_ontology_version_id'),
             'tag_snapshot_json': raw.pop('_snap_tag_snapshot_json'),
         }
+        if seal.blocks(s['question_id'], snapshot=s):
+            if not include_sealed:
+                continue
+            raw['sealed'] = True
         s['question_type']=loads(s['grading_rule_json'],{}).get('type','fill')
         is_del = raw['id'] in deleted
         is_mast = raw['id'] in mastered
@@ -679,11 +685,20 @@ def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, inclu
     if personal_rows:
         for redo in c.execute('select * from student_personal_redos where student_id=? order by submitted_at,id',(user['id'],)):
             personal_redos[redo['wrong_id']].append(redo)
-    from .self_practice import private_versions
-    hidden=private_versions(c,user) if personal_rows else None
+    from .self_practice import NEW, private_versions
+    hidden=private_versions(c,user,seal=seal) if personal_rows else None
     for r in personal_rows:
-        if hidden(r):continue
+        sealed = hidden(r)
+        if sealed:
+            if not include_sealed or not seal.blocks(r['question_id'], revision=r['revision_id'], frozen=dict(r)):
+                continue
+            if r['source'] in NEW:
+                from .integration_identity import class_allowed
+                if not class_allowed(c, user):
+                    continue
         w=dict(r);w['id']=r[0];w['trial_id']=r[1]
+        if sealed:
+            w['sealed'] = True
         is_del = w['id'] in deleted
         is_mast = w['id'] in mastered
         if is_del and not include_deleted:
@@ -727,7 +742,7 @@ def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, inclu
     return list(unique.values())
 
 
-def group_wrongs(repo, user, *, include_difficulty=True, include_mastered=False, include_deleted=False):
+def group_wrongs(repo, user, *, include_difficulty=True, include_mastered=False, include_deleted=False, include_sealed=False):
     """Merge display/review by the frozen parent revision, never by a paper number."""
     wrong_list = wrongs(
         repo,
@@ -735,6 +750,7 @@ def group_wrongs(repo, user, *, include_difficulty=True, include_mastered=False,
         include_difficulty=include_difficulty,
         include_mastered=include_mastered,
         include_deleted=include_deleted,
+        include_sealed=include_sealed,
     )
     snapshot_ids = [w['snapshot']['id'] for w in wrong_list if not w['personal']]
     contents = snapshot_contents_bulk(repo.conn, snapshot_ids, user['school_id'])
@@ -751,6 +767,8 @@ def group_wrongs(repo, user, *, include_difficulty=True, include_mastered=False,
         labels={part['key']:part.get('label',part['key']) for part in document.get('children',[])}
         w['part_label']=labels.get(child,'本题')
         g['members'].append(w)
+        if w.get('sealed'):
+            g['sealed'] = True
     from .daily import group_category
     for g in groups.values():
         order={part['key']:i for i,part in enumerate(g['document'].get('children',[]))}
@@ -1177,7 +1195,8 @@ def _original_page(c, user, params, base_path):
             join assessment_participants p on p.assessment_id=a.id and p.student_id=r.student_id
             where r.id=? and r.student_id=? and r.school_id=? and p.status='present' and a.grading_status='published'""",
             (key, uid, school)).fetchone()
-        if not snapshot:
+        from .question_seal import StudentSeal
+        if not snapshot or StudentSeal(c, school).blocks(snapshot['question_id'], snapshot=dict(snapshot)):
             raise ResourceNotFound('原题不存在或尚未发布')
         title = '%s · 作答序号 %s' % (snapshot['title'], snapshot['position'])
         body = question_part_context(c, snapshot, school) + question_fragment(c, snapshot, user, base_path, whole_group=True)
@@ -1226,20 +1245,24 @@ def history(repo,user):
     for r in rows:out.append('<li><a href="exams?id=%s">%s</a><time>%s</time></li>'%(quote(r['id']),esc(r['title']),esc(r['created_at'][:10])))
     if not rows:out.append('<li>暂无已发布的考试记录。</li>')
     out.append('</ul><h3>最近练习结果</h3><p>考试首次作答与后续练习分别保存；自评结果会明确标注。</p><ul class="student-history-list">')
-    attempts=[dict(r) for r in c.execute('''select a.id,a.submitted_at,a.answer,a.outcome,a.self_reported,s.stem
+    attempts=[dict(r) for r in c.execute('''select a.id,a.submitted_at,a.answer,a.outcome,a.self_reported,s.stem,s.question_id,
+              s.options_json,s.id snapshot_id
        from redo_attempts a join wrong_questions w on w.id=a.wrong_question_id join student_responses r on r.id=w.response_id
        join question_version_snapshots s on s.id=r.snapshot_id and s.assessment_id=r.assessment_id
        join assessment_sessions e on e.id=s.assessment_id and e.school_id=a.school_id
        join assessment_participants p on p.assessment_id=e.id and p.student_id=a.student_id
        where a.student_id=? and w.student_id=a.student_id and r.student_id=a.student_id
        and e.grading_status='published' and p.status='present' and e.school_id=? ''',(uid,user['school_id']))]
-    for a in attempts:a['url']='app?original=redo&id='+quote(a['id'])+'&back=history';a['source']='重做'
+    from .question_seal import StudentSeal
     from .self_practice import private_versions
-    hidden=private_versions(c,user)
+    seal = StudentSeal(c, user['school_id'])
+    attempts = [a for a in attempts if not seal.blocks(a['question_id'], snapshot=dict(a, id=a['snapshot_id']))]
+    for a in attempts:a['url']='app?original=redo&id='+quote(a['id'])+'&back=history';a['source']='重做'
+    hidden=private_versions(c,user,seal=seal)
     for r in c.execute('select * from student_bank_trials where student_id=? and school_id=? and outcome is not null',(uid,user['school_id'])):
         if hidden(r):continue
         a=dict(r);a.update(stem=loads(a['document_json'],{})['stem_md'],self_reported=a['question_type'] not in CHOICE,url=('app?trial='+quote(a['id']) if a['source'] in ('self','studyagent','edusimu') else 'app?original=trial&id='+quote(a['id'])+'&back=history'),source='题库试做');attempts.append(a)
-    for r in c.execute('''select r.*,t.document_json,t.question_id,t.question_version,t.revision_id,t.source from student_personal_redos r join student_personal_wrongs w on w.id=r.wrong_id
+    for r in c.execute('''select r.*,t.document_json,t.question_id,t.question_version,t.revision_id,t.child_key,t.source from student_personal_redos r join student_personal_wrongs w on w.id=r.wrong_id
                          join student_bank_trials t on t.id=w.trial_id where r.student_id=? and w.student_id=r.student_id and t.student_id=r.student_id and t.school_id=?''',(uid,user['school_id'])):
         if hidden(r):continue
         a=dict(r);a.update(stem=loads(a['document_json'],{})['stem_md'],url='app?original=personal&id='+quote(a['id'])+'&back=history',source='重做');attempts.append(a)
@@ -1311,8 +1334,8 @@ def bank_page_data(repo, user, params, base_path=''):
             'has_next': False,
         }
 
-    from .self_practice import PROTECTED
-    where = ['q.school_id=?','not '+PROTECTED]
+    from .question_seal import StudentSeal
+    where = ['q.school_id=?']
     args = [school_id]
     kind_filter = value('type')
     if kind_filter:
@@ -1347,6 +1370,8 @@ def bank_page_data(repo, user, params, base_path=''):
             if needle in (r['stem'] or '').lower() or needle in (r['original_question_number'] or '').lower()
         ]
 
+    seal = StudentSeal(c, school_id)
+    rows = [row for row in rows if not seal.blocks(row['id'], listing=row)]
     level = value('level')
     stats = None
     if level:
@@ -1436,7 +1461,7 @@ def bank_page_data(repo, user, params, base_path=''):
             label = '小问 ' + labels.get(r['child_key'], r['child_key']) if binding and r['child_key'] else '本题'
             from .integration_identity import practice_enabled
             from .self_practice import eligible_question
-            eligible=eligible_question(repo,school_id,mid,stat=stats[mid])
+            eligible=eligible_question(repo,school_id,mid,stat=stats[mid],seal=seal)
             direct=eligible and practice_enabled(c,user)
             parts.append(
                 badge(stats[mid], label)
@@ -1700,9 +1725,10 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
         _, levels = preferences(c, uid)
         all_wrongs = group_wrongs(
             repo, user, include_difficulty=bool(levels or value('level')),
-            include_mastered=True, include_deleted=True,
+            include_mastered=True, include_deleted=True, include_sealed=True,
         )
-    due_all = due_groups(c, uid, all_wrongs, apply_preferences=False)
+    usable = [g for g in all_wrongs if not g.get('sealed')]
+    due_all = due_groups(c, uid, usable, apply_preferences=False)
     if due_count is None:
         due_count = len(due_all)
 
@@ -1720,8 +1746,10 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
     deleted_groups = [g for g in all_wrongs if g.get('is_deleted')]
     deleted_total = len(deleted_groups)
 
-    cause_states = states_for_groups(c, user, all_wrongs) if cause_filter else None
+    cause_states = states_for_groups(c, user, usable) if cause_filter else None
     def _matches_group(g):
+        if g.get('sealed'):
+            return not any(value(field) for field in WRONG_FILTER_FIELDS)
         if not any(match(w, params, tag_sets) for w in g['members']):
             return False
         if cause_filter and not cause_matches(c, user, g, cause_filter, states=cause_states):
@@ -1805,14 +1833,20 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
     )
 
     if visible:
-        diff_stats = _visible_difficulty_stats(c, visible)
+        available = [g for g in visible if not g.get('sealed')]
+        diff_stats = _visible_difficulty_stats(c, available)
         if cause_states is None:
-            cause_states = states_for_groups(c, user, visible)
+            cause_states = states_for_groups(c, user, available)
         extra = _wrong_query_url(params, page, page_size, view).split('module=wrong', 1)[1]
         for idx, g in enumerate(visible, start):
             w = g['anchor']
             title = ('第 %s 题' % g['number']) if g['number'] else ('错题 %s' % idx)
             badge_cls, badge_text = _wrong_card_status_badge(g)
+            if g.get('sealed'):
+                parts.append('<article class="student-wrong" data-wrong-sealed><div class="student-wrong-head">'
+                             '<h3>%s</h3><span class="wrong-status-badge %s">%s</span></div>'
+                             '<p>题目暂不可查看或重做。</p></article>' % (esc(title), esc(badge_cls), esc(badge_text)))
+                continue
             wrong_tags = tag_links([t for m in g['members'] for t in m.get('tag_list', [])])
             wrong_id = hidden('wrong_id', g['id'])
             if g.get('is_deleted'):
@@ -1870,7 +1904,7 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
         nav.append('<span class="student-pagination-info">第 %s / %s 页</span></nav>' % (page, total_pages))
         parts.append(''.join(nav))
 
-    _, today_badge_html = _today_badge_info(c, user, all_wrongs, due_all)
+    _, today_badge_html = _today_badge_info(c, user, usable, due_all)
     return {
         'html': ''.join(parts),
         'total': total,
@@ -1909,13 +1943,15 @@ def page(repo,user,params,base_path=''):
     eff_value = lambda k: (effective_params.get(k) or [''])[0]
     types,levels=preferences(c,uid)
     # The queue only uses live difficulty when a student filters by level.
-    all_wrongs = group_wrongs(
+    wrong_book = group_wrongs(
         repo,
         user,
         include_difficulty=bool(levels or (module == 'wrong' and eff_value('level'))),
         include_mastered=True,
         include_deleted=True,
+        include_sealed=module == 'wrong' and not any(value(k) for k in ('practice','review','trial')),
     )
+    all_wrongs = [g for g in wrong_book if not g.get('sealed')]
     due_all=due_groups(c,uid,all_wrongs,apply_preferences=False)
     due=due_groups(c,uid,all_wrongs,apply_preferences=True)
     wid=value('practice')
@@ -1982,7 +2018,7 @@ def page(repo,user,params,base_path=''):
         from .daily import render as daily_render
         out.append(daily_render(repo,user,all_wrongs,due_all,params))
     elif module=='wrong':
-        wrong_data = wrong_book_page_data(repo, user, effective_params, base_path, all_wrongs=all_wrongs, due_count=len(due_all), catalog_items=wk_catalog)
+        wrong_data = wrong_book_page_data(repo, user, effective_params, base_path, all_wrongs=wrong_book, due_count=len(due_all), catalog_items=wk_catalog)
         results_html = '<div class="student-wrong-results" data-wrong-results data-page="%s" data-page-size="%s" data-total-pages="%s" data-view="%s">%s</div>' % (
             wrong_data['page'], wrong_data['page_size'], wrong_data['total_pages'], esc(wrong_data['view']), wrong_data['html']
         )

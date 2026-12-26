@@ -13,6 +13,9 @@ class ExamStatisticsTests(unittest.TestCase):
 
     def make_exam(self):
         seed_other_class(self.c)
+        # The shared question also appears in the setup assessment and two other demos.
+        self.c.execute("""UPDATE assessment_sessions SET status='已发布',grading_status='published'
+            WHERE id IN ('assess-week-1','assess-week-2',?)""",(self.a,))
         self.c.commit()
         self.repo.confirm_question_tags(self.admin['id'], 'q-newton-1',
             knowledge_node_ids=['kn-pep2019-r1-c04-s03'], ability_tag_ids=[], literacy_tag_ids=[])
@@ -81,7 +84,7 @@ class ExamStatisticsTests(unittest.TestCase):
 
     def test_student_filter_cannot_reveal_classmates(self):
         aid = self.make_exam()
-        self.c.execute("update assessment_sessions set grading_status='published' where id=?", (aid,))
+        self.c.execute("update assessment_sessions set status='已发布',grading_status='published' where id=?", (aid,))
         self.c.commit()
         html = learning_views.exams(self.repo, self.student, aid, class_ids=['class-physics-2'])
         self.assertNotIn('赵同学', html)
@@ -90,7 +93,7 @@ class ExamStatisticsTests(unittest.TestCase):
 
     def test_student_results_default_to_table_with_collapsed_questions(self):
         aid = self.make_exam()
-        self.c.execute("update assessment_sessions set grading_status='published' where id=?", (aid,))
+        self.c.execute("update assessment_sessions set status='已发布',grading_status='published' where id=?", (aid,))
         self.c.commit()
         html = learning_views.exams(self.repo, self.student, aid)
         nav = html.split('<nav class="student-exam-nav"', 1)[1].split('</nav>', 1)[0]
@@ -106,7 +109,7 @@ class ExamStatisticsTests(unittest.TestCase):
         aid = self.make_exam()
         with self.assertRaises(PermissionDenied):
             learning_views.exams(self.repo, self.student, aid)
-        self.c.execute("update assessment_sessions set grading_status='published' where id=?", (aid,))
+        self.c.execute("update assessment_sessions set status='已发布',grading_status='published' where id=?", (aid,))
         html = learning_views.exams(self.repo, self.student, aid)
         self.assertIn('<details open><summary>本小问标准答案与解析</summary>', html)
         self.assertIn('标准答案：B', html)
@@ -115,7 +118,7 @@ class ExamStatisticsTests(unittest.TestCase):
 
     def test_student_results_distinguish_imported_score_pending_and_missing(self):
         aid = self.make_exam()
-        self.c.execute("update assessment_sessions set grading_status='published' where id=?", (aid,))
+        self.c.execute("update assessment_sessions set status='已发布',grading_status='published' where id=?", (aid,))
         self.c.execute('update question_version_snapshots set grading_rule_json=? where assessment_id=?', (json.dumps({'type':'fill'}), aid))
         response = self.c.execute("select id from student_responses where assessment_id=? and student_id=?", (aid, self.student['id'])).fetchone()[0]
         self.c.execute("insert into response_evidence(id,response_id,extraction_method,created_at,imported_score,imported_max_score) values('score-nav',?,'manual','2026-10-07',1.5,4)", (response,))

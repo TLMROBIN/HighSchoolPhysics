@@ -22,6 +22,8 @@ class TeacherProgressTests(unittest.TestCase):
         learning.migrate(self.c)
         self.c.execute("update student_responses set created_at='2026-01-01T00:00:00+00:00',effective_from='2026-01-01T00:00:00+00:00'")
         seed_other_class(self.c)
+        # This test exercises review statistics with already published shared questions.
+        self.c.execute("update assessment_sessions set status='已发布',grading_status='published' where id='assess-week-2'")
         self.c.commit()
 
     def tearDown(self):

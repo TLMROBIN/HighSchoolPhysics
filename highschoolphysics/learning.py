@@ -5,7 +5,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from .errors import InvalidRequest, PermissionDenied, StateConflict
+from .errors import InvalidRequest, PermissionDenied, ResourceNotFound, StateConflict
 from .repository import loads, dumps
 from .question_content import render_snapshot_content, render_snapshot_solution, snapshot_content
 
@@ -543,6 +543,9 @@ def submit(repo, actor, payload, _transaction=True, base_path=''):
     try:
         policy = student_policy(c, actor)
         question_snapshot = snapshot(c, wrong)
+        from .question_seal import StudentSeal
+        if StudentSeal(c, wrong['school_id']).blocks(wrong['question_id'], snapshot=question_snapshot):
+            raise ResourceNotFound('原题不存在或尚未发布')
         old=c.execute('select * from redo_attempts where student_id=? and request_key=?',(actor,key)).fetchone()
         if old:
             if old['answer']!=answer or old['wrong_question_id']!=wrong['id'] or (payload.get('self_outcome') and old['outcome']!=payload['self_outcome']): raise StateConflict('重复请求内容不一致')
@@ -720,12 +723,12 @@ def api(repo,user,action,p,base_path=""):
     if action=='solution':
         w=repo._require_wrong_question_student(actor,p['wrong_id'])
         if c.execute('select grading_status from assessment_sessions where id=?',(w['assessment_id'],)).fetchone()[0]!='published': raise PermissionDenied('尚未发布')
+        s = snapshot(c, w)
+        school_id = w['school_id']
+        from .question_seal import StudentSeal
+        if StudentSeal(c, school_id).blocks(w['question_id'], snapshot=s):
+            raise ResourceNotFound('原题不存在或尚未发布')
         c.execute('insert into learning_views values(?,?,?) on conflict(student_id,question_id) do update set viewed_at=excluded.viewed_at',(actor,w['question_id'],now()));c.commit()
-        s=snapshot(c,w)
-        school_id = user.get("school_id") if hasattr(user, "get") else None
-        if not school_id:
-            owner = c.execute("select school_id from users where id=?", (actor,)).fetchone()
-            school_id = owner["school_id"] if owner else ""
         return snapshot_solution_payload(repo, w, s, school_id, base_path)
     if user['role'] not in ('admin','teacher'): raise PermissionDenied('需要教师身份')
     if action=='settings':
