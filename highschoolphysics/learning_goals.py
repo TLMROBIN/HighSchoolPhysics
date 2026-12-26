@@ -63,10 +63,10 @@ def install(c):
                   "values('shared_learning_goals',22)")
 
 
-def session_mapping(c, card, content):
+def session_mapping(c, card, content, *, snapshot=None):
     """Pin only mappings for this exact branch content, including review status."""
     from .learning_graph import latest
-    release, graph = latest(c, card['school_id'])
+    release, graph = snapshot if snapshot is not None else latest(c, card['school_id'])
     entry = graph.get('adaptive_bindings', {}).get(card['id'])
     if not entry or entry['content_hash'] != content_hash(content):
         return [], release['id'] if release else None
@@ -96,7 +96,8 @@ def save_binding(c, user, graph, p):
                      (p.get('card_id'), user['school_id'])).fetchone()
     if not card:
         raise InvalidRequest('诊断题目不存在或不属于本校')
-    content = content_for(c, card)
+    from .learning_graph import _effective
+    content = content_for(c, card, reviewed=_effective(card, None, graph)[0])
     index = p.get('action_index')
     phase = p.get('phase', 'check')
     if phase not in ('check', 'verify'):

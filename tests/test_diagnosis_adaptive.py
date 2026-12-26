@@ -37,6 +37,18 @@ class AdaptiveTests(unittest.TestCase):
         s=self.start();s=self.event(s,'probe',answer=0);s=self.event(s,'probe',answer=1)
         return self.event(s,'locate',reason='not_recalled')
 
+    def test_existing_protocol_uses_frozen_card_without_reading_graph(self):
+        from highschoolphysics import learning_graph_storage as storage
+
+        with patch.object(storage, 'diagnostic_view', wraps=storage.diagnostic_view) as read:
+            session = self.start()
+            read.assert_called_once()
+        with patch.object(storage, 'diagnostic_view', side_effect=AssertionError('unexpected graph access')):
+            self.assertEqual(session['session_id'], self.api('state')['state']['session_id'])
+            self.assertEqual(1, self.event(session, 'probe', answer=0)['cursor'])
+            self.assertEqual(1, self.event(session, 'probe', answer=0)['cursor'])
+        self.assertEqual(1, self.c.execute('select count(*) from diagnostic_events').fetchone()[0])
+
     def test_student_report_records_frozen_diagnostic_prompt_without_recording_an_answer(self):
         from html import unescape
         import re
@@ -157,12 +169,18 @@ class AdaptiveTests(unittest.TestCase):
 
     def test_teacher_correction_takes_priority_over_bundled_supplement(self):
         from tests.test_diagnosis import card
-        changed=dict(card(),title='教师修订的检查')
-        with patch('highschoolphysics.learning_graph.effective',return_value=(changed,[],'reviewed-release')):
-            self.assertEqual(2,self.api('state')['protocol_version'])
-        changed['adaptive']=sample()
-        with patch('highschoolphysics.learning_graph.effective',return_value=(changed,[],'reviewed-release')):
-            self.assertEqual(3,self.api('state')['protocol_version'])
+        from highschoolphysics import learning_graph as graph
+
+        changed = dict(card(), title='教师修订的检查')
+        release, data = graph.latest(self.c, self.user['school_id'])
+        data['cards'][self.card_id] = dict(card=changed, mappings=[])
+        graph.publish(self.c, self.user['school_id'], data, expected=release)
+        self.assertEqual(2, self.api('state')['protocol_version'])
+        changed['adaptive'] = sample()
+        release, data = graph.latest(self.c, self.user['school_id'])
+        data['cards'][self.card_id]['card'] = changed
+        graph.publish(self.c, self.user['school_id'], data, expected=release)
+        self.assertEqual(3, self.api('state')['protocol_version'])
 
     def test_step_immediate_feedback_optional_reveal_and_full_review(self):
         # Step 1 passed: immediate feedback shows passed=True and explanation without setting assisted.

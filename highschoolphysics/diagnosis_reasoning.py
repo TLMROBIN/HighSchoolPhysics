@@ -131,9 +131,9 @@ def state(c,s):
         out['feedback']=dict(passed=passed,assisted=bool(hints),explanation=st['explanation'] if passed is True and not need_recall else '',message='这一步目前还没定位清楚。' if passed is None else '这一步已通过。' if passed else '这一步未通过。先辨清卡点，再选择是否需要提醒。')
     return out
 
-def api(repo,user,action,p,g,w,data,card,s):
+def api(repo,user,action,p,g,w,data,card,s,*,effective):
     from .diagnosis import fingerprint
-    from .learning_graph import effective,session_card
+    from .learning_graph import session_card
     c=repo.conn;fp=fingerprint(data)
     if action=='diagnosis-state':return {'available':True,'state':state(c,s) if s else None,'protocol_version':PROTOCOL,'reports':REPORTS}
     if action=='diagnosis-start':
@@ -141,7 +141,7 @@ def api(repo,user,action,p,g,w,data,card,s):
         mode=p.get('mode');report=p.get('self_report','unsure')
         if mode not in ('quick','deep') or report not in REPORTS:raise InvalidRequest('请选择诊断方式与最初的情况')
         if p.get('note'):raise InvalidRequest('诊断只需点选，不接收手写说明')
-        content,maps,rid=effective(c,card);maps=[m for m in maps if m.get('status')!='draft'];indices=list(range(len(content['steps'])))
+        content,maps,rid=effective;maps=[m for m in maps if m.get('status')!='draft'];indices=list(range(len(content['steps'])))
         if mode=='quick':
             start=next((i for i,t in enumerate(content['steps']) if t['stage']==REPORT_STAGE[report]),0);indices=indices[start:start+2] or [start]
         c.execute('insert or ignore into diagnostic_sessions(id,school_id,student_id,wrong_id,question_id,fingerprint,card_id,mode,self_report,steps_json,created_at,updated_at,effective_card_json,graph_mapping_json,graph_release_id,protocol_version) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',('ds-'+uuid.uuid4().hex,user['school_id'],user['id'],g['id'],w['question_id'],fp,card['id'],mode,report,dumps(indices),now(),now(),dumps(content),dumps(maps),rid,PROTOCOL));c.commit()

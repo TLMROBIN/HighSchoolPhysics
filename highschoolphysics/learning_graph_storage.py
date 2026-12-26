@@ -5,6 +5,8 @@ import logging
 import os
 import struct
 import zlib
+from copy import deepcopy
+from threading import Lock
 from contextlib import contextmanager
 
 TABLE = 'learning_graph_releases'
@@ -330,11 +332,11 @@ def _check_watermark(c, school, latest):
            'Graph head is ahead of publication history')
 
 
-def _head(c, row):
+def _head(c, row, chain_hash=None):
     head = c.execute("""select rowid,typeof(raw_bytes),length(raw_bytes),
                         case when length(chain_sha256)=32 then chain_sha256 end from learning_graph_heads
                         where school_id=? and version=?""", (row['school_id'], row['version'])).fetchone()
-    if head and head[1] == 'blob' and head[2] == row['raw_size'] and head[3] == _chain_hash(c, row):
+    if head and head[1] == 'blob' and head[2] == row['raw_size'] and head[3] == (chain_hash if chain_hash is not None else _chain_hash(c, row)):
         raw = b''.join(_chunks(c, 'learning_graph_heads', 'raw_bytes', head[0], head[2]))
         if hashlib.sha256(raw).digest() == row['digest']:
             return raw
@@ -342,21 +344,64 @@ def _head(c, row):
     return None
 
 
+def _read_bytes(c, school, release_id=None):
+    version = schema_version(c)
+    query = _metadata(version) + 'where school_id=? '
+    if release_id is None:
+        row = c.execute(query + 'order by version desc limit 1', (school,)).fetchone()
+        if version == 20:
+            _check_watermark(c, school, row)
+    else:
+        row = c.execute(query + 'and id=?', (school, release_id)).fetchone()
+    if row is None:
+        return None, None
+    _validate(row, version)
+    raw = _head(c, row) if version == 20 and release_id is None else None
+    return row, raw if raw is not None else _rebuild(c, row)
+
+
 def read(c, school, release_id=None):
     with _snapshot(c):
-        version = schema_version(c)
-        query = _metadata(version) + 'where school_id=? '
-        if release_id is None:
-            row = c.execute(query + 'order by version desc limit 1', (school,)).fetchone()
-            if version == 20:
-                _check_watermark(c, school, row)
-        else:
-            row = c.execute(query + 'and id=?', (school, release_id)).fetchone()
+        row, raw = _read_bytes(c, school, release_id)
+        return _logical(row, raw) if row is not None else (None, {'nodes': [], 'edges': [], 'cards': {}})
+
+
+_diagnosis_lock = Lock()
+_diagnosis_cache = None
+
+
+def diagnostic_view(c, school, card_id):
+    """Reuse only parsed data. Every fresh diagnosis still verifies the authoritative bytes."""
+    global _diagnosis_cache
+    # Serialize preparation so a classroom wave cannot retain one large buffer per caller.
+    with _diagnosis_lock:
+        path = c.execute('pragma database_list').fetchone()[2]
+        identity = None
+        if path:
+            try:
+                file = os.stat(path)
+                identity = (path, file.st_dev, file.st_ino)
+            except OSError:
+                pass
+        with _snapshot(c):
+            row, raw = _read_bytes(c, school)
         if row is None:
-            return None, {'nodes': [], 'edges': [], 'cards': {}}
-        _validate(row, version)
-        raw = _head(c, row) if version == 20 and release_id is None else None
-        return _logical(row, raw if raw is not None else _rebuild(c, row))
+            return None, {'cards': {}}
+        key = None
+        if identity and len(raw) <= 16 << 20:
+            key = (identity, school, row['id'], row['version'], row['digest'] or hashlib.sha256(raw).digest())
+        if key is not None and _diagnosis_cache and _diagnosis_cache[0] == key:
+            graph = _diagnosis_cache[1]
+        else:
+            graph = _logical(row, raw)[1]
+            graph = {'cards': graph['cards'], 'adaptive_bindings': graph.get('adaptive_bindings', {}),
+                     'shared_goals': graph.get('shared_goals', {})}
+            if key is not None:
+                _diagnosis_cache = key, graph
+        card = {'cards': {card_id: graph.get('cards', {}).get(card_id)},
+                'adaptive_bindings': {card_id: graph.get('adaptive_bindings', {}).get(card_id)},
+                'shared_goals': graph.get('shared_goals', {})}
+        return {'id': row['id']}, deepcopy(card)
 
 
 def get_release(c, school, release_id):
@@ -384,20 +429,24 @@ def iter_releases(c, school=None):
 
 
 def insert_graph(c, graph, **metadata):
+    write_prepared(c, prepare_graph(c, graph, **metadata))
+
+
+def prepare_graph(c, graph, **metadata):
     """Only live publications start as objects. Imports keep their exact JSON."""
     _check(isinstance(graph, dict))
     try:
         text = json.dumps(graph, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
     except (ValueError, TypeError, RecursionError) as exc:
         raise GraphStorageError('Invalid graph JSON') from exc
-    _insert(c, dict(metadata, graph_json=text), None, None, generated=True)
+    return _prepare(c, dict(metadata, graph_json=text), None, None, generated=True)
 
 
 def insert_release(c, row, *, rowid=None, policy=None):
-    _insert(c, row, rowid, policy, generated=False)
+    write_prepared(c, _prepare(c, row, rowid, policy, generated=False))
 
 
-def _insert(c, row, rowid, policy, *, generated):
+def _prepare(c, row, rowid, policy, *, generated):
     version = schema_version(c)
     values = {k: row[k] for k in COLUMNS}
     text = values['graph_json']
@@ -417,6 +466,7 @@ def _insert(c, row, rowid, policy, *, generated):
             if len(payload) < len(raw):
                 _check(len(payload) <= MAX_PAYLOAD and _inflate([payload], len(raw)) == raw)
                 values.update(codec='zlib-v1', payload=payload, graph_json=None)
+    guard = None
     if version == 20:
         values.update(base_version=None, depth=0)
         previous = c.execute(_metadata(version) + 'where school_id=? order by version desc limit 1',
@@ -425,7 +475,10 @@ def _insert(c, row, rowid, policy, *, generated):
         if previous:
             _validate(previous, version)
             _check(previous['version'] < row['version'], 'Graph versions must be appended')
-            base = _rebuild(c, previous)
+            guard = _chain_hash(c, previous)
+            base = _head(c, previous, guard)
+            if base is None:
+                base = _rebuild(c, previous)
             same_policy = c.execute('select 1 from learning_graph_heads where school_id=? and version=? '
                                     'and write_policy=?', (row['school_id'], previous['version'], policy)).fetchone()
             if (same_policy and policy in ('b4', 'b8') and previous['version'] + 1 == row['version']
@@ -436,18 +489,33 @@ def _insert(c, row, rowid, policy, *, generated):
                     _check(apply_patch(base, _inflate([delta], MAX_PATCH)) == raw)
                     values.update(codec='delta-v1', payload=delta,
                                   base_version=previous['version'], depth=previous['depth'] + 1)
+    return version, values, raw, policy, guard
+
+
+def write_prepared(c, prepared, *, check_base=False):
+    version, values, raw, policy, guard = prepared
+    if check_base:
+        _check(schema_version(c) == version, 'Graph storage format changed')
+        if version == 20:
+            row = c.execute(_metadata(20) + 'where school_id=? order by version desc limit 1',
+                            (values['school_id'],)).fetchone()
+            _check_watermark(c, values['school_id'], row)
+            if row is not None:
+                _validate(row, version)
+            _check((_chain_hash(c, row) if row is not None else None) == guard,
+                   'Graph publication bytes changed while preparing write')
     names = ','.join(values)
     slots = ','.join('?' for _ in values)
     c.execute(f'insert into learning_graph_releases ({names}) values ({slots})', tuple(values.values()))
 
     if version == 20:
         inserted = c.execute(_metadata(20) + 'where school_id=? and version=?',
-                             (row['school_id'], row['version'])).fetchone()
+                             (values['school_id'], values['version'])).fetchone()
         c.execute("""insert into learning_graph_heads(school_id,version,write_policy,chain_sha256,raw_bytes)
             values(?,?,?,?,?)
             on conflict(school_id) do update set version=excluded.version,
                 write_policy=excluded.write_policy,chain_sha256=excluded.chain_sha256,raw_bytes=excluded.raw_bytes""",
-            (row['school_id'], row['version'], policy, _chain_hash(c, inserted), raw))
+            (values['school_id'], values['version'], policy, _chain_hash(c, inserted), raw))
 
 
 def verify(c):

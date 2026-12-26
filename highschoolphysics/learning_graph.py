@@ -38,17 +38,38 @@ def latest(c,school):
     return storage.read(c, school)
 
 
+class PublicationAdvanced(StateConflict):
+    """The graph advanced before the prepared transaction acquired the writer lock."""
+
+
+def _check_expected(c, school, expected):
+    row = c.execute('select id, version from learning_graph_releases where school_id=? '
+                    'order by version desc limit 1', (school,)).fetchone()
+    if (row is None) != (expected is None) or (row and (
+            expected['school_id'] != school or (expected['id'], expected['version']) != tuple(row))):
+        raise PublicationAdvanced('图谱版本已变化，请刷新后继续')
+
+
 def publish(c, school, graph, author=None, source='system-curated', *, expected):
     with storage.write_transaction(c):
-        row = c.execute('select id, version from learning_graph_releases where school_id=? '
-                        'order by version desc limit 1', (school,)).fetchone()
-        if (row is None) != (expected is None) or (row and (
-                expected['school_id'] != school or (expected['id'], expected['version']) != tuple(row))):
-            raise StateConflict('图谱版本已变化，请刷新后继续')
+        _check_expected(c, school, expected)
         rid = 'gr-' + uuid.uuid4().hex
-        storage.insert_graph(c, graph, id=rid, school_id=school, version=row['version'] + 1 if row else 1,
+        storage.insert_graph(c, graph, id=rid, school_id=school, version=expected['version'] + 1 if expected else 1,
                              author_id=author, source=source, created_at=now())
         return rid
+
+
+def prepare_publication(c, school, graph, author=None, source='system-curated', *, expected):
+    rid = 'gr-' + uuid.uuid4().hex
+    version = expected['version'] + 1 if expected else 1
+    plan = storage.prepare_graph(c, graph, id=rid, school_id=school, version=version,
+                                 author_id=author, source=source, created_at=now())
+    return rid, version, plan
+
+
+def commit_publication(c, school, expected, prepared):
+    _check_expected(c, school, expected)
+    storage.write_prepared(c, prepared[2], check_base=True)
 
 
 def edge(source,target,kind,reason,locator,conditions='',status='curated'):
@@ -131,8 +152,15 @@ def _prepare_candidate(repo,card_id):
     c=repo.conn;card=c.execute('select * from diagnostic_cards where id=?',(card_id,)).fetchone()
     if not card:return
     release,graph=latest(c,card['school_id'])
-    if card_id in graph['cards']:return
-    nodes=catalog(c,card['school_id']);ids={n['id'] for n in nodes}
+    if _add_candidate(repo, card, graph):
+        publish(c,card['school_id'],graph,source='model-candidate',expected=release)
+
+
+def _add_candidate(repo, card, graph):
+    card_id = card['id']
+    if card_id in graph['cards']:
+        return False
+    nodes=catalog(repo.conn,card['school_id']);ids={n['id'] for n in nodes}
     knowledge=next((t['tag_id'] for t in repo.get_question_tags(card['question_id']) if t['tag_type']=='knowledge' and t['tag_id'] in ids),'')
     if not knowledge:knowledge=next((n['id'] for n in nodes if n['kind']=='knowledge' and n['level']==3),'')
     if not knowledge:return
@@ -146,7 +174,7 @@ def _prepare_candidate(repo,card_id):
         graph['nodes'].append(dict(id=nid,kind='objective',name=name,definition=definition,parent=knowledge,level=4,status='draft'))
         mappings.append(dict(node_id=nid,objective_name=name,objective_definition=definition,knowledge_id=knowledge,ability_id=ability,literacy_id=literacy,status='draft',reason='按题目标签和检查阶段准备的候选，尚未确认。',locator=f"{card['question_id']} / 内容指纹 {card['fingerprint']} / 检查点 {i+1}"))
     graph['cards'][card_id]=dict(card=content,mappings=mappings,status='draft',reviewer=None)
-    publish(c,card['school_id'],graph,source='model-candidate',expected=release)
+    return True
 
 def effective(c,card):
     return _effective(card, *latest(c, card['school_id']))
@@ -183,11 +211,87 @@ def check_cycles(edges):
         active.remove(n);visited.add(n)
     for n in adj:visit(n)
 
+def _edit_card(user, graph, p, card, nodes):
+    content=validate_card(p.get('card'));mappings=p.get('mappings')
+    if not isinstance(mappings,list) or len(mappings)!=len(content['steps']):raise InvalidRequest('每个检查点都需要一个学习目标')
+    old=graph['cards'].get(card['id']);oldcount=len(old['card']['steps']) if old else len(json.loads(card['card_json'])['steps'])
+    if len(content['steps'])!=oldcount:raise InvalidRequest('本版只能修订现有检查点；新增或删减步骤需准备新的内容版本')
+    clean=[]
+    for i,m in enumerate(mappings):
+        if not isinstance(m,dict):raise InvalidRequest('目标格式无效')
+        for key,kind in (('knowledge_id','knowledge'),('ability_id','ability'),('literacy_id','literacy')):
+            if m.get(key) not in nodes or nodes[m[key]]['kind']!=kind:raise InvalidRequest('请选择有效的知识、能力和素养节点')
+        name=m.get('name','');definition=m.get('definition','')
+        if not isinstance(name,str) or not name.strip() or len(name)>100 or not isinstance(definition,str) or not definition.strip() or len(definition)>800:raise InvalidRequest('请填写具体学习目标与说明')
+        nid='lo-'+card['question_id'][2:]+'-'+card['fingerprint'][:8]+'-'+str(i) if not old else old['mappings'][i]['node_id']
+        graph['nodes']=[n for n in graph['nodes'] if n['id']!=nid]+[dict(id=nid,kind='objective',name=name,definition=definition,parent=m['knowledge_id'],level=4)]
+        locator=f"{card['question_id']} / 内容指纹 {card['fingerprint']} / 检查点 {i+1}"
+        clean.append(dict(node_id=nid,objective_name=name,objective_definition=definition,knowledge_id=m['knowledge_id'],ability_id=m['ability_id'],literacy_id=m['literacy_id'],status='approved',reviewer=user['id'],reason='教师核对本检查点的教学任务后确认。',locator=locator))
+        graph['edges']=[e for e in graph['edges'] if not (e['target']==nid and e['kind']=='contains' or e['source']==nid and e['kind'] in ('uses_ability','supports_literacy'))]
+        for s,t,k in ((m['knowledge_id'],nid,'contains'),(nid,m['ability_id'],'uses_ability'),(nid,m['literacy_id'],'supports_literacy')):
+            e=edge(s,t,k,'教师核对本检查点的教学任务后确认；不能据此推断整个知识点或素养的掌握。',locator,status='approved');e['reviewer']=user['id'];graph['edges'].append(e)
+    graph['cards'][card['id']]=dict(card=content,mappings=clean,status='approved',reviewer=user['id'],reviewed_at=now())
+
+
+def _card_revision(graph, card):
+    entry = graph['cards'].get(card['id'])
+    if entry:
+        ids = {m['node_id'] for m in entry['mappings']}
+    else:
+        prefix = 'lo-' + card['question_id'][2:] + '-' + card['fingerprint'][:8] + '-'
+        ids = {prefix + str(i) for i in range(len(json.loads(card['card_json'])['steps']))}
+    nodes = [n for n in graph['nodes'] if n['id'] in ids]
+    edges = [e for e in graph['edges'] if
+             (e['target'] in ids and e['kind'] == 'contains') or
+             (e['source'] in ids and e['kind'] in ('uses_ability', 'supports_literacy'))]
+    return entry, graph.get('adaptive_bindings', {}).get(card['id']), nodes, edges
+
+
+def _save_card(repo, user, p, requested_version):
+    c = repo.conn
+    school = user['school_id']
+    for attempt in range(3):
+        with storage._snapshot(c):
+            card = c.execute('select * from diagnostic_cards where id=? and school_id=?',
+                             (p.get('card_id'), school)).fetchone()
+            if not card:
+                raise PermissionDenied('不能审核其他学校的诊断卡')
+            release, graph = latest(c, school)
+            if requested_version != (release['version'] if release else 0):
+                if requested_version == 0:
+                    old = {'cards': {}, 'nodes': [], 'edges': []}
+                else:
+                    base = c.execute('select id from learning_graph_releases where school_id=? and version=?',
+                                     (school, requested_version)).fetchone()
+                    if not base:
+                        raise StateConflict('审核页面已过期，请刷新后继续')
+                    _, old = storage.read(c, school, base['id'])
+                if _card_revision(old, card) != _card_revision(graph, card):
+                    raise StateConflict('诊断卡或关联目标已变化，请刷新后继续')
+            staff_nodes = {n['id']: n for n in catalog(c, school)}
+            nodes = staff_nodes | {n['id']: n for n in graph['nodes']}
+            _edit_card(user, graph, p, card, nodes)
+            prepared = prepare_publication(c, school, graph, user['id'], 'teacher-reviewed', expected=release)
+        try:
+            with storage.write_transaction(c):
+                if {n['id']: n for n in catalog(c, school)} != staff_nodes:
+                    raise StateConflict('可选课程目标已变化，请刷新后继续')
+                commit_publication(c, school, release, prepared)
+        except PublicationAdvanced:
+            # Recheck the editor's original card/targets before using a newer graph.
+            if attempt == 2:
+                raise
+            continue
+        return {'release_id': prepared[0], 'version': prepared[1]}
+
+
 def api(repo,user,action,p):
     require_staff(user)
     if not isinstance(p,dict):raise InvalidRequest('请求格式无效')
     try:requested_version=int(p.get('version',-1))
     except (ValueError,TypeError):raise InvalidRequest('图谱版本无效，请刷新审核页面')
+    if action=='graph-card-save':
+        return _save_card(repo,user,p,requested_version)
     c=repo.conn;c.execute('begin immediate')
     try:
         release,graph=latest(c,user['school_id'])
@@ -212,28 +316,6 @@ def api(repo,user,action,p):
                     if status=='approved':validate_edge(e,nodes)
                     e.update(status=status,reviewer=user['id'],reviewed_at=now())
             check_cycles(graph['edges'])
-        elif action=='graph-card-save':
-            card=c.execute('select * from diagnostic_cards where id=? and school_id=?',(p.get('card_id'),user['school_id'])).fetchone()
-            if not card:raise PermissionDenied('不能审核其他学校的诊断卡')
-            content=validate_card(p.get('card'));mappings=p.get('mappings')
-            if not isinstance(mappings,list) or len(mappings)!=len(content['steps']):raise InvalidRequest('每个检查点都需要一个学习目标')
-            old=graph['cards'].get(card['id']);oldcount=len(old['card']['steps']) if old else len(json.loads(card['card_json'])['steps'])
-            if len(content['steps'])!=oldcount:raise InvalidRequest('本版只能修订现有检查点；新增或删减步骤需准备新的内容版本')
-            clean=[]
-            for i,m in enumerate(mappings):
-                if not isinstance(m,dict):raise InvalidRequest('目标格式无效')
-                for key,kind in (('knowledge_id','knowledge'),('ability_id','ability'),('literacy_id','literacy')):
-                    if m.get(key) not in nodes or nodes[m[key]]['kind']!=kind:raise InvalidRequest('请选择有效的知识、能力和素养节点')
-                name=m.get('name','');definition=m.get('definition','')
-                if not isinstance(name,str) or not name.strip() or len(name)>100 or not isinstance(definition,str) or not definition.strip() or len(definition)>800:raise InvalidRequest('请填写具体学习目标与说明')
-                nid='lo-'+card['question_id'][2:]+'-'+card['fingerprint'][:8]+'-'+str(i) if not old else old['mappings'][i]['node_id']
-                graph['nodes']=[n for n in graph['nodes'] if n['id']!=nid]+[dict(id=nid,kind='objective',name=name,definition=definition,parent=m['knowledge_id'],level=4)]
-                locator=f"{card['question_id']} / 内容指纹 {card['fingerprint']} / 检查点 {i+1}"
-                clean.append(dict(node_id=nid,objective_name=name,objective_definition=definition,knowledge_id=m['knowledge_id'],ability_id=m['ability_id'],literacy_id=m['literacy_id'],status='approved',reviewer=user['id'],reason='教师核对本检查点的教学任务后确认。',locator=locator))
-                graph['edges']=[e for e in graph['edges'] if not (e['target']==nid and e['kind']=='contains' or e['source']==nid and e['kind'] in ('uses_ability','supports_literacy'))]
-                for s,t,k in ((m['knowledge_id'],nid,'contains'),(nid,m['ability_id'],'uses_ability'),(nid,m['literacy_id'],'supports_literacy')):
-                    e=edge(s,t,k,'教师核对本检查点的教学任务后确认；不能据此推断整个知识点或素养的掌握。',locator,status='approved');e['reviewer']=user['id'];graph['edges'].append(e)
-            graph['cards'][card['id']]=dict(card=content,mappings=clean,status='approved',reviewer=user['id'],reviewed_at=now())
         else:raise InvalidRequest('图谱操作无效')
         rid=publish(c,user['school_id'],graph,user['id'],'teacher-reviewed',expected=release);c.commit()
         return {'release_id':rid,'version':(release['version'] if release else 0)+1}

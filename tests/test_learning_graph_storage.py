@@ -502,7 +502,7 @@ class GraphBusinessTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=len(operations)) as pool:
             return list(pool.map(run, operations))
 
-    def review(self, c, version=1, title="受力检查"):
+    def review(self, c, version=1, title="受力检查", card_id=None):
         nodes = graph.catalog(c, self.school)
         targets = {kind+"_id": next(n["id"] for n in nodes if n["kind"] == kind)
                    for kind in ("knowledge", "ability", "literacy")}
@@ -510,7 +510,7 @@ class GraphBusinessTests(unittest.TestCase):
         mappings = [dict(targets, name="合力", definition="力的矢量和") for _ in content["steps"]]
         try:
             return graph.api(PhysicsRepository(c), self.teacher, "graph-card-save", dict(
-                card_id=self.card_id, card=content, mappings=mappings, version=version))["version"]
+                card_id=card_id or self.card_id, card=content, mappings=mappings, version=version))["version"]
         except StateConflict:
             self.assertFalse(c.in_transaction)
             return "stale"
@@ -544,18 +544,46 @@ class GraphBusinessTests(unittest.TestCase):
         self.assertEqual(graph.latest(self.c, self.school)[0]["id"], frozen["graph_release_id"])
         c = self.file_database()
         def candidate(conn):
-            with conn:
-                conn.execute("begin immediate")
-                return diagnosis.store_card(PhysicsRepository(conn), self.w["question_id"],
-                                            {"new": 1}, test_diagnosis.card(), "model:local")
+            return diagnosis.store_generated_card(PhysicsRepository(conn), self.w["question_id"],
+                                                 {"new": 1}, test_diagnosis.card(), "model:local")
         outcome, new_id = self.race(self.review, candidate)
-        self.assertIn(outcome, (2, "stale"))
-        self.assertEqual(3 if outcome == 2 else 2, storage.verify(c))
+        self.assertIn(outcome, (2, 3))
+        self.assertEqual(3, storage.verify(c))
         reviewed = graph.latest(c, self.school)[1]["cards"]
         self.assertEqual("draft", reviewed[new_id]["status"])
-        self.assertEqual("受力检查" if outcome == 2 else "冻结版", reviewed[self.card_id]["card"]["title"])
+        self.assertEqual("受力检查", reviewed[self.card_id]["card"]["title"])
         self.assertEqual(frozen, dict(c.execute("select * from diagnostic_sessions").fetchone()))
         self.assertEqual("冻结版", graph.session_card(c, frozen)["title"])
+
+    def test_different_teacher_cards_both_commit_and_stale_same_card_refuses(self):
+        other = diagnosis.store_card(self.repo, self.w['question_id'], {'other': 1},
+                                     test_diagnosis.card(), 'fixture')
+        self.c.commit()
+        c = self.file_database()
+        first, second = self.race(lambda conn: self.review(conn, 0, '第一张'),
+                                  lambda conn: self.review(conn, 0, '第二张', card_id=other))
+        self.assertCountEqual([1, 2], [first, second])
+        self.assertEqual('stale', self.review(c, 0, '旧的第一张'))
+        cards = graph.latest(c, self.school)[1]['cards']
+        self.assertEqual('第一张', cards[self.card_id]['card']['title'])
+        self.assertEqual('第二张', cards[other]['card']['title'])
+        self.assertEqual(2, storage.verify(c))
+
+    def test_cached_card_does_not_share_mutable_state_or_hide_corruption(self):
+        c = self.file_database()
+        self.assertEqual(1, self.review(c, 0, '初版'))
+        _, snapshot = storage.diagnostic_view(c, self.school, self.card_id)
+        snapshot['cards'][self.card_id]['card']['title'] = '请求局部变更'
+        _, snapshot = storage.diagnostic_view(c, self.school, self.card_id)
+        self.assertEqual('初版', snapshot['cards'][self.card_id]['card']['title'])
+        self.assertEqual(2, self.review(c, 1, '新版'))
+        _, snapshot = storage.diagnostic_view(c, self.school, self.card_id)
+        self.assertEqual('新版', snapshot['cards'][self.card_id]['card']['title'])
+        with c:
+            c.execute('drop trigger graph_release_no_update')
+            c.execute('update learning_graph_releases set payload=zeroblob(length(payload)) where version=2')
+        with self.assertRaises(ERROR):
+            storage.diagnostic_view(c, self.school, self.card_id)
 
     def test_same_version_different_schools_stale_id_version_and_empty_base(self):
         self.c.execute("insert into schools(id,name,org_scope) values('second','second','single-school')")
@@ -652,6 +680,34 @@ class GraphBusinessTests(unittest.TestCase):
             else:
                 self.assertEqual("lease_expired", job["error_code"])
             self.assertEqual(0, storage.verify(c))
+
+    def test_generated_candidate_is_idempotent_when_writers_race(self):
+        c = self.file_database()
+
+        def candidate(conn):
+            return diagnosis.store_generated_card(PhysicsRepository(conn), self.w['question_id'],
+                                                  {'same': 1}, test_diagnosis.card(), 'model:fixture')
+
+        first, second = self.race(candidate, candidate)
+        self.assertEqual(first, second)
+        self.assertEqual(1, storage.verify(c))
+        self.assertIn(first, graph.latest(c, self.school)[1]['cards'])
+
+    def test_worker_rechecks_lease_after_preparing_publication(self):
+        c = self.worker_database()
+        prepare = graph.prepare_publication
+
+        def prepare_then_move_lease(*args, **kwargs):
+            plan = prepare(*args, **kwargs)
+            with c:
+                c.execute("update diagnostic_jobs set lease_token='new-owner'")
+            return plan
+
+        with patch.object(graph, 'prepare_publication', side_effect=prepare_then_move_lease):
+            self.run_worker_twice(lambda *args: test_diagnosis.card())
+        self.assertEqual('new-owner', c.execute('select lease_token from diagnostic_jobs').fetchone()[0])
+        self.assertIsNone(c.execute('select id from diagnostic_cards').fetchone())
+        self.assertEqual(0, storage.verify(c))
 
     def test_worker_does_not_repeat_generation_or_blame_model_on_storage_failure(self):
         c = self.worker_database()
