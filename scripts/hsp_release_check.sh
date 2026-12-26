@@ -100,8 +100,13 @@ node_check() {
 }
 
 http_smoke() {
-  local status
-  status="$(curl -s -o /dev/null -w '%{http_code}' "${HSP_BASE_URL%/}/")"
+  local status response base="${HSP_BASE_URL%/}"
+  response="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$base/")"
+  status="${response%% *}"
+  # Anonymous application roots redirect to the local sign-in page.
+  if [[ "$response" == "303 $base/login" ]]; then
+    status="$(curl -sS -o /dev/null -w '%{http_code}' "$base/login")"
+  fi
   [[ "$status" == "200" ]] || fail "HTTP smoke failed for ${HSP_BASE_URL%/}/ with status ${status}"
 }
 

@@ -19,7 +19,7 @@ from http.cookies import SimpleCookie
 
 _SERVER_LOAD_STARTED = perf_counter()
 
-from . import backup
+from . import backup, learning_graph_storage
 from .question_difficulty import badge
 from .auth import AuthService, validate_password
 from .auth_timing import auth_outcome, auth_request, auth_stage, sqlite_busy
@@ -3121,10 +3121,13 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         if path == "/readyz":
             try:
                 # Do not initialize, migrate or create a missing database in a probe.
+                if os.path.lexists(str(self.db_path) + ".graph-pending"):
+                    raise learning_graph_storage.GraphStorageError("Graph maintenance in progress")
                 db_uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
                 with closing(sqlite3.connect(db_uri, uri=True, timeout=0.25)) as readonly:
                     readonly.execute("select 1 from users limit 1").fetchone()
-            except sqlite3.Error:
+                    learning_graph_storage.preflight(readonly, startup=False)
+            except (sqlite3.Error, learning_graph_storage.GraphStorageError):
                 self._send_json({"status": "starting"}, HTTPStatus.SERVICE_UNAVAILABLE, no_store=True)
             else:
                 self._send_json({"status": "ready", "revision": self.release_revision}, no_store=True)

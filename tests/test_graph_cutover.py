@@ -92,6 +92,13 @@ class Rehearsal(unittest.TestCase):
         self.cutover(root, version)
         self.assertRaises(Halt, Maintenance, active, root/"old-store")
         with LivePhysicsServer(active, seed=False) as server:
+            self.assertEqual(200, server.request("GET", "/readyz")[0])
+            marker = root/"active.graph-pending"
+            marker.touch()
+            try:
+                self.assertEqual(503, server.request("GET", "/readyz")[0])
+            finally:
+                marker.unlink()
             for username, password, path, status in (
                     ("stu_1001", "student123", "/app?module=graph", 200),
                     ("stu_1001", "student123", "/teacher?module=graph", 403),
