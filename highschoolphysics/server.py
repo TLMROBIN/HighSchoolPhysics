@@ -13,12 +13,13 @@ import os
 import secrets
 import sqlite3
 import subprocess
-from threading import Event, Thread
+from threading import BoundedSemaphore, Event, Thread
 from time import perf_counter
 from http.cookies import SimpleCookie
 
 _SERVER_LOAD_STARTED = perf_counter()
 
+from . import backup
 from .question_difficulty import badge
 from .auth import AuthService, validate_password
 from .auth_timing import auth_outcome, auth_request, auth_stage, sqlite_busy
@@ -3487,8 +3488,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 if not user or user["role"] != "admin":
                     self._send_error(HTTPStatus.FORBIDDEN, "只有管理员账号才能下载备份。", user=user)
                 else:
-                    repo = PhysicsRepository(conn)
-                    self._send_json(repo.export_backup(user["id"]), filename="highschoolphysics-backup.json")
+                    self._send_backup(PhysicsRepository(conn), user["id"])
             else:
                 self._send_error(HTTPStatus.NOT_FOUND, "Not Found", user=user)
         finally:
@@ -4752,6 +4752,80 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
+
+    _backup_slot = BoundedSemaphore(1)
+    _backup_seconds = 1800
+
+    def _send_backup(self, repo, actor_id):
+        if not self._backup_slot.acquire(blocking=False):
+            self._send_json({"error": "backup_busy"}, HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        started = False
+        deadline = perf_counter() + self._backup_seconds
+
+        def check():
+            remaining = deadline - perf_counter()
+            if remaining <= 0:
+                raise TimeoutError("backup deadline")
+            self.connection.settimeout(min(30, remaining))
+
+        def chunks():
+            pending = bytearray()
+            for piece in backup.iter_json(repo.conn):
+                if perf_counter() >= deadline:
+                    raise TimeoutError("backup deadline")
+                if pending and len(pending) + len(piece) > 65536:
+                    yield bytes(pending)
+                    pending.clear()
+                if len(piece) > 65536:
+                    yield piece
+                else:
+                    pending.extend(piece)
+            if pending:
+                yield bytes(pending)
+
+        try:
+            self.close_connection = True
+            chunked = self.request_version == "HTTP/1.1"
+            check()
+            repo.conn.set_progress_handler(lambda: int(perf_counter() >= deadline), 10000)
+            with repo.backup_snapshot(actor_id):
+                if not chunked:
+                    length = sum(map(len, chunks()))
+                check()
+                started = True
+                if chunked:
+                    self.protocol_version = "HTTP/1.1"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Disposition", "attachment; filename=highschoolphysics-backup.json")
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("Connection", "close")
+                if chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                else:
+                    self.send_header("Content-Length", str(length))
+                self.end_headers()
+                for piece in chunks():
+                    check()
+                    if chunked:
+                        self.wfile.write(b"%x\r\n" % len(piece))
+                        check()
+                    self.wfile.write(piece)
+                    if chunked:
+                        check()
+                        self.wfile.write(b"\r\n")
+                if chunked:
+                    check()
+                    self.wfile.write(b"0\r\n\r\n")
+        except Exception:
+            if not started:
+                raise
+            # A second HTTP response would masquerade as backup data.
+            self.log_error("Backup stream interrupted")
+        finally:
+            self._backup_slot.release()
+            repo.conn.set_progress_handler(None, 0)
 
     def _send_json(self, payload, status=HTTPStatus.OK, filename=None, no_store=False):
         encoded = dumps(payload).encode("utf-8")

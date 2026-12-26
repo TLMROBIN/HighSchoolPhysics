@@ -1,7 +1,10 @@
 """Backup export, restore, and consistency checks."""
 
+import base64
+from contextlib import contextmanager
 import json
 
+from . import learning_graph_storage as storage
 from .security import hash_password
 
 
@@ -40,10 +43,16 @@ BACKUP_TABLES = [
     "question_version_snapshots",
     "scan_batches",
     "student_responses",
+    "response_decisions",
+    "response_evidence",
+    "response_import_batches",
+    "exam_assets",
     "wrong_questions",
     "mastery_marks",
     "knowledge_mastery_marks",
     "student_mastery_metrics",
+    "document_files",
+    "document_conversions",
     "document_parse_tasks",
     "parsed_question_items",
     "export_tasks",
@@ -89,56 +98,164 @@ def _ordered_rows(table, rows):
     return rows
 
 
-def export_tables(conn):
-    backup = {}
-    for table in BACKUP_TABLES:
-        if not _table_exists(conn, table):
-            backup[table] = []
-            continue
-        rows = [
-            dict(row)
-            for row in conn.execute("select * from %s" % table).fetchall()
-        ]
-        rows = _ordered_rows(table, rows)
+GRAPH = "learning_graph_releases"
+METADATA = {"format": "highschoolphysics-backup-v2", "tables": BACKUP_TABLES}
+
+
+@contextmanager
+def snapshot(conn):
+    owned = not conn.in_transaction
+    if owned:
+        conn.execute("begin")
+    try:
+        storage.preflight(conn)
+        yield
+    finally:
+        if owned:
+            conn.rollback()
+
+
+# The original list omitted FK parents. Include just the referenced records,
+# including earlier decisions and parent files, never all stored images.
+_DECISIONS = """
+    with recursive required(id) as (
+        select effective_decision_id from student_responses where effective_decision_id is not null
+        union
+        select d.supersedes_id from response_decisions d join required r on r.id=d.id
+    ) select id from required
+"""
+_EVIDENCE = f"select evidence_id from response_decisions where id in ({_DECISIONS})"
+_CONVERSIONS = "select conversion_id from document_parse_tasks union select conversion_id from parsed_question_items"
+_REQUIRED = {
+    "response_decisions": _DECISIONS,
+    "response_evidence": _EVIDENCE,
+    "response_import_batches": f"select batch_id from response_evidence where id in ({_EVIDENCE})",
+    "exam_assets": f"select source_asset_id from response_evidence where id in ({_EVIDENCE})",
+    "document_conversions": _CONVERSIONS,
+    "document_files": f"""
+        with recursive required(id) as (
+            select input_document_id from document_parse_tasks
+            union select document_file_id from document_conversions where id in ({_CONVERSIONS})
+            union select d.parent_file_id from document_files d join required r on r.id=d.id
+        ) select id from required
+    """,
+}
+
+
+def _rows(conn, table):
+    if not _table_exists(conn, table):
+        return
+    if table == GRAPH:
+        yield from storage.iter_releases(conn)
+        return
+    if table == "exam_assets" and not _table_exists(conn, "response_evidence"):
+        return
+    sql = "select * from " + table
+    if table in ("knowledge_nodes", "literacy_tags"):
+        sql += " order by cast(level as integer), coalesce(parent_id,''), coalesce(stable_code,''), id"
+    elif table in _REQUIRED:
+        sql += " where id in (" + _REQUIRED[table] + ")"
+    for item in conn.execute(sql):
+        row = dict(item)
+        if table == "exam_assets":
+            row["png"] = base64.b64encode(row["png"]).decode("ascii")
         if table == "users":
-            for row in rows:
-                row["password_hash"] = "<redacted>"
-        backup[table] = rows
-    return backup
+            row["password_hash"] = "<redacted>"
+        yield row
+
+
+def export_tables(conn):
+    with snapshot(conn):
+        return {table: list(_rows(conn, table)) for table in BACKUP_TABLES}
+
+
+def iter_json(conn):
+    """Call within one snapshot, including both passes for HTTP/1.0."""
+    def encode(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    yield b"{"
+    for table in BACKUP_TABLES:
+        yield encode(table) + b":["
+        for index, row in enumerate(_rows(conn, table)):
+            if index:
+                yield b","
+            yield encode(row)
+        yield b"],"
+    yield b'"_metadata":' + encode(METADATA) + b"}"
 
 
 def _insert_row(conn, table, row):
-    columns = list(row.keys())
+    columns = ['"' + name.replace('"', '""') + '"' for name in row]
     placeholders = ",".join("?" for _ in columns)
     conn.execute(
-        "insert into %s(%s) values(%s)"
-        % (table, ",".join(columns), placeholders),
-        [row[column] for column in columns],
+        "insert into %s(%s) values(%s)" % (table, ",".join(columns), placeholders),
+        tuple(row.values()),
     )
 
 
+def _restore_graph(conn, rows):
+    fields = {"id", "school_id", "version", "graph_json", "author_id", "source", "created_at"}
+    for row in rows:
+        if (row.keys() != fields or type(row["version"]) is not int or row["version"] <= 0
+                or any(not isinstance(row[k], str) for k in fields - {"version", "author_id"})
+                or (row["author_id"] is not None and not isinstance(row["author_id"], str))):
+            raise ValueError("Invalid v2 graph release")
+    for row in sorted(rows, key=lambda r: (r["school_id"], r["version"])):
+        storage.insert_release(conn, row)
+        if storage.get_release(conn, row["school_id"], row["id"]) != row:
+            raise ValueError("Graph restore mismatch")
+
+
 def restore_backup(conn, backup):
-    placeholder_hash = hash_password("RestoredPlaceholder123")
+    """Restore a logical v2 export into a freshly initialized isolated database."""
+    if conn.in_transaction:
+        raise ValueError("Restore requires a separate idle connection")
     source = backup.get("tables", backup)
+    metadata = backup.get("_metadata", source.get("_metadata", {}))
+    if (metadata.get("format", METADATA["format"]) != METADATA["format"]
+            or not {"schools", "users"} <= source.keys()
+            or any(t not in source for t in metadata.get("tables", []))
+            or any(t not in BACKUP_TABLES and t != "_metadata" for t in source)):
+        raise ValueError("Invalid v2 backup")
+    placeholder_hash = hash_password("RestoredPlaceholder123")
     restored_rows = 0
+    fk = conn.execute("pragma foreign_keys").fetchone()[0]
     conn.execute("pragma foreign_keys = off")
     try:
-        with conn:
-            for table in reversed(BACKUP_TABLES):
-                if _table_exists(conn, table):
-                    conn.execute("delete from %s" % table)
-            for table in BACKUP_TABLES:
-                if not _table_exists(conn, table):
-                    continue
-                rows = _ordered_rows(table, [dict(row) for row in source.get(table, [])])
-                for row in rows:
+        conn.execute("begin immediate")
+        storage.preflight(conn)
+        for table in BACKUP_TABLES:
+            if _table_exists(conn, table) and conn.execute("select 1 from " + table + " limit 1").fetchone():
+                raise ValueError("Restore requires an empty destination")
+        if _table_exists(conn, "learning_graph_heads"):
+            conn.execute("delete from learning_graph_heads")
+        for table in BACKUP_TABLES:
+            rows = source.get(table, [])
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise ValueError("Invalid backup rows")
+            if not rows:
+                continue
+            if table == GRAPH:
+                _restore_graph(conn, rows)
+            else:
+                for row in _ordered_rows(table, rows):
                     if table == "users" and row.get("password_hash") == "<redacted>":
-                        row["password_hash"] = placeholder_hash
-                        row["must_change_password"] = 1
+                        row = dict(row, password_hash=placeholder_hash, must_change_password=1)
+                    if table == "exam_assets":
+                        row = dict(row, png=base64.b64decode(row["png"], validate=True))
                     _insert_row(conn, table, row)
-                    restored_rows += 1
+            restored_rows += len(rows)
+        if _table_exists(conn, GRAPH) and storage.verify(conn) != len(source.get(GRAPH, [])):
+            raise ValueError("Graph restore count mismatch")
+        if conn.execute("pragma foreign_key_check").fetchone():
+            raise ValueError("Backup foreign key mismatch")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
-        conn.execute("pragma foreign_keys = on")
+        conn.execute("pragma foreign_keys = %d" % fk)
     return {"restored_rows": restored_rows, "tables": len(BACKUP_TABLES)}
 
 
