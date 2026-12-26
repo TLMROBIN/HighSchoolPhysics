@@ -6,7 +6,7 @@ import stat
 import threading
 from pathlib import Path
 
-from .campus_sso import load_campus_config, CampusLoginError
+from .campus_sso import load_campus_config, CampusLoginError, _infer_school_year
 from .integration_protocol import Error, env, flag, jcs, key, origin, parse, require, sha, validate
 
 _cache = {}
@@ -92,6 +92,24 @@ def included(row):
     return bool(row and row["expected_user_key"] in keys)
 
 
+def class_allowed(c, user):
+    raw = env("ALLOWED_CLASSES").strip()
+    if not raw:
+        return True
+    school = user["school_id"]
+    if env("SCHOOL_ID") and school != env("SCHOOL_ID"):
+        return False
+    group = c.execute(
+        """select g.name from users u join class_groups g
+           on g.id=u.class_id and g.school_id=u.school_id
+           where u.id=? and u.school_id=? and u.role='student' and u.status='active'
+             and g.status='active' and g.school_year=?""",
+        (user["id"], school, _infer_school_year(c, school)),
+    ).fetchone()
+    allowed = {"".join(name.split()) for name in raw.split(",") if name.strip()}
+    return bool(group and "".join(group[0].split()) in allowed)
+
+
 def practice_enabled(c, user):
     if (
         os.getenv("HSP_SELF_PRACTICE_ENABLED") != "1"
@@ -99,6 +117,7 @@ def practice_enabled(c, user):
         or user["role"] != "student"
         or user.get("status") != "active"
         or user.get("must_change_password")
+        or not class_allowed(c, user)
     ):
         return False
     if env("SCHOOL_ID") and user["school_id"] != env("SCHOOL_ID"):
@@ -205,6 +224,7 @@ def resolve(c, identity, *, frozen=None, username=None, allow_return=False):
         (uid, school),
     ).fetchone()
     require(user, "identity_unbound")
+    require(class_allowed(c, user), "forbidden")
     require(not frozen or user_key(user) == frozen, "identity_mismatch")
     require(allow_return or included(row), "disabled")
     return dict(user)

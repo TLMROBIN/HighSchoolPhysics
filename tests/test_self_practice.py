@@ -129,6 +129,77 @@ class Practice(unittest.TestCase):
                     tuple(c.execute("select source,purpose from student_bank_trials").fetchone()),
                 )
 
+    def test_migration_checks_first_run_repair_and_forced_restart(self):
+        c = db.connect(":memory:")
+        self.addCleanup(c.close)
+        db.initialize_database(c)
+        db.seed_demo_data(c)
+        with patch.object(db, "migrate_integration_v1"):
+            learning.migrate(c)
+        trace = []
+        c.set_trace_callback(lambda sql: trace.append(sql.lower()))
+        for mode in ("first", "restart", "forced", "repair"):
+            with self.subTest(mode=mode):
+                if mode == "repair":
+                    c.execute("drop index idx_flow_expiry")
+                trace.clear()
+                db.migrate_integration_v1(c, force_integrity_check=mode == "forced")
+                if mode == "restart":
+                    self.assertNotIn("pragma integrity_check", trace)
+                else:
+                    self.assertLess(trace.index("pragma foreign_key_check"), trace.index("commit"))
+                    self.assertLess(trace.index("commit"), trace.index("pragma integrity_check"))
+
+    def test_practice_class_scope_rechecks_membership_before_replay(self):
+        from highschoolphysics.integration_identity import practice_enabled
+
+        os.environ.pop("INTEGRATION_ALLOWED_CLASSES", None)
+        payload = req(question_id=self.q)
+        tid = self.call("next", payload)["trial"]["trial_id"]
+        os.environ["INTEGRATION_ALLOWED_CLASSES"] = "   "
+        self.assertTrue(practice_enabled(self.c, self.user))
+        os.environ["INTEGRATION_ALLOWED_CLASSES"] = ",".join(f" 高三{i} 班 " for i in range(1, 19))
+        for i in range(1, 19):
+            self.c.execute("update class_groups set name=?", (f"高三{i}班",))
+            self.assertTrue(practice_enabled(self.c, self.user))
+        for name in ("高一19 班", "高一19班", "高三压测班"):
+            with self.subTest(name=name):
+                self.c.execute("update class_groups set name=?", (name,))
+                self.c.commit()
+                self.assertFalse(practice_enabled(self.c, self.user))
+                for args in (("next", payload), ("get", None, tid), ("reveal", req(), tid), ("submit", req(), tid)):
+                    with self.assertRaises(Error) as caught:
+                        self.call(*args)
+                    self.assertEqual(403, caught.exception.status)
+        self.c.execute("update class_groups set name='高三18 班',status='inactive'")
+        self.assertFalse(practice_enabled(self.c, self.user))
+        self.c.execute("update class_groups set status='active'")
+        self.assertTrue(practice_enabled(self.c, self.user))
+        self.c.execute("update users set class_id=null where id=?", (self.user["id"],))
+        self.assertFalse(practice_enabled(self.c, self.user))
+
+    def test_allowed_name_in_other_school_or_old_year_is_insufficient(self):
+        from highschoolphysics.integration_identity import practice_enabled
+
+        os.environ["INTEGRATION_ALLOWED_CLASSES"] = "高三18班"
+        self.c.execute("insert into schools(id,name,org_scope) values ('other','other','single-school')")
+        for school, year in (("other", "2025-2026"), (SCHOOL, "2024-2025")):
+            self.c.execute(
+                "insert into class_groups(id,school_id,name,grade,school_year) values (?,?, '高三18班','高三',?)",
+                (school, school, year),
+            )
+            self.c.execute("update users set class_id=? where id=?", (school, self.user["id"]))
+            self.assertFalse(practice_enabled(self.c, self.user))
+
+    def test_class_change_hides_practice_previews_in_history_and_wrongs(self):
+        tid = self.start()
+        self.call("submit", req(options=["A"]), tid)
+        self.assertIn("合成题面", sl.history(self.repo, self.user))
+        self.assertTrue(any(w["question_id"] == self.q for w in sl.wrongs(self.repo, self.user)))
+        os.environ["INTEGRATION_ALLOWED_CLASSES"] = "高三18班"
+        self.assertNotIn("合成题面", sl.history(self.repo, self.user))
+        self.assertFalse(any(w["question_id"] == self.q for w in sl.wrongs(self.repo, self.user)))
+
     def test_zero_history_and_due(self):
         self.c.execute("update wrong_questions set is_active=0 where student_id=?", (self.user["id"],))
         self.c.commit()

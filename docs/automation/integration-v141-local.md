@@ -26,6 +26,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:18765/readyz
 | OIDC | `HSP_WAVE4_ISSUER=http://127.0.0.1:18088/auth/realms/school`，使用 Keycloak 的 auth、token、certs 路径和 RS256。client_id 为 `highschoolphysics`，sub 为 `s1`，回调为固定对外基址加 `/physics/sso/callback`。 |
 | 校园入口 | `HSP_WAVE4_TOKEN_URL=https://127.0.0.1:18443/getTokenInfo`，需要本地受信 HTTPS 模拟服务，沿用项目核验和一次性确认。 |
 | 自主练习 | 脚本默认 `HSP_SELF_PRACTICE_ENABLED=1` 和 `INTEGRATION_USER_KEYS=*`。业务进程本身默认关闭，范围独立于联动总开关。 |
+| 批准班级 | `INTEGRATION_ALLOWED_CLASSES` 未设或空白时沿用原权限。用英文逗号分隔班名，比较时忽略空白。设置后，自主练习和学生互通还要求当前学籍命中本校在用班级，通配名单也受限。学年沿用校园登录规则，取在用班级最多的学年，同数取较新者。 |
 | 跨应用开关 | 联调时显式设置 `INTEGRATION_ENABLED`、`INTEGRATION_RECOMMENDATIONS_ENABLED`、`INTEGRATION_HANDOFF_ENABLED`、`INTEGRATION_RECEIPTS_ENABLED` 为 `1`。同源可信网关测试时再设置 `INTEGRATION_CAMPUS_BRIDGE_ENABLED=1`。 |
 | 密钥 | 由联调环境向相应两端分别注入不同的 `INTEGRATION_HSP_EDUSIMU_KEY` 与 `INTEGRATION_HSP_STUDYAGENT_KEY`，均为 32 随机字节的无填充 base64url。脚本未收到 `INTEGRATION_LOCAL_KEY` 时为此次启动随机生成独占密钥。 |
 | SA 和 ES | 设置 `INTEGRATION_STUDYAGENT_BASE_URL`、`INTEGRATION_EDUSIMU_BASE_URL` 为各自的固定回环 origin。使用回环 HTTP 时需同时设置 `INTEGRATION_ALLOW_INTRANET_HTTP=1` 及逗号分隔的 `INTEGRATION_HTTP_ORIGINS` 精确清单。HTTPS 验证证书，`INTEGRATION_CA_FILE` 可指定 CA 的绝对路径。 |
@@ -41,6 +42,8 @@ curl --noproxy '*' -fsS http://127.0.0.1:18765/readyz
 学习库通过 `student_learning.migrate` 调用 `db.migrate_integration_v1`。旧库若已有用户且无 `learning_state`，服务启动会停止，避免自动转换原成绩。增量迁移按列检查 SQLite 结构，在单一写事务里执行 SQL。现有试做默认归入 legacy，已有用户会话保留原来源。新增可空列 `auth_sessions.integration_binding` 只保存经核实的登录身份对摘要，用于后续重验，不存明文 token。不要单独用 executescript 运行迁移。
 
 回退先关各项新入口，停止签新票，等待未决请求结束。保留所有新增列、历史、幂等记录和回执。旧版本的教师查询缺少新来源隔离，已有自主练习数据的库不可直接让未适配的教师统计读写。SQL 异构会整笔回滚。空库初始化和基线升级回归均在合成库执行，不需要正式库副本。
+
+迁移实际改变结构或回填数据时，提交前检查外键，提交后执行全库完整性检查。幂等重启仍核对结构，跳过这两项扫描。离线验收或上次提交后检查中断时，调用 `db.migrate_integration_v1(conn, force_integrity_check=True)` 强制复查。
 
 ## 复测
 

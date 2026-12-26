@@ -1941,7 +1941,7 @@ def seed_demo_data(conn):
     conn.commit()
 
 
-def migrate_integration_v1(conn):
+def migrate_integration_v1(conn, *, force_integrity_check: bool = False):
     """Add v1 only to learning databases. Never run the baseline conversion here."""
     import re
     from pathlib import Path
@@ -1953,8 +1953,12 @@ def migrate_integration_v1(conn):
     sql = Path(__file__).with_name("migrations").joinpath("integration_v1.sql").read_text()
     def canonical(s):
         return re.sub(r"\s+", "", s.replace("IF NOT EXISTS", "")).rstrip(";")
+    def migration_state():
+        # SQLite counts actual DDL in schema_version and backfilled rows in total_changes.
+        return conn.execute("pragma schema_version").fetchone()[0], conn.total_changes
     with conn:
         conn.execute("begin immediate")
+        before = migration_state()
         for stmt in re.sub(r"--.*", "", sql).split(";"):
             stmt = stmt.strip()
             if not stmt:
@@ -1975,6 +1979,8 @@ def migrate_integration_v1(conn):
                 actual = conn.execute("select sql from sqlite_master where name=?", (name,)).fetchone()[0]
                 if canonical(actual) != canonical(stmt):
                     raise RuntimeError("incompatible schema "+name)
+        if not force_integrity_check and migration_state() == before:
+            return
         if conn.execute("pragma foreign_key_check").fetchone():
             raise RuntimeError("integration foreign key violation")
     if conn.execute("pragma integrity_check").fetchone()[0] != "ok":

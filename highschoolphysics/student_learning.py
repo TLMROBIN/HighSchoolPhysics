@@ -92,7 +92,10 @@ def owned_trial(c, user, tid):
         raise ResourceNotFound('试做记录不存在')
     from .self_practice import NEW,blocked,trial
     if "source" in row.keys() and row["source"] in NEW:
+        from .integration_identity import class_allowed
         from .integration_protocol import Error
+        if not class_allowed(c, user):
+            raise PermissionDenied("暂无练习权限")
         try:
             return trial(c,user,tid)
         except Error:
@@ -677,7 +680,7 @@ def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, inclu
         for redo in c.execute('select * from student_personal_redos where student_id=? order by submitted_at,id',(user['id'],)):
             personal_redos[redo['wrong_id']].append(redo)
     from .self_practice import private_versions
-    hidden=private_versions(c,user["school_id"]) if personal_rows else None
+    hidden=private_versions(c,user) if personal_rows else None
     for r in personal_rows:
         if hidden(r):continue
         w=dict(r);w['id']=r[0];w['trial_id']=r[1]
@@ -1232,11 +1235,11 @@ def history(repo,user):
        and e.grading_status='published' and p.status='present' and e.school_id=? ''',(uid,user['school_id']))]
     for a in attempts:a['url']='app?original=redo&id='+quote(a['id'])+'&back=history';a['source']='重做'
     from .self_practice import private_versions
-    hidden=private_versions(c,user["school_id"])
+    hidden=private_versions(c,user)
     for r in c.execute('select * from student_bank_trials where student_id=? and school_id=? and outcome is not null',(uid,user['school_id'])):
         if hidden(r):continue
         a=dict(r);a.update(stem=loads(a['document_json'],{})['stem_md'],self_reported=a['question_type'] not in CHOICE,url=('app?trial='+quote(a['id']) if a['source'] in ('self','studyagent','edusimu') else 'app?original=trial&id='+quote(a['id'])+'&back=history'),source='题库试做');attempts.append(a)
-    for r in c.execute('''select r.*,t.document_json,t.question_id,t.question_version,t.revision_id from student_personal_redos r join student_personal_wrongs w on w.id=r.wrong_id
+    for r in c.execute('''select r.*,t.document_json,t.question_id,t.question_version,t.revision_id,t.source from student_personal_redos r join student_personal_wrongs w on w.id=r.wrong_id
                          join student_bank_trials t on t.id=w.trial_id where r.student_id=? and w.student_id=r.student_id and t.student_id=r.student_id and t.school_id=?''',(uid,user['school_id'])):
         if hidden(r):continue
         a=dict(r);a.update(stem=loads(a['document_json'],{})['stem_md'],url='app?original=personal&id='+quote(a['id'])+'&back=history',source='重做');attempts.append(a)

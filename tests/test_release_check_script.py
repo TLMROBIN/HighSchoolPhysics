@@ -27,7 +27,9 @@ class ReleaseCheckScriptTests(unittest.TestCase):
         self.assertIn("REMOTE_ENTRY_PATH", script)
         self.assertIn("https://github.com/TLMROBIN/HighSchoolPhysics.git", script)
         self.assertIn("REQUIRE_REMOTE_HEAD_MATCH", script)
-        self.assertIn("ssh -o BatchMode=yes", script)
+        ssh = "ssh -o BatchMode=yes -o ConnectTimeout=8 -o ConnectionAttempts=1"
+        self.assertIn(ssh + ' "$REMOTE_HOST" bash -s --', script)
+        self.assertEqual(2, script.count("GIT_SSH_COMMAND:-" + ssh))
         self.assertIn("REQUIRE_CLEAN_WORKTREE", script)
         self.assertIn("REQUIRE_UPSTREAM_PARITY", script)
         self.assertIn("RUN_HTTP_SMOKE", script)

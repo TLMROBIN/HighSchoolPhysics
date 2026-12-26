@@ -50,8 +50,12 @@ def blocked(c, qid, school, revision=None, version=None):
     )
 
 
-def private_versions(c, school):
+def private_versions(c, user):
     """Build the same embargo for a whole history page in one pass."""
+    from .integration_identity import class_allowed
+
+    school = user["school_id"]
+    restricted = not class_allowed(c, user)
     versions = set()
     ids = set()
     revisions = set()
@@ -77,7 +81,8 @@ def private_versions(c, school):
 
     def hidden(row):
         return (
-            row["question_id"] in ids
+            (restricted and row["source"] in NEW)
+            or row["question_id"] in ids
             or (row["question_id"], row["question_version"]) in versions
             or row["revision_id"] in revisions
         )
@@ -636,11 +641,12 @@ def submit(repo, user, t, p):
 
 
 def execute(repo, user, op, p=None, tid=None, source="self", base="/physics"):
-    from .integration_identity import practice_enabled
+    from .integration_identity import class_allowed, practice_enabled
 
     c = repo.conn
     require(learning.enabled(c), "disabled")
     require(user and user["status"] == "active" and user["role"] == "student", "forbidden")
+    require(class_allowed(c, user), "forbidden")
     require(source in NEW)
     if op == "filters":
         require(practice_enabled(c, user), "disabled")

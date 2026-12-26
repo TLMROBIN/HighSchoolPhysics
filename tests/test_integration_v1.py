@@ -379,6 +379,15 @@ class Handoff(unittest.TestCase):
             for k in ("auth_sessions", "student_bank_trials", "student_personal_wrongs", "student_responses")
         ]
 
+    def test_class_change_denies_handoff_and_return(self):
+        hid = self.create()
+        with patch.dict(os.environ, INTEGRATION_ALLOWED_CLASSES="高三18班"):
+            for operation in (self.create, lambda: self.use(hid),
+                              lambda: identity.resolve(self.c, self.who, allow_return=True)):
+                with self.assertRaises(wire.Error) as caught:
+                    operation()
+                self.assertEqual("forbidden", caught.exception.code)
+
     def test_bridge_over_old_account_replay_and_navigation(self):
         old = AuthService(self.c).session_for_user("stu-1002", source="campus_sso")
         token = self.create()
@@ -760,6 +769,35 @@ class Handoff(unittest.TestCase):
 
 
 class Http(unittest.TestCase):
+    @patch.dict(os.environ, ENV, INTEGRATION_ALLOWED_CLASSES="高三1班, 高三18班")
+    def test_class_scope_on_practice_pages_and_browser_apis(self):
+        with tempfile.TemporaryDirectory() as tmp, LivePhysicsServer(Path(tmp) / "test.sqlite3") as server:
+            c = db.connect(server.db_path)
+            self.addCleanup(c.close)
+            learning.migrate(c)
+            q = question(PhysicsRepository(c))
+            c.execute("update class_groups set name='高三18 班'")
+            c.commit()
+            _, cookie, _ = server.login("stu_1001", "student123")
+            headers = {"Cookie": cookie, "Origin": HOST, "X-Campus-Request": "1", "Content-Type": "application/json"}
+            payload = wire.jcs(req(question_id=q))
+            status, _, raw = server.request("POST", api.PRACTICE + "next", payload, headers)
+            self.assertEqual(status, 200)
+            tid = wire.parse(raw)["trial"]["trial_id"]
+            c.execute("update class_groups set name='高一19 班'")
+            c.commit()
+            for path in ("/app?module=drill", "/app?start_question=" + q, "/app?trial=" + tid,
+                         "/app?original=trial&id=" + tid, api.PRACTICE + "filters",
+                         api.PRACTICE + "trials/" + tid, api.API + "config"):
+                with self.subTest(path=path):
+                    status, _, raw = server.request("GET", path, headers={"Cookie": cookie})
+                    self.assertEqual(status, 403)
+                    self.assertNotIn("合成题面".encode(), raw)
+                    self.assertNotIn(b'"answer"', raw)
+            for path in (api.PRACTICE + "next", api.API + "resume", api.API + "open"):
+                self.assertEqual(403, server.request("POST", path, payload, headers)[0])
+            self.assertEqual(200, server.request("GET", "/app", headers=headers)[0])
+
     def test_ordinary_oidc_without_integration_and_during_rollback(self):
         fixed = "http://10.50.159.62"
         off = {k: ("0" if k.endswith("_ENABLED") or k.endswith("_HTTP") else "") for k in ENV}

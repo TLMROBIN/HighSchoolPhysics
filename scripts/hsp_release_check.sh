@@ -156,7 +156,7 @@ check_remote() {
   local_head="$(git rev-parse HEAD)"
   # A fresh query through the local authenticated origin can verify the same
   # GitHub repository when the deployment host has a broken HTTPS connection.
-  local_github_head="$(python3 - "$REMOTE_GITHUB_URL" <<'PY_GITHUB'
+  local_github_head="$(GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=8 -o ConnectionAttempts=1}" python3 - "$REMOTE_GITHUB_URL" <<'PY_GITHUB'
 import subprocess, sys
 from urllib.parse import urlparse
 
@@ -191,7 +191,7 @@ PY_GITHUB
   printf 'REMOTE_ENTRY_PATH=%s\n' "$REMOTE_ENTRY_PATH"
   printf 'REMOTE_GITHUB_URL=%s\n' "$REMOTE_GITHUB_URL"
 
-  ssh -o BatchMode=yes "$REMOTE_HOST" bash -s -- \
+  ssh -o BatchMode=yes -o ConnectTimeout=8 -o ConnectionAttempts=1 "$REMOTE_HOST" bash -s -- \
     "$REMOTE_DIR" \
     "$local_head" \
     "$REMOTE_BASE_URL" \
@@ -219,7 +219,7 @@ cd "$remote_dir"
 
 remote_head="$(git rev-parse HEAD)"
 origin_head="$(git rev-parse origin/main 2>/dev/null || true)"
-github_head="$(timeout 25 git ls-remote "$github_url" refs/heads/main 2>/dev/null | awk '{print $1}' || true)"
+github_head="$(GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=8 -o ConnectionAttempts=1}" timeout 25 git ls-remote "$github_url" refs/heads/main 2>/dev/null | awk '{print $1}' || true)"
 if [[ -z "$github_head" && "$local_github_head" != "__unknown__" ]]; then
   github_head="$local_github_head"
   printf '[INFO] GitHub main verified through a fresh local query to the same repository\n'

@@ -538,6 +538,8 @@ def browser(handler, repo, route, p, updates, *, nav_headers=None):
         if method != "GET" and route not in (API + "open", API + "recommendations"):
             c.execute("begin immediate")
         user = handler._current_user(c)
+        if user and user["role"] == "student" and route.startswith(API):
+            require(identities.class_allowed(c, user), "forbidden")
         match = re.fullmatch(API + r"handoffs/([A-Za-z0-9_-]+)/consume", route)
         if method == "POST" and match:
             return consume(repo, user, match[1], p, jar, bridge, updates, nav_headers=nav_headers)
@@ -748,6 +750,20 @@ def launch(handler, c, user, parsed):
     from urllib.parse import parse_qs
 
     query = parse_qs(parsed.query, keep_blank_values=True)
+    if user and user["role"] == "student" and not identities.class_allowed(c, user):
+        guarded = "drill" in query.get("module", []) or set(query).intersection(
+            ("handoff_id", "nav_id", "back_id", "return_to", "start_question")
+        )
+        if "trial" in query and sp.learning.enabled(c):
+            trial = c.execute(
+                "select source from student_bank_trials where id=? and student_id=? and school_id=?",
+                (query["trial"][0], user["id"], user["school_id"]),
+            ).fetchone()
+            guarded = guarded or not trial or trial[0] in sp.NEW
+        if guarded:
+            error = Error("forbidden")
+            handler._send_json(error.data, error.status, no_store=True)
+            return True
     if not set(query).intersection(
         ("handoff_id", "nav_id", "back_id", "return_to", "start_question", "trial", "practice")
     ):
