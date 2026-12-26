@@ -226,7 +226,15 @@ def codec_samples(c, version, depths, expected, stats, repeat):
             with timed(stats, "sample_digest"):
                 check(hashlib.sha256(raw).hexdigest() == expected[i]["graph_json"], "codec mismatch")
         with timed(stats, "sample_json"):
-            json.loads(raw.decode())
+            data = storage._parse(raw.decode())
+        with timed(stats, "sample_serialize"):
+            encoded = diagnosis.dumps(data).encode()
+        check(encoded == raw, "fixture serialization mismatch")
+        if version >= 19:
+            with timed(stats, "sample_compress"):
+                packed = zlib.compress(encoded, 3)
+            with timed(stats, "sample_roundtrip"):
+                check(storage._inflate([packed], len(encoded)) == encoded, "roundtrip mismatch")
 
 
 def read_cases(c, path, args, expected, stats, version):
@@ -286,6 +294,31 @@ def http_cases(path, args, stats):
                     stats[name].append(elapsed)
 
 
+def review_mappings(c):
+    nodes = graph.catalog(c, SCHOOL)
+    targets = {kind+"_id": next(n["id"] for n in nodes if n["kind"] == kind)
+               for kind in ("knowledge", "ability", "literacy")}
+    return [dict(targets, name="合力", definition="力的矢量和") for _ in diagnosis.STAGES]
+
+
+def http_writes(c, path, count, repeat, stats):
+    """Run after contention so the measured read/modify/write input is unaffected."""
+    from tests.http_support import LivePhysicsServer
+    with LivePhysicsServer(path, seed=False) as server:
+        code, cookie, _ = server.login("teacher_li", "teacher123")
+        check(code == 303, "HTTP fixture login failed")
+        headers = {"Cookie": cookie, "Content-Type": "application/json",
+                   "Origin": f"http://127.0.0.1:{server.address[1]}"}
+        mappings = review_mappings(c)
+        for i in range(repeat):
+            payload = dict(version=count+i, card_id=CARD, card=card(count+i+1), mappings=mappings)
+            body = json.dumps(payload).encode()
+            with timed(stats, "http_teacher_write"):
+                status, _, reply = server.request("POST", "/api/learning/graph-card-save", body, headers)
+            check(status == 200 and json.loads(reply)["result"]["version"] == count+i+1,
+                  "HTTP publication failed")
+
+
 def business_cases(c, user, params, count, args, stats):
     repo = PhysicsRepository(c)
     teacher = dict(c.execute("select * from users where id=?", (TEACHER,)).fetchone())
@@ -317,11 +350,8 @@ def business_cases(c, user, params, count, args, stats):
             with timed(stats, "legacy_"+label):
                 evidence = learning_regions.observations(c, SCHOOL, [STUDENT])
             check([e["version"] for e in evidence] == ([f"bench-{n}"] if n else []), "legacy mismatch")
-    nodes = graph.catalog(c, SCHOOL)
-    targets = {kind+"_id": next(n["id"] for n in nodes if n["kind"] == kind)
-               for kind in ("knowledge", "ability", "literacy")}
+    mappings = review_mappings(c)
     for i in range(args.heavy):
-        mappings = [dict(targets, name="合力", definition="力的矢量和") for _ in diagnosis.STAGES]
         payload = dict(version=count+2*i, card_id=CARD, card=card(count+i+1), mappings=mappings)
         with timed(stats, "teacher_review"):
             graph.api(repo, teacher, "graph-card-save", payload)
@@ -332,12 +362,13 @@ def business_cases(c, user, params, count, args, stats):
 
 
 def contention(path, args, readers, writers, count, stats):
-    gate = threading.Barrier(readers+writers, timeout=30)
+    starts = []
+    gate = threading.Barrier(readers+writers, action=lambda: starts.append(CLOCK()), timeout=30)
     def worker(index):
         samples = defaultdict(list)
         with closing(open_db(path)) as c:
             gate.wait()
-            start = CLOCK()
+            start = starts[0]
             if index < readers:
                 seen = count
                 for _ in range(args.reads):
@@ -353,17 +384,22 @@ def contention(path, args, readers, writers, count, stats):
                     with timed(samples, "publish"):
                         with timed(samples, "lock_wait"):
                             c.execute("begin immediate")
-                        with timed(samples, "transaction"), c:
-                            meta, data = graph.latest(c, SCHOOL)
-                            data.setdefault("writes", []).append(i)
-                            graph.publish(c, SCHOOL, data, source="model-candidate", expected=meta)
+                        with timed(samples, "transaction"):
+                            with c:
+                                with timed(samples, "locked_read"):
+                                    meta, data = graph.latest(c, SCHOOL)
+                                data.setdefault("writes", []).append(i)
+                                with timed(samples, "locked_publish"):
+                                    graph.publish(c, SCHOOL, data, source="model-candidate", expected=meta)
+                                commit = CLOCK()
+                            samples["commit"].append((CLOCK()-commit)*1000)
             return samples, CLOCK()-start
     with ThreadPoolExecutor(max_workers=readers+writers) as pool:
         results = list(pool.map(worker, range(readers+writers)))
     for samples, _ in results:
         for name, times in samples.items():
             stats[name].extend(times)
-    return max(elapsed for _, elapsed in results)
+    return max(t for _, t in results[:readers]), max(t for _, t in results[readers:])
 
 
 def validate(c, count):
@@ -418,17 +454,24 @@ def run_group(args, variant, count, readers, writers):
             current = business_cases(c, user, params, count, args, stats)
             sample_disk(c, path, disk)
             before = disk["wal_bytes"]
-            elapsed = contention(path, args, readers, writers, current, stats)
+            read_span, write_span = contention(path, args, readers, writers, current, stats)
+            elapsed = max(read_span, write_span)
             sample_disk(c, path, disk)
             disk["wal_bytes_per_publish"] = (disk["wal_bytes"]-before)/args.writes
             check(sorted(graph.latest(c, SCHOOL)[1]["writes"]) == list(range(args.writes)), "lost writes")
             validate(c, current+args.writes)
+            if args.http_writes:
+                http_writes(c, path, current+args.writes, args.http_writes, stats)
+                sample_disk(c, path, disk)
+                validate(c, current+args.writes+args.http_writes)
             check(disk["peak_allocated_bytes"] <= args.max_mib*MIB, "disk budget exceeded")
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return dict(schema=version, policy=policy, versions=count, readers=readers, writers=writers, raw_bytes=raw_bytes,
                 manifest_sha256=hashlib.sha256(diagnosis.dumps(expected).encode()).hexdigest(),
                 db=db, disk=disk, latest_plan=plans, cpu_s=time.process_time()-cpu, wall_s=CLOCK()-wall,
                 peak_rss_bytes=rss if sys.platform == "darwin" else rss*1024, concurrency_s=elapsed,
+                read_span_s=read_span, write_span_s=write_span,
+                reads_s=readers*args.reads/read_span, writes_s=args.writes/write_span,
                 concurrent_ops_s=(readers*args.reads+args.writes)/elapsed,
                 hot_ms_per_1000=sum(stats["latest"])*1000/args.reads,
                 ms={name: summary(values) for name, values in stats.items()}, errors=0)
@@ -438,7 +481,7 @@ def estimate_bytes(args, count):
     # Conservative raw upper estimate includes heads, uncheckpointed WAL and demo pages.
     size = args.size_kib*1024
     history = count*(size+16384)
-    growth = (2*args.heavy+args.writes)*(size+32768+args.heavy*8192)
+    growth = (2*args.heavy+args.writes+args.http_writes)*(size+32768+args.heavy*8192)
     wal = min(32*MIB + 3*size, 2*history)
     return 16*MIB + history + 3*growth + wal + (2*history if args.backup else 0)
 
@@ -451,12 +494,14 @@ def options(argv=None):
     p.add_argument("--writers", nargs="+", type=int, choices=(1, 2), default=[1])
     p.add_argument("--pace", choices=PACE, default="burst")
     p.add_argument("--http", type=int, default=0, help="timed loopback GETs per role")
+    p.add_argument("--http-writes", type=int, default=0, help="authenticated teacher POSTs after contention")
     p.add_argument("--backup", action="store_true", help="time SQLite backup and restore, without managed rotation")
     for key, default in dict(seed=20261226, rounds=1, warmup=1, reads=3, cold=1, heavy=1,
                              writes=2, size_kib=64, max_mib=256).items():
         p.add_argument("--"+key.replace("_", "-"), type=int, default=default)
     a = p.parse_args(argv)
-    if not (0 <= a.http <= 10000 and 1 <= min(a.versions) <= max(a.versions) <= 1127 and 4 <= a.size_kib <= 30720
+    if not (0 <= a.http <= 10000 and 0 <= a.http_writes <= 716
+            and 1 <= min(a.versions) <= max(a.versions) <= 1127 and 4 <= a.size_kib <= 30720
             and 1 <= a.rounds <= 100 and 0 <= a.warmup <= 10000 and 1 <= a.reads <= 100000
             and 0 <= a.cold <= 1000 and 1 <= a.heavy <= 1000 and max(a.writers) <= a.writes <= 716):
         p.error("invalid workload size, check --help")

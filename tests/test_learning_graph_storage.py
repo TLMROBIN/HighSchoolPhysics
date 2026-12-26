@@ -66,6 +66,36 @@ class StorageTests(unittest.TestCase):
         change_format(c, version)
         return c
 
+    def test_strict_live_encoder_and_untrusted_imports(self):
+        body = dict(EMPTY, title="合力 ⚡🌏\n"*256, nested=[None, 1.25, False])
+        for version in (18, 19, 20):
+            c = self.database(version)
+            for bad in ([], {"x": float("nan")}, {"x": float("inf")}, {"x": float("-inf")}):
+                with self.assertRaises(ERROR):
+                    graph.publish(c, "a", bad, expected=None)
+                with self.assertRaises(ERROR):
+                    storage.insert_release(c, release(1, body=diagnosis.dumps(bad)))
+            self.assertEqual(0, storage.verify(c))
+            if version >= 19:
+                # Even trusted in-process JSON must round-trip through the real decoder.
+                with patch.object(zlib, "compress", return_value=zlib.compress(b"{}")), self.assertRaises(ERROR):
+                    graph.publish(c, "a", body, expected=None)
+                self.assertEqual(0, storage.verify(c))
+            with patch.object(storage, "_parse", side_effect=AssertionError("redundant parse")):
+                rid = graph.publish(c, "a", body, expected=None)
+            self.assertEqual(diagnosis.dumps(body), storage.get_release(c, "a", rid)["graph_json"])
+            self.assertEqual(1, storage.verify(c))
+
+    def test_inflate_boundaries_across_chunks(self):
+        raw = history(1).encode()
+        packed = zlib.compress(raw)
+        parts = [packed[i:i+101] for i in range(0, len(packed), 101)]
+        self.assertEqual(raw, storage._inflate(iter(parts), len(raw)))
+        for chunks, size in ((parts[:-1], len(raw)), (parts, len(raw)-1),
+                             (parts+[b"junk"], len(raw)), (parts+[packed], len(raw)*2)):
+            with self.assertRaises(ERROR):
+                storage._inflate(iter(chunks), size)
+
     def test_exact_bytes_metadata_order_rowid_and_no_commit(self):
         for version in (18, 19, 20):
             with self.subTest(version=version):
@@ -653,7 +683,7 @@ class BenchmarkTests(unittest.TestCase):
     def test_same_input_business_and_wal_smoke(self):
         from scripts import benchmark_graph_storage as bench
         args = bench.options(["--versions", "3", "--size-kib", "16", "--cold", "0",
-                              "--warmup", "0", "--reads", "1", "--writers", "2", "--backup"])
+                              "--warmup", "0", "--reads", "1", "--writers", "2", "--backup", "--http-writes", "1"])
         digests = set()
         for variant in args.formats:
             result = bench.run_group(args, variant, 3, 1, 2)
@@ -663,4 +693,8 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(3, result["ms"]["random_by_id"]["n"])
             self.assertGreater(result["disk"]["wal_bytes_per_publish"], 0)
             self.assertIn("sqlite_restore", result["ms"])
+            self.assertEqual(1, result["ms"]["http_teacher_write"]["n"])
+            self.assertEqual(max(result["read_span_s"], result["write_span_s"]), result["concurrency_s"])
+            for name in ("locked_read", "locked_publish", "commit"):
+                self.assertEqual(args.writes, result["ms"][name]["n"])
         self.assertEqual(1, len(digests))

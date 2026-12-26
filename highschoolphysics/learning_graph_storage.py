@@ -136,16 +136,19 @@ def _parse(text):
 
 def _inflate(chunks, limit):
     stream = zlib.decompressobj()
-    out = bytearray()
+    parts = []
+    remaining = limit
     try:
         for chunk in chunks:
-            out.extend(stream.decompress(chunk, limit + 1 - len(out)))
-            _check(len(out) <= limit and not stream.unconsumed_tail and not stream.unused_data,
+            part = stream.decompress(chunk, remaining + 1)
+            remaining -= len(part)
+            _check(remaining >= 0 and not stream.unconsumed_tail and not stream.unused_data,
                    'Oversize or trailing compressed data')
+            parts.append(part)
     except zlib.error as exc:
         raise GraphStorageError('Invalid compressed graph') from exc
     _check(stream.eof, 'Truncated compressed graph')
-    return bytes(out)
+    return b''.join(parts)
 
 
 def _chunks(c, table, column, key, size):
@@ -380,14 +383,29 @@ def iter_releases(c, school=None):
         yield row
 
 
+def insert_graph(c, graph, **metadata):
+    """Only live publications start as objects. Imports keep their exact JSON."""
+    _check(isinstance(graph, dict))
+    try:
+        text = json.dumps(graph, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise GraphStorageError('Invalid graph JSON') from exc
+    _insert(c, dict(metadata, graph_json=text), None, None, generated=True)
+
+
 def insert_release(c, row, *, rowid=None, policy=None):
+    _insert(c, row, rowid, policy, generated=False)
+
+
+def _insert(c, row, rowid, policy, *, generated):
     version = schema_version(c)
     values = {k: row[k] for k in COLUMNS}
     text = values['graph_json']
     _check(isinstance(text, str) and 0 < len(text) <= MAX_RAW)
     raw = text.encode('utf-8')
     _check(len(raw) <= MAX_RAW, 'Graph exceeds size limit')
-    _parse(text)
+    if not generated:
+        _parse(text)
     if rowid is not None:
         values['rowid'] = rowid
     if version >= 19:

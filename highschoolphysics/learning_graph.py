@@ -46,8 +46,8 @@ def publish(c, school, graph, author=None, source='system-curated', *, expected)
                 expected['school_id'] != school or (expected['id'], expected['version']) != tuple(row))):
             raise StateConflict('图谱版本已变化，请刷新后继续')
         rid = 'gr-' + uuid.uuid4().hex
-        storage.insert_release(c, dict(id=rid, school_id=school, version=row['version'] + 1 if row else 1,
-                               graph_json=dumps(graph), author_id=author, source=source, created_at=now()))
+        storage.insert_graph(c, graph, id=rid, school_id=school, version=row['version'] + 1 if row else 1,
+                             author_id=author, source=source, created_at=now())
         return rid
 
 
