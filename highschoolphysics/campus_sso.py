@@ -544,7 +544,7 @@ def bind_campus_account(conn, school_id, number, user_id):
     conn.commit()
 
 
-def confirm_campus_login(conn, ticket):
+def confirm_campus_login(conn, ticket, *, commit=True):
     """Consume a one-time confirmation ticket and return the resolved local user."""
     if not isinstance(ticket, str) or not ticket:
         raise CampusLoginError("登录确认已失效，请从校园中台重新打开", 401)
@@ -578,7 +578,8 @@ def confirm_campus_login(conn, ticket):
     conn.execute("begin immediate")
     try:
         user = _resolve_user(conn, identity, entry, config)
-        conn.commit()
+        if commit:
+            conn.commit()
         return user
     except sqlite3.IntegrityError:
         conn.rollback()

@@ -29,8 +29,8 @@ def _base64url(value):
 def create_oidc_login_state():
     code_verifier = secrets.token_urlsafe(48)
     return {
-        "state": secrets.token_urlsafe(24),
-        "nonce": secrets.token_urlsafe(24),
+        "state": secrets.token_urlsafe(32),
+        "nonce": secrets.token_urlsafe(32),
         "code_verifier": code_verifier,
         "code_challenge": _base64url(
             hashlib.sha256(code_verifier.encode("ascii")).digest()
@@ -105,13 +105,33 @@ def _get_json(url, access_token):
     return _read_json(request, "OIDC userinfo request failed")
 
 
-def _decode_jwt_payload_without_verification(token):
+def verify_id_token(config,token,nonce):
+    """Keycloak's configured realm only. No token-supplied key locations."""
+    import jwt
+    from .integration_protocol import parse, Error
     try:
-        payload = token.split(".")[1]
-        padding = "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode((payload + padding).encode("ascii")).decode("utf-8"))
-    except Exception as exc:
-        raise OidcExchangeError("OIDC id_token payload is invalid") from exc
+        issuer=config["issuer"]
+        audience=config["client_id"]
+        if not nonce or not issuer or not token or len(token)>32768:
+            raise ValueError()
+        header=jwt.get_unverified_header(token)
+        if header.get("alg")!="RS256" or not header.get("kid"):raise ValueError()
+        jwks=_read_json(Request(issuer.rstrip("/")+"/protocol/openid-connect/certs"),"OIDC JWKS unavailable")
+        keys=[j for j in jwks["keys"] if j.get("kid")==header["kid"] and j.get("kty")=="RSA"
+              and j.get("use","sig")=="sig" and j.get("alg","RS256")=="RS256"]
+        if len(keys)!=1:raise ValueError()
+        claims=jwt.decode(token,jwt.PyJWK.from_dict(keys[0]).key,algorithms=["RS256"],issuer=issuer,audience=audience,
+            options={"require":["exp","iss","sub","aud","nonce"]})
+        for part in token.split(".")[:2]:
+            parse(base64.urlsafe_b64decode(part+"="*(-len(part)%4)))
+        if not isinstance(claims["sub"],str) or not claims["sub"] or claims["nonce"]!=nonce or type(claims["exp"]) is not int:
+            raise ValueError()
+        if claims.get("azp",audience)!=audience or (isinstance(claims["aud"],list) and len(claims["aud"])>1 and "azp" not in claims):
+            raise ValueError()
+        return claims
+    except OidcUnavailable:raise
+    except (ValueError,TypeError,KeyError,AttributeError,jwt.PyJWTError,Error):
+        raise OidcExchangeError("统一认证验证失败") from None
 
 
 def exchange_oidc_code_for_claims(
@@ -138,11 +158,11 @@ def exchange_oidc_code_for_claims(
         token_payload = _post_form(token_endpoint, data)
     id_token = token_payload.get("id_token")
     access_token = token_payload.get("access_token")
-    if config.get("userinfo_endpoint") and access_token:
+    if config.get("nonce"):
+        claims=verify_id_token(config,id_token,config["nonce"])
+    elif config.get("userinfo_endpoint") and access_token:
         with auth_stage("oidc_userinfo"):
             claims = _get_json(config["userinfo_endpoint"], access_token)
-    elif id_token:
-        claims = _decode_jwt_payload_without_verification(id_token)
     else:
         raise OidcExchangeError("OIDC token response did not include usable claims")
     if include_id_token_hint:

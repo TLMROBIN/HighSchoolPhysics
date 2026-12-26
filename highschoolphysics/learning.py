@@ -339,7 +339,7 @@ def progress(conn, wrong, today=None, *, policy=None):
     attempts = [(a['submitted_at'], a['outcome'], a['purpose'], bool(a['is_active'])) for a in attempt_rows]
     # A similar bank question chosen from the daily task may stand in for a later verification.
     from .daily import similar_events
-    similar = [(s[0], s[1]) for s in similar_events(conn, wrong['student_id'], wrong['question_id'])]
+    similar = [(s[0], s[1]) for s in similar_events(conn, wrong['student_id'], wrong['id'])]
     is_mastered = bool(conn.execute('select 1 from student_mastered_wrongs where student_id=? and wrong_id=?', (wrong['student_id'], wrong['id'])).fetchone())
     try:
         is_deleted = bool(conn.execute('select 1 from student_deleted_wrongs where student_id=? and wrong_id=?', (wrong['student_id'], wrong['id'])).fetchone())
@@ -401,23 +401,23 @@ def progress_bulk(conn, student_id, items, mastered_ids=None, deleted_ids=None, 
         ):
             attempts_map.setdefault((qid, version), []).append((submitted_at, outcome, purpose, bool(is_active)))
         try:
-            for qid, submitted_at, outcome, kind, viewed_at in conn.execute(
-                """select l.question_id,t.submitted_at,t.outcome,t.question_type,t.viewed_at
+            for wid, submitted_at, outcome, kind, viewed_at, purpose in conn.execute(
+                """select l.wrong_id,t.submitted_at,t.outcome,t.question_type,t.viewed_at,t.purpose
                    from daily_similar_links l
                    join student_bank_trials t on t.id=l.trial_id
-                   where l.student_id=? and l.question_id in (%s)
+                   where l.student_id=? and l.student_id=t.student_id and l.question_id in (%s)
                      and t.outcome is not null and t.submitted_at is not null""" % placeholders,
                 (student_id, *batch),
             ):
-                if similar_purpose(kind, viewed_at, submitted_at) == 'verify':
-                    similar_map.setdefault(qid, []).append((submitted_at, outcome))
+                if similar_purpose(kind, viewed_at, submitted_at,purpose) == 'verify':
+                    similar_map.setdefault(wid, []).append((submitted_at, outcome))
         except sqlite3.OperationalError:
             pass
     return {
         w['id']: _evaluate_progress(
             originals_map.get((w['question_id'], snap['question_version']), ()),
             attempts_map.get((w['question_id'], snap['question_version']), ()),
-            similar_map.get(w['question_id'], ()),
+            similar_map.get(w['id'], ()),
             w['id'] in mastered_ids,
             today,
             is_deleted=w['id'] in deleted_ids,
@@ -575,6 +575,8 @@ def submit(repo, actor, payload, _transaction=True, base_path=''):
         outcome = outcome or outcome_for_snapshot(c, question_snapshot, wrong["school_id"], answer)
         aid='redo-'+uuid.uuid4().hex[:12]
         c.execute('insert into redo_attempts(id,school_id,wrong_question_id,student_id,answer,status,outcome,purpose,request_key,submitted_at) values(?,?,?,?,?,?,?,?,?,?)',(aid,wrong['school_id'],wrong['id'],actor,answer,'submitted' if outcome=='pending' else 'reviewed',outcome,purpose,key,now()))
+        from .integration_receipts import record
+        purpose = record(c,"exam_redo",aid,purpose)
         if payload.get('self_outcome'):
             c.execute('update redo_attempts set self_reported=1 where id=?',(aid,))
         res = dict(c.execute('select * from redo_attempts where id=?',(aid,)).fetchone())

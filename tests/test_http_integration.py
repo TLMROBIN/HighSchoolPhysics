@@ -76,6 +76,7 @@ class HttpIntegrationTests(unittest.TestCase):
         finally:
             conn.close()
 
+    @patch.dict("os.environ", INTEGRATION_PUBLIC_ORIGIN="https://physics.example.test")
     def test_sso_logout_revokes_local_session_and_redirects_to_provider_logout(self):
         conn = connect(self.server.db_path)
         try:
@@ -100,7 +101,7 @@ class HttpIntegrationTests(unittest.TestCase):
             headers={
                 "Cookie": "hsp_session=%s; hsp_id_token_hint=header.payload.signature" % session.token,
                 "X-Forwarded-Proto": "https",
-                "X-Forwarded-Host": "physics.example.test",
+                "X-Forwarded-Host": "spoof.example.test",
                 "X-Forwarded-Prefix": "/physics",
             },
         )
@@ -1138,6 +1139,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertEqual(task["content_type"], "application/pdf")
         self.assertEqual(task["engine_version"], "fake-http-pdf")
 
+    @patch.dict("os.environ", INTEGRATION_PUBLIC_ORIGIN="https://school.example.test")
     def test_temporary_password_login_is_forced_through_change_page(self):
         self._import_temp_student()
 
@@ -1157,7 +1159,7 @@ class HttpIntegrationTests(unittest.TestCase):
             headers={"Cookie": cookie},
         )
         self.assertEqual(status, 303)
-        self.assertEqual(headers["Location"], "http://10.50.159.62/platform/")
+        self.assertEqual(headers["Location"], "https://school.example.test/platform/")
 
     def test_temporary_password_can_be_changed_with_form(self):
         self._import_temp_student()

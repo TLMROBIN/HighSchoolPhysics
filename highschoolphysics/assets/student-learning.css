@@ -8,7 +8,7 @@
 .student-workspace input[type=checkbox],.student-workspace input[type=radio] { width:18px; height:18px; min-height:0; margin:0; flex:0 0 18px; accent-color:#08766f; }
 .student-review-count { display:flex; align-items:center; min-height:44px; gap:4px; color:#08766f; font-size:14px; text-decoration:none; }
 .student-review-count strong { font-variant-numeric:tabular-nums; }
-.student-workspace .student-module-nav { display:grid; grid-template-columns:repeat(5,1fr); gap:4px; margin:6px 0 16px; border-bottom:1px solid #d8dee8; }
+.student-workspace .student-module-nav { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:4px; margin:6px 0 16px; border-bottom:1px solid #d8dee8; }
 .student-workspace .student-module-nav a { display:flex; align-items:center; justify-content:center; min-height:48px; font-weight:500; border-bottom:3px solid transparent; text-decoration:none; color:#41556f; }
 .student-workspace .student-module-nav a[aria-current] { color:#08766f; border-bottom:3px solid #08766f; }
 .student-workspace .student-module-nav a:hover,.student-workspace .student-option:hover { background:#f4f7f9; }
@@ -70,7 +70,7 @@
 .student-workspace .practice-next[hidden] { display:none; }
 @media(max-width:700px) {
  .student-workspace-heading { gap:0 8px; }
- .student-workspace .student-module-nav { grid-template-columns:repeat(4,1fr) .7fr; gap:0; }
+ .student-workspace .student-module-nav { grid-template-columns:repeat(auto-fit,minmax(88px,1fr)); gap:0; }
  .student-workspace .student-module-nav a { font-size:14px; }
  .student-workspace .student-filters { grid-template-columns:repeat(2,minmax(0,1fr)); }
  .student-workspace .student-tag-chart li a { grid-template-columns:minmax(90px,2fr) minmax(70px,2fr) 60px; gap:8px; }
@@ -325,3 +325,25 @@ button.wrong-action-delete:hover:not(:disabled) { background:#fdecec; border-col
 .original-links { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; }
 .original-links a { display:flex; align-items:center; min-height:44px; padding:0 12px; }
 .student-wrong-actions .daily-go { padding:0 12px; }
+
+.drill,.campus-return,.campus-actions {color:#183d46;line-height:1.75;font-size:18px}
+.drill {max-width:980px;margin:24px auto;padding:24px;background:#fff;border:1px solid #c5dcda;border-radius:16px;box-shadow:0 6px 20px #173a410e}
+.drill-guide {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#f0faf7;border-left:5px solid #16766b}
+.drill-guide p {max-width:68%;margin:0}
+.drill h2,.drill h3 {margin:0 0 14px;color:#16443f}
+.drill fieldset {border:0;padding:12px 0}
+.drill label,.drill .practice-option {display:inline-flex;align-items:center;padding:8px 14px;margin:6px;border:1px solid #c5dcda;border-radius:8px;min-height:44px;min-width:44px;cursor:pointer}
+.drill .practice-option {display:flex;cursor:default;border:0;margin:0}
+.drill .practice-option p {margin:0 10px}
+.drill select,.drill textarea {padding:10px;border:1px solid #7fa8aa;background:white;color:#163438;font:inherit;min-height:46px;max-width:100%;margin-left:10px}
+.drill textarea {display:block;width:94%;min-height:100px;margin:12px 0}
+.drill button,.drill a,.campus-actions button,.campus-return,.drill-start,.campus-actions summary {display:inline-flex;align-items:center;justify-content:center;min-height:46px;min-width:46px;padding:8px 18px;margin:6px;border-radius:10px;border:1px solid #12685d;background:#12685d;color:white;text-decoration:none;font:inherit;cursor:pointer;box-sizing:border-box}
+.drill button.secondary,.campus-actions button,.campus-actions summary {background:white;color:#125b53}
+.student-workspace .drill input {width:44px;height:44px;min-width:44px;min-height:44px;flex:0 0 44px;margin-right:10px}
+.drill button:disabled {opacity:.55}
+.drill [role=status] {color:#93410a}
+.campus-return {position:sticky;top:0;z-index:100}
+.campus-actions:empty {min-height:1px}
+.campus-return[hidden] {display:none}
+.campus-actions details {display:inline-block}
+@media (max-width:760px){.drill {padding:14px}.drill label{flex-wrap:wrap}.drill-guide p{max-width:100%}}

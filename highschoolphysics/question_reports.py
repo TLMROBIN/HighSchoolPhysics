@@ -97,10 +97,14 @@ def button(conn, user, source, question_id, version, *, revision='', child='', l
 def _authorize(conn, user, source, qid, context, snapshot, assessment, visible_question_id):
     student, school = user['id'], user['school_id']
     if source == 'bank':
+        from .self_practice import blocked
+        if blocked(conn,qid,school):raise PermissionDenied('当前无法访问这道题')
         row = conn.execute('select 1 from questions where id=? and school_id=?', (qid, school)).fetchone()
     elif source in TRIAL_SOURCES:
         from .student_learning import owned_trial
         trial = owned_trial(conn, user, context)
+        if trial['source'] in ('self','studyagent','edusimu') and (trial['question_id']!=qid or trial['skipped_at_ms'] is not None):
+            raise PermissionDenied('无权提交此题反馈')
         if source == 'trial':
             return
         row = conn.execute("""select 1 from student_personal_wrongs

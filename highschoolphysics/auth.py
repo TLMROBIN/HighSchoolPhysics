@@ -56,7 +56,7 @@ class AuthService:
         user.pop("password_hash", None)
         return LoginResult(token=token, user=user)
 
-    def session_for_user(self, user_id, user_agent="", source="sso", *, commit=True):
+    def session_for_user(self, user_id, user_agent="", source="sso", *, commit=True, binding=None):
         if source not in ("sso", "campus_sso"):
             raise ValueError("Unsupported external session source")
         row = self.conn.execute(
@@ -75,6 +75,10 @@ class AuthService:
             """,
             (hash_token(token), row["id"], user_agent, expires_at, source),
         )
+        if binding and self.conn.execute("select 1 from pragma_table_info('auth_sessions') where name='integration_binding'").fetchone():
+            from .integration_protocol import sha, jcs
+            self.conn.execute("update auth_sessions set integration_binding=? where token_hash=?",
+                              (sha(jcs(list(binding))),hash_token(token)))
         audit_action = "campus_sso_login" if source == "campus_sso" else "sso_login"
         self._identity_audit(row["id"], audit_action, row["id"], {"user_agent": user_agent})
         if commit:
@@ -92,13 +96,14 @@ class AuthService:
         ).fetchone()
         return row["source"] if row else None
 
-    def logout(self, token, actor_id=None):
+    def logout(self, token, actor_id=None, *, commit=True):
         self.conn.execute(
             "update auth_sessions set revoked_at = current_timestamp where token_hash = ?",
             (hash_token(token),),
         )
         self._identity_audit(actor_id, "logout", actor_id, {})
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def user_from_token(self, token):
         if not token:

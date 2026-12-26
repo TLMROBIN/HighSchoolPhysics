@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from highschoolphysics.auth import AuthService
@@ -9,6 +10,7 @@ from tests.http_support import LivePhysicsServer
 
 
 class SsoPasswordHttpTests(unittest.TestCase):
+    @patch.dict("os.environ", INTEGRATION_PUBLIC_ORIGIN="https://school.example.test")
     def test_sso_password_flow_and_legacy_requirement_do_not_touch_local_credential(self):
         with tempfile.TemporaryDirectory() as tmp, LivePhysicsServer(Path(tmp) / 'http.sqlite3') as server:
             conn = connect(server.db_path)
@@ -27,7 +29,7 @@ class SsoPasswordHttpTests(unittest.TestCase):
             cookie = 'hsp_session=' + session.token
             status, headers, _ = server.request('GET', '/change-password', headers={'Cookie': cookie})
             self.assertEqual(status, 303)
-            self.assertEqual(headers['Location'], 'http://10.50.159.62/platform/')
+            self.assertEqual(headers['Location'], 'https://school.example.test/platform/')
             status, _, _ = server.post_json('/api/password/change', {'current_password':'anything','new_password':'NewPassword123'}, cookie)
             self.assertEqual(status, 409)
             status, _, _ = server.post_json('/api/password/reset', {'target_user_id':'user-admin','temporary_password':'NewPassword123'}, cookie)

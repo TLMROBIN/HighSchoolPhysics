@@ -205,6 +205,9 @@ def library(repo, user, batch_id='', paper_id='', search='', offset=0, page_size
         if not p:
             raise ResourceNotFound('试卷不存在')
         scoped_ids = [r[0] for r in c.execute('select question_id from paper_questions where paper_id=? order by position', (paper_id,))]
+    if user['role']=='student':
+        from .self_practice import blocked
+        rows=[r for r in rows if not blocked(c,r['id'],user['school_id'])]
     by_id = {r['id']: dict(r) for r in rows}
     ordered = [by_id[qid] for qid in scoped_ids if qid in by_id] if scoped_ids is not None else list(by_id.values())
     tag_map = tags_by_question(c, [r['id'] for r in ordered]) if tag_ids else None

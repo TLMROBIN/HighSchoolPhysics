@@ -361,39 +361,19 @@ def summary_for_starmap(
 ):
     if not peers:
         return {}
-    if viewed:
-        rows = c.execute(
-            '''select e.student_id, e.scope_key, e.sources_json, e.tag_ids_json, e.created_at
-               from student_weak_knowledge_events e
-               where e.school_id=? and e.student_id=?
-                 and not exists(
-                     select 1 from student_weak_knowledge_events newer
-                     where newer.student_id=e.student_id
-                       and newer.school_id=e.school_id
-                       and newer.scope_key=e.scope_key
-                       and newer.revision>e.revision
-                 )
-               order by e.created_at desc, e.scope_key''',
-            (school_id, viewed),
-        ).fetchall()
-    else:
-        marks = ','.join('?' for _ in peers)
-        rows = c.execute(
-            '''select e.student_id, e.scope_key, e.sources_json, e.tag_ids_json, e.created_at
-               from student_weak_knowledge_events e
-               where e.school_id=? and e.student_id in (%s)
-                 and not exists(
-                     select 1 from student_weak_knowledge_events newer
-                     where newer.student_id=e.student_id
-                       and newer.school_id=e.school_id
-                       and newer.scope_key=e.scope_key
-                       and newer.revision>e.revision
-                 )
-               order by e.created_at desc, e.scope_key'''
-            % marks,
-            [school_id, *peers],
-        ).fetchall()
-
+    from .wrong_causes import teacher_sources
+    target = [viewed] if viewed else peers
+    marks = ','.join('?' for _ in target)
+    rows=[]
+    seen=set()
+    for row in c.execute("""select * from student_weak_knowledge_events
+            where school_id=? and student_id in (%s) order by revision desc"""%marks,[school_id,*target]):
+        scope=(row['student_id'],row['scope_key'])
+        if scope in seen:continue
+        if (not viewed or audience!='student') and not teacher_sources(c,school_id,row['student_id'],row['sources_json']):continue
+        seen.add(scope)
+        rows.append(row)
+    rows.sort(key=lambda r:r['created_at'],reverse=True)
     stamp = None
     if cutoff is not None:
         from .learning_regions import _stamp as stamp

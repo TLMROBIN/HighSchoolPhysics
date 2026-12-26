@@ -1,7 +1,13 @@
+window.HSPUUID = function () {
+  const b=crypto.getRandomValues(new Uint8Array(16));
+  b[6]=(b[6]&15)|64;
+  b[8]=(b[8]&63)|128;
+  return Array.from(b,(v,i)=>([4,6,8,10].includes(i)?'-':'')+v.toString(16).padStart(2,'0')).join('');
+};
 (()=>{
  'use strict';
  const request=async(action,p)=>{const r=await fetch('api/learning/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});const d=await r.json();if(!r.ok||d.ok===false)throw Error(d.error?.message||d.message||'保存失败，请重试');return d.result||d;};
- const key=()=>globalThis.crypto?.randomUUID?.()||'request-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+ const key=window.HSPUUID;
  const payload=f=>{const p={};for(const[k,v]of new FormData(f)){if(k in p)p[k]=[].concat(p[k],v);else p[k]=v;}return p;};
  const wrongFilters=document.querySelector('[data-remember-wrong-filters]');
  const wrongResults=document.querySelector('[data-wrong-results]');
@@ -685,4 +691,165 @@
    const paperBtn=article.querySelector('[data-paper-checked]');if(paperBtn)paperBtn.hidden=true;
   }catch(err){out.textContent=err.message;button.disabled=false;}
  }));
+})();
+
+(function () {
+  'use strict';
+  const drill = document.querySelector('[data-drill]');
+  if (!drill) return;
+  const base = document.body.dataset.basePath || '';
+  const api = base + '/api/learning/practice/';
+  const bands = {basic:'基础',consolidate:'巩固',easy:'送分',advanced:'拔高',challenge:'挑战'};
+  const params = new URLSearchParams(location.search);
+  let current = null, selection = null, busy = false, retry = null;
+  const make = (name, value, parent) => {
+    const node = document.createElement(name);
+    if (value) node.textContent = value;
+    (parent || drill).append(node);
+    return node;
+  };
+  const button = (label, action, secondary) => {
+    const b = make('button',label);
+    b.type = 'button';
+    if (secondary) b.className = 'secondary';
+    b.onclick = action;
+    return b;
+  };
+  const message = value => {
+    let line = drill.querySelector('[role=status]');
+    if (!line) line = make('p');
+    line.setAttribute('role','status');
+    line.textContent = value;
+  };
+  const formula = html => {
+    const body = make('div');
+    body.className = 'question-content';
+    body.innerHTML = html;
+    if (window.HSPRenderQuestionMath) window.HSPRenderQuestionMath(body);
+  };
+  const send = async (endpoint, payload, ready) => {
+    if (busy) return;
+    busy = true;
+    const buttons = Array.from(drill.querySelectorAll('button'));
+    buttons.forEach(b => b.disabled = true);
+    const signature = endpoint + JSON.stringify(payload);
+    if (!retry || retry.signature !== signature) retry = {signature,id:window.HSPUUID()};
+    try {
+      const r = await fetch(api + endpoint, {cache:'no-store', method:payload?'POST':'GET',
+        headers:{'Content-Type':'application/json','X-Campus-Request':'1'},
+        body:payload?JSON.stringify(Object.assign({request_id:retry.id},payload)):undefined});
+      const result = await r.json();
+      if (!r.ok) {
+        if (r.status<500 && r.status!==429) retry=null;
+        throw Error(result.message);
+      }
+      retry=null;
+      busy=false;
+      ready(result);
+    } catch (e) {
+      message(e.message || '请检查网络后重试。');
+      if (retry && !buttons.length) button('重试',()=>send(endpoint,payload,ready));
+    } finally {busy=false;buttons.forEach(b=>b.disabled=false);}
+  };
+  function choose() {
+    current=null;
+    selection=null;
+    history.replaceState(null,'',base+'/app?module=drill');
+    send('filters',null,data=>{
+      drill.textContent='';
+      make('h2','按知识点和难度练习');
+      const code=make('select',null,make('label','知识点'));
+      code.add(new Option('请选择知识范围',''));
+      data.nodes.forEach(n=>code.add(new Option('　'.repeat(n.level-1)+n.name,n.code)));
+      const level=make('select',null,make('label','难度'));
+      level.add(new Option('不限难度',''));
+      data.bands.forEach(b=>level.add(new Option(bands[b],b)));
+      if (params.get('knowledge')) code.value=params.get('knowledge');
+      if (params.get('level')) level.value=params.get('level');
+      button('开始练习',()=>{
+        if (!code.value) return message('请先选一个知识点。');
+        selection={code:code.value,band:level.value||null};
+        draw(false);
+      });
+    });
+  }
+  function draw(skip) {
+    if (!selection) return choose();
+    const p=Object.assign({},selection);
+    if (skip) p.skip_trial_id=current.trial_id;
+    send('next',p,show);
+  }
+  function explain(s) {
+    make('h3','参考答案');
+    formula(s.answer_html);
+    if (s.selected_wrong.length) make('p','错选了 '+s.selected_wrong.join('、'));
+    if (s.missed.length) make('p','漏选了 '+s.missed.join('、'));
+    if (s.analysis_html) {make('h3','解析');formula(s.analysis_html);}
+    if (s.rubric_html) {make('h3','评分标准');formula(s.rubric_html);}
+    s.diagnostics.forEach(d=>make('p',d.key+'　'+d.option_explanation));
+  }
+  function finished(s,due) {
+    make('h3',current.outcome==='correct'?'本题已完成':'已加入错题本');
+    if (due) make('p','复习日期为 '+due+'。');
+    explain(s);
+    button(selection?'下一题':'选择知识点',()=>draw(false));
+    button('再做一次',()=>send('next',{question_id:current.question_id,version:current.version,again:true},d=>{selection=null;show(d);}),true);
+  }
+  function show(d) {
+    drill.textContent='';
+    if (!d.trial) {
+      history.replaceState(null,'',base+'/app?module=drill');
+      message('这组题已练完，换个难度或扩大知识范围');
+      button('重新选择',choose);
+      return;
+    }
+    current=d.trial;
+    const t=current, endpoint='trials/'+t.trial_id;
+    const nav=new URLSearchParams(location.search).get('nav_id');
+    history.replaceState(null,'',base+'/app?trial='+t.trial_id+(nav?'&nav_id='+nav:''));
+    make('h2',bands[t.band]+(t.estimated?'（预估）':''));
+    formula(t.stem_html);
+    if (d.state==='skipped') {message('本题已跳过。');button('选择知识点',choose);return;}
+    const links=make('div');
+    links.className='campus-actions';
+    Object.assign(links.dataset,{ref:'trial',question:t.question_id,record:t.trial_id});
+    if (d.state==='submitted' || t.outcome) {
+      if (t.answer) make('p','我的作答　'+t.answer);
+      if (d.solution) finished(d.solution,d.due);
+      else send(endpoint+'/reveal',{},s=>finished(s,null));
+      return;
+    }
+    const submit=p=>send(endpoint+'/submit',p,show);
+    if (['single_choice','multiple_choice'].includes(t.question_type)) {
+      const group=make('fieldset');
+      make('legend',t.question_type==='multiple_choice'?'多选题，请选出全部正确选项':'单选题',group);
+      t.options.forEach(o=>{
+        const label=make('label',null,group);
+        const input=make('input',null,label);
+        input.type=t.question_type==='multiple_choice'?'checkbox':'radio';
+        input.name='choice';input.value=o.key;
+        label.append(o.key);
+      });
+      button('提交答案',()=>{
+        const options=Array.from(group.querySelectorAll(':checked')).map(el=>el.value);
+        if (!options.length) return message('请先选择选项。');
+        submit({options});
+      });
+    } else {
+      const input=make('textarea');
+      input.placeholder='可以写下你的思路，也可以在纸上作答。';
+      input.maxLength=4000;
+      const reveal=button('查看参考答案和评分标准',()=>send(endpoint+'/reveal',{},s=>{
+        reveal.remove();
+        explain(s);
+        button('加入错题本',()=>submit({decision:'add_wrong',answer:input.value}));
+        button('已掌握，下一题',()=>send(endpoint+'/submit',{decision:'mastered',answer:input.value},()=>draw(false)),true);
+      }));
+      if (t.viewed) reveal.click();
+    }
+    if (selection) button('跳过，换一道',()=>draw(true),true);
+    else button('选择知识点',choose,true);
+  }
+  if (drill.dataset.drill) send('trials/'+drill.dataset.drill,null,show);
+  else choose();
 })();

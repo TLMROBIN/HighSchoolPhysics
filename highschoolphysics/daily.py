@@ -65,20 +65,21 @@ def group_category(g):
     return 'choice'
 
 
-def similar_events(conn, student_id, question_id):
+def similar_events(conn, student_id, wrong_id):
     """Submitted similar-question verifications linked to one wrong question."""
     try:
-        rows = conn.execute('''select t.submitted_at,t.outcome,t.question_type,t.viewed_at from daily_similar_links l
+        rows = conn.execute('''select t.submitted_at,t.outcome,t.question_type,t.viewed_at,t.purpose from daily_similar_links l
             join student_bank_trials t on t.id=l.trial_id
-            where l.student_id=? and l.question_id=? and t.outcome is not null and t.submitted_at is not null''',
-            (student_id, question_id)).fetchall()
-        return [(submitted, outcome) for submitted, outcome, kind, viewed in rows
-                if similar_purpose(kind, viewed, submitted) == 'verify']
+            where l.student_id=? and l.wrong_id=? and t.student_id=l.student_id and t.outcome is not null and t.submitted_at is not null''',
+            (student_id, wrong_id)).fetchall()
+        return [(submitted, outcome) for submitted, outcome, kind, viewed, purpose in rows
+                if similar_purpose(kind, viewed, submitted, purpose) == 'verify']
     except sqlite3.OperationalError:
         return []
 
 
-def similar_purpose(kind, viewed_at, submitted_at):
+def similar_purpose(kind, viewed_at, submitted_at, purpose='legacy'):
+    if purpose!='legacy':return purpose
     if kind in ('single_choice', 'multiple_choice') and viewed_at and learning.instant(viewed_at) < learning.instant(submitted_at):
         return 'learn'
     return 'verify'
@@ -95,6 +96,7 @@ def size(c, user):
 def _class_rates(c, user, groups):
     """Class first-attempt accuracy per (assessment, question) for the student's own class."""
     class_id = user.get('class_id') or ''
+    if not class_id:return {}
     wanted = {(w['assessment_id'], w['question_id']) for g in groups for w in g['members'] if not w.get('personal')}
     rates = {}
     for aid in sorted({a for a, _ in wanted}):
@@ -104,8 +106,8 @@ def _class_rates(c, user, groups):
             join assessment_participants p on p.assessment_id=r.assessment_id and p.student_id=r.student_id
             join users u on u.id=r.student_id
             where r.assessment_id=? and p.status='present' and r.outcome in ('correct','wrong','blank')
-              and (?='' or u.class_id=?)
-            group by r.question_id''', (aid, class_id, class_id)).fetchall()
+              and u.class_id=?
+            group by r.question_id''', (aid, class_id)).fetchall()
         for qid, rate, n in rows:
             if (aid, qid) in wanted and n:
                 rates[(aid, qid)] = rate
@@ -361,8 +363,8 @@ def plan(repo, user, all_groups, due):
             vacant = pol['daily_' + cat + '_limit'] - len(data[cat])
             if vacant <= 0:
                 continue
-            retries = [g for g in due if group_category(g) == cat and _is_retry_priority(g)]
-            extra = [g['id'] for g in pick(retries, {}, vacant, exclude=planned_group_ids)]
+            retries = [g for g in due if group_category(g) == cat]
+            extra = [g['id'] for g in pick(retries, _class_rates(c,user,retries), vacant, exclude=planned_group_ids)]
             if extra:
                 data[cat] = extra + data[cat]
                 changed = True
@@ -436,7 +438,8 @@ def similar_question(repo, user, w):
     if not ranked:
         return None
     ranked.sort(key=lambda r: (-r[0], r[1]))
-    return ranked[0][2]
+    from .self_practice import blocked
+    return next((qid for _,_,qid in ranked if not blocked(c,qid,user['school_id'])),None)
 
 
 def api(repo, user, action, p, groups, due):
@@ -486,7 +489,7 @@ def api(repo, user, action, p, groups, due):
         qid = similar_question(repo, user, w)
         if not qid:
             raise StateConflict('题库中暂时没有考查内容相似的题，请重做原题')
-        url = student_learning._api(repo, user, 'bank-start', {'question_id': qid, 'request_key': trial_key})['url']
+        url = student_learning._api(repo, user, 'bank-start', {'question_id': qid, 'request_key': trial_key}, similar=True)['url']
         tid = url.split('trial=', 1)[1]
         c.execute('insert into daily_similar_links values(?,?,?,?,?,?)',
                   ('similar-' + hashlib.sha256((uid + tid).encode()).hexdigest()[:20], uid, w['id'], w['question_id'], tid, learning.now()))
@@ -504,7 +507,7 @@ def _title(c, g):
 
 
 def _render_task_items(c, items, rates, attempts):
-    from .student_learning import original_link
+    from .student_learning import original_link, integration_buttons
     from .learning_views import form, hidden
     out = ['<ol class="daily-list">']
     for g, ok in items:
@@ -555,6 +558,8 @@ def _render_task_items(c, items, rates, attempts):
             actions += original_link('wrong', g['id'], 'today')
             if _eligible_member(g):
                 actions += form('daily-similar', hidden('wrong_id', g['id']) + '<button type="submit" class="secondary">换一道相似题复测</button>')
+        actions += ''.join(integration_buttons('wrong', w['question_id'], w['id'], w.get('part_label', ''))
+                           for w in g['members'])
         tags_html = (
             '<p class="daily-tags">'
             + ''.join(

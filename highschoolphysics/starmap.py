@@ -204,7 +204,7 @@ def build(repo, user, params=None):
         active_wrong_ids.update(
             r[0] for r in c.execute(
                 'select w.id from student_personal_wrongs w join student_bank_trials t on t.id=w.trial_id '
-                'where w.student_id=? and t.school_id=? '
+                'where w.student_id=? and t.student_id=w.student_id and t.school_id=? '
                 'and w.id not in (select wrong_id from student_mastered_wrongs where student_id=?) '
                 'and w.id not in (select wrong_id from student_deleted_wrongs where student_id=?)',
                 (viewed, school, viewed, viewed),

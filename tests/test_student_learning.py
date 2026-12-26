@@ -192,7 +192,7 @@ class StudentLearningTests(unittest.TestCase):
                 headers = {'Cookie': student, 'X-Forwarded-Prefix': '/physics'}
                 status, _, page = server.request('GET', '/exams?id=assess-week-1', headers=headers)
                 self.assertEqual(200, status)
-                self.assertIn(b'action="/api/student/question-reports"', page)
+                self.assertIn(b'action="/physics/api/student/question-reports"', page)
                 ticket = unescape(re.search(r'data-question-report="([^"]+)"', page.decode())[1])
                 origin = 'http://%s:%s' % server.address
                 endpoint = '/api/student/question-reports'

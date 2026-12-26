@@ -167,6 +167,7 @@ class DocumentMaintenanceTests(unittest.TestCase):
         outside.mkdir()
         (outside / "keep.txt").write_text("keep")
         link = self.root / "staging/upload-symlink"
+        link.parent.mkdir(parents=True, exist_ok=True)
         try:
             link.symlink_to(outside, target_is_directory=True)
         except OSError:

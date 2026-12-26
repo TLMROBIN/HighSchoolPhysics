@@ -244,7 +244,7 @@ class LearningTests(unittest.TestCase):
      status,_,page=server.request('GET',route,headers={'Cookie':cookie,'X-Forwarded-Prefix':'/physics'})
      self.assertEqual(status,200)
      self.assertIn('data-base-path="/physics"',page.decode())
-     self.assertIn('href="/teacher?module=progress"',page.decode())
+     self.assertIn('href="/physics/teacher?module=progress"',page.decode())
     _,student_cookie,_=server.login('stu_1001','student123')
     status,_,_=server.request('GET','/teacher?module=progress',headers={'Cookie':student_cookie})
     self.assertEqual(status,403)

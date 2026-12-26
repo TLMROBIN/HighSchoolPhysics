@@ -71,7 +71,7 @@ class DocumentHTTPTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         page = payload.decode("utf-8")
-        self.assertIn('href="/documents"', page)
+        self.assertIn('href="/physics/documents"', page)
         self.assertIn('data-base-path="/physics"', page)
 
         status, _, payload = self.server.request(
@@ -79,11 +79,11 @@ class DocumentHTTPTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         page = payload.decode("utf-8")
-        self.assertIn('src="/assets/document-import.js', page)
+        self.assertIn('src="/physics/assets/document-import.js', page)
         self.assertIn('data-actor-id="', page)
-        self.assertIn('href="/assets/document-import.css', page)
-        self.assertIn('href="/exams"', page)
-        self.assertIn('href="/logout"', page)
+        self.assertIn('href="/physics/assets/document-import.css', page)
+        self.assertIn('href="/physics/exams"', page)
+        self.assertIn('href="/physics/logout"', page)
         self.assertIn("旧 DOC 的转换版发送到 MinerU 官方 API", page)
         self.assertNotIn('value="mineru_local"', page)
 
@@ -103,8 +103,8 @@ class DocumentHTTPTests(unittest.TestCase):
             "GET", "/documents/review?task_id=%s" % task_id, headers={"Cookie": self.cookie, "X-Forwarded-Prefix": "/physics"}
         )
         self.assertEqual(status, 200)
-        self.assertIn(b'href="/exams"', payload)
-        self.assertIn(b'href="/logout"', payload)
+        self.assertIn(b'href="/physics/exams"', payload)
+        self.assertIn(b'href="/physics/logout"', payload)
 
     def test_unauthenticated_documents_redirect_is_compatible_with_proxy_prefix(self):
         status, headers, _ = self.server.request(
@@ -134,6 +134,7 @@ class DocumentHTTPTests(unittest.TestCase):
                 self.assertIn(expected_type, headers["Content-Type"])
                 self.assertGreater(len(payload), 0)
 
+    @patch.dict(os.environ, {"INTEGRATION_PUBLIC_ORIGIN":"https://physics.example.test"})
     def test_sso_login_redirect_keeps_proxy_prefix_in_callback_uri(self):
         conn = connect(self.server.db_path)
         try:
@@ -157,7 +158,7 @@ class DocumentHTTPTests(unittest.TestCase):
             headers={
                 "X-Forwarded-Prefix": "/physics",
                 "X-Forwarded-Proto": "https",
-                "X-Forwarded-Host": "physics.example.test",
+                "X-Forwarded-Host": "untrusted.example.test",
             },
         )
         self.assertEqual(status, 303)

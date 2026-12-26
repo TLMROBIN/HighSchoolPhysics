@@ -49,7 +49,7 @@ from .exporting import build_wrong_book_html
 from .exam_import import import_bundle, get_asset, stage_chunk, staged_bundle
 from .exam_views import render_exams, image_html
 from .repository import PhysicsRepository, dumps, loads
-from . import learning, learning_views, question_bank, question_reports
+from . import learning, learning_views, question_bank, question_reports, integration
 from .security import hash_password
 from .sso import OidcExchangeError, OidcUnavailable, exchange_oidc_code_for_claims
 from .public_assets import read_public_asset
@@ -70,11 +70,24 @@ DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
 
 
+def _platform_origin():
+    configured = integration.env("PUBLIC_ORIGIN")
+    try:
+        integration.wire.origin(configured)
+    except integration.Error:
+        return ""
+    return configured
+
+
 def ensure_database(path, demo_mode=False, *, milestone=None):
     conn = connect(path)
     try:
         if milestone:
             milestone("database_open")
+        if not learning.enabled(conn) and conn.execute(
+            "select 1 from sqlite_master where type='table' and name='users'"
+        ).fetchone() and conn.execute("select 1 from users limit 1").fetchone():
+            raise RuntimeError("现有数据库未启用学习模块，请先独立核查旧版数据迁移。")
         initialize_database(conn)
         if demo_mode:
             seed_demo_data(conn)
@@ -123,8 +136,10 @@ def render_layout(title, user, body, active="", question_math=False):
     is_campus_sso = bool(user and user.get("session_source") == "campus_sso")
     if is_campus_sso:
         toolbox_html = '<button class="toolbox-link" type="button" data-action="campus-toolbox-blocked" aria-label="于博的工具箱">于博的工具箱</button>'
+    elif _platform_origin():
+        toolbox_html = '<a class="toolbox-link" href="'+escape(_platform_origin())+'/platform/" aria-label="于博的工具箱，返回功能选择目录页">于博的工具箱</a>'
     else:
-        toolbox_html = '<a class="toolbox-link" href="http://10.50.159.62/platform/" aria-label="于博的工具箱，返回功能选择目录页">于博的工具箱</a>'
+        toolbox_html = ""
     user_text = ""
     if user:
         role_label = {
@@ -215,7 +230,7 @@ def render_change_password_page(user, error=""):
             f'<section class="panel"><p>当前入口不支持此跳转方式，如需修改密码请联系学校管理员。</p><a href="{escape(home)}">返回首页</a></section>',
             "account",
         )
-    return render_layout("账号管理", user, '<section class="panel"><p>本地密码已停用，请返回统一目录页管理统一账号。</p><a href="http://10.50.159.62/platform/">返回统一目录</a></section>', "account")
+    return render_layout("账号管理", user, '<section class="panel"><p>本地密码已停用，请返回统一目录页管理统一账号。</p><a href="'+escape(_platform_origin())+'/platform/">返回统一目录</a></section>', "account")
 
 
 def _pill_list(items, class_name="pill"):
@@ -3086,20 +3101,35 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         return True
 
+    def end_headers(self):
+        if getattr(self,"path","").split("?",1)[0] in ("/sso/login","/sso/callback","/sso/confirm","/sso","/logout"):
+            for name,value in (("Cache-Control","no-store"),("Referrer-Policy","no-referrer")):
+                if not any(h.lower().startswith(name.lower().encode()+b":") for h in self._headers_buffer):
+                    self.send_header(name,value)
+        super().end_headers()
+
     def log_message(self, format, *args):
         return
 
     def log_request(self, code="-", size="-"):
         requestline = getattr(self, "requestline", "")
         if "token=" in requestline:
+            requestline="GET /sso?token=[redacted] HTTP/1.1"
             sanitized = re.sub(r"([?&]token=)[^&\s]+", r"\1[redacted]", requestline)
             self.log_message('"%s" %s %s', sanitized, str(code), str(size))
             return
-        super().log_request(code, size)
+        return
+
+    def do_PUT(self):
+        if self._respond_while_starting():return
+        integration.handle(self)
 
     def do_GET(self):
         try:
             if self._respond_while_starting():
+                return
+            if integration.handles(self.path):
+                integration.handle(self)
                 return
             self._do_GET()
         except DomainError as error:
@@ -3175,11 +3205,15 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 self._send_json({'ok':True,'result':result})
                 return
             user = self._current_user(conn)
+            if path == "/app" and integration.launch(self,conn,user,parsed):
+                return
             if path in ("/change-password", "/sso/change-password"):
                 if user and user.get("session_source") == "campus_sso":
                     self._send_html(render_change_password_page(user))
+                elif _platform_origin():
+                    self._redirect(_platform_origin()+"/platform/")
                 else:
-                    self._redirect("http://10.50.159.62/platform/")
+                    self._send_error(HTTPStatus.SERVICE_UNAVAILABLE, "统一目录未配置，请联系管理员。")
             elif user and user["must_change_password"]:
                 self._redirect("/change-password")
             elif path == '/question-bank/reports':
@@ -3252,8 +3286,14 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     if not binding: raise InvalidRequest('题目没有文档图片')
                     revision_id=binding['current_revision_id'];document=binding['document']
                 asset_id=path.rsplit('/',1)[-1]
-                if asset_id not in visible_question_asset_ids(document,include_solution=bool(trial_id and (trial['viewed_at'] or trial['outcome']))):
+                if asset_id not in visible_question_asset_ids(document,child_key=trial["child_key"] if trial_id and trial["source"] in ("self","studyagent","edusimu") else None,include_solution=bool(trial_id and (trial['viewed_at'] or trial['outcome']))):
                     raise PermissionDenied('图片不属于该题目')
+                if trial_id and not revision_id and trial['source'] in ('self','studyagent','edusimu'):
+                    native=conn.execute("""select png from exam_assets where id=? and school_id=? and question_id=?
+                        and student_id is null and assessment_id is null""",(asset_id,user["school_id"],trial["question_id"])).fetchone()
+                    if not native:raise ResourceNotFound("题图不存在")
+                    self._send_document_bytes(native[0],"image/png",asset_id,inline=True)
+                    return
                 asset=self._load_export_asset(conn,user,asset_id,revision_id)
                 self._send_document_bytes(asset['data'],asset['mime_type'],asset_id,inline=True)
             elif path.startswith("/api/question-assets/"):
@@ -3329,7 +3369,18 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     repo = PhysicsRepository(conn)
                     if learning.enabled(conn):
                         params = parse_qs(parsed.query)
+                        codes={}
+                        if params.get("module",[""])[0] in ("bank","wrong"):
+                            codes={node["id"]:code for code,node in integration.sp.nodes(conn,user["school_id"]).items()}
+                            knowledge=params.get("knowledge",[""])[0]
+                            if knowledge.startswith("K."):
+                                params["knowledge"]=[next((k for k,v in codes.items() if v==knowledge), "unknown")]
+                            band=params.get("level",[""])[0]
+                            if band in integration.sp.LABELS:
+                                params["level"]=[integration.sp.LABELS[band]]
                         body = learning_views.student(repo, user, params, self._base_path())
+                        parent=getattr(self,"_campus_parent",None) or ""
+                        body='<div data-campus-parent="'+escape(parent)+'" data-codes="'+escape(dumps(codes))+'" data-origin="'+escape(_platform_origin())+'"></div>'+body+'<script src="/assets/campus-navigation.js" defer></script>'
                         self._send_html(render_layout("我的学习", user, body, "app", question_math=True), no_store='original' in params)
                     else:
                         self._send_html(render_student_app(user, repo.student_dashboard(user["id"]), conn))
@@ -3497,6 +3548,9 @@ class PhysicsHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             if self._respond_while_starting():
+                return
+            if integration.handles(self.path):
+                integration.handle(self)
                 return
             self._do_POST()
         except json.JSONDecodeError:
@@ -4303,17 +4357,11 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 user = self._current_user(conn)
                 if auth.session_source(token) == "sso":
                     provider = PhysicsRepository(conn).enabled_oidc_provider()
-                    if provider is not None:
+                    if provider is not None and _platform_origin():
                         issuer_path = urlparse(provider["issuer"]).path.rstrip("/")
-                        public_host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host")
-                        if public_host:
-                            public_scheme = "https" if self.headers.get("X-Forwarded-Proto") == "https" else "http"
-                            public_origin = "%s://%s" % (public_scheme, public_host)
-                            issuer = "%s%s" % (public_origin, issuer_path)
-                            post_logout_redirect_uri = "%s/directory-admin/api/auth/login" % public_origin
-                        else:
-                            issuer = provider["issuer"].rstrip("/")
-                            post_logout_redirect_uri = "http://10.50.159.62/directory-admin/api/auth/login"
+                        public_origin = _platform_origin()
+                        issuer = public_origin + issuer_path
+                        post_logout_redirect_uri = public_origin + "/directory-admin/api/auth/login"
                         params = urlencode(
                             {
                                 "client_id": provider["client_config"]["client_id"],
@@ -4322,9 +4370,12 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                             }
                         )
                         target = "%s/protocol/openid-connect/logout?%s" % (issuer, params)
-                auth.logout(token, user["id"] if user else None)
+                auth.logout(token, user["id"] if user else None,commit=False)
+            updates=integration.clear_login(self.headers,conn,True)
+            conn.commit()
             self.send_response(HTTPStatus.SEE_OTHER)
             self.send_header("Location", target)
+            for line in updates:self.send_header("Set-Cookie",line)
             self.send_header("Set-Cookie", "hsp_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
             self.send_header("Set-Cookie", "hsp_id_token_hint=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
             self.end_headers()
@@ -4364,11 +4415,12 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             if provider is None:
                 self._send_error(HTTPStatus.NOT_FOUND, "SSO provider is not configured")
                 return
-            forwarded_prefix = (self.headers.get("X-Forwarded-Prefix") or "").rstrip("/")
-            redirect_uri = "%s://%s/sso/callback" % (
-                "https" if self.headers.get("X-Forwarded-Proto") == "https" else "http",
-                "%s%s" % (self.headers.get("X-Forwarded-Host") or self.headers.get("Host"), forwarded_prefix),
-            )
+            from . import integration_flow
+            query=parse_qs(urlparse(self.path).query,keep_blank_values=True)
+            if "resume" in query:
+                self._redirect(integration_flow.authorize(conn,repo,provider,query,integration.cookies(self.headers)))
+                return
+            redirect_uri=integration_flow.callback_uri()
             with auth_stage("oidc_state_write"):
                 login = repo.start_sso_login(provider["id"], redirect_uri)
             target = login["authorization_url"]
@@ -4376,37 +4428,47 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 target += "&kc_action=UPDATE_PASSWORD"
             auth_outcome("redirect")
             self._redirect(target)
+        except integration.Error as exc:
+            self._send_json(exc.data,exc.status,no_store=True)
         finally:
             conn.close()
 
     def _handle_sso_callback(self, parsed):
-        query = parse_qs(parsed.query)
-        code = (query.get("code") or [""])[0]
-        state = (query.get("state") or [""])[0]
-        if not code or not state:
-            self._send_error(HTTPStatus.BAD_REQUEST, "Missing SSO callback parameters")
-            return
+        query=parse_qs(parsed.query,keep_blank_values=True)
         conn = self._auth_connection()
         try:
-            state_row = conn.execute(
-                "select * from sso_login_states where state = ?",
-                (state,),
-            ).fetchone()
+            from . import integration_flow
+            integration.require(set(query)<={"code","state","session_state","iss","error","error_description","error_uri"}
+                and all(len(v)==1 for v in query.values()) and query.get("state"),"state_invalid")
+            state=query["state"][0]
+            code=query.get("code",[""])[0]
+            state_row=conn.execute("select * from sso_login_states where state=? and id not like 'sso-flow-%'",(state,)).fetchone()
             if state_row is None:
-                self._send_error(HTTPStatus.BAD_REQUEST, "Invalid SSO state")
+                target,updates=integration_flow.callback(self,conn,PhysicsRepository(conn),query,state)
+                if not target:
+                    self._send_html('<!doctype html><meta charset="utf-8"><a href="/sso/login?resume='+updates+'&amp;interactive=1">确认本人身份继续</a><a href="/app">返回首页</a>',no_store=True)
+                    return
+                self.send_response(303)
+                self.send_header("Location",target)
+                for header in updates:self.send_header("Set-Cookie",header)
+                self.end_headers()
                 return
+            integration.require(state_row["redirect_uri"]==integration_flow.callback_uri(),"state_invalid")
             provider = conn.execute(
                 "select * from auth_provider_configs where id = ?",
                 (state_row["provider_config_id"],),
             ).fetchone()
-            if provider is None:
+            if provider is None or not provider["enabled"]:
                 self._send_error(HTTPStatus.BAD_REQUEST, "Invalid SSO provider")
                 return
             repo = PhysicsRepository(conn)
             client_config = json.loads(provider["client_config_json"])
-            client_secret = repo._provider_secret_store().decrypt(provider["secret_ciphertext"])
+            client_secret = repo._provider_secret_store().decrypt(provider["secret_ciphertext"]) if provider["secret_ciphertext"] else ""
             with auth_stage("oidc_state_claim"):
                 repo.claim_sso_callback(state)
+            integration.require(code and "error" not in query,"state_invalid")
+            integration.require(query.get("iss",[provider["issuer"]])==[provider["issuer"]],"state_invalid")
+            client_config.update(issuer=provider["issuer"],nonce=state_row["nonce"])
             claims, id_token_hint = exchange_oidc_code_for_claims(
                 client_config,
                 client_secret,
@@ -4418,9 +4480,13 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             with auth_stage("oidc_binding"):
                 result = repo.complete_sso_callback(state, claims, claimed=True, commit=False)
             with auth_stage("session_write"):
-                session = AuthService(conn).session_for_user(
+                auth=AuthService(conn)
+                old=auth.user_from_token(self._session_token())
+                if old:auth.logout(self._session_token(),old["id"],commit=False)
+                updates=integration.clear_login(self.headers,conn)
+                session = auth.session_for_user(
                     result["user"]["id"], self.headers.get("User-Agent", ""),
-                    commit=False,
+                    commit=False,binding=(claims["iss"],claims["sub"]),
                 )
                 conn.commit()
             auth_outcome("success")
@@ -4429,14 +4495,17 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             self.send_header("Location", target)
             self.send_header(
                 "Set-Cookie",
-                "hsp_session=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000" % session.token,
+                integration.cookie("hsp_session",session.token,2592000),
             )
+            for line in updates:self.send_header("Set-Cookie",line)
             if id_token_hint:
                 self.send_header(
                     "Set-Cookie",
-                    "hsp_id_token_hint=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000" % id_token_hint,
+                    integration.cookie("hsp_id_token_hint",id_token_hint,2592000),
                 )
             self.end_headers()
+        except integration.Error as exc:
+            self._send_json(exc.data,exc.status,no_store=True)
         except OidcUnavailable:
             auth_outcome("idp_unavailable")
             self._send_error(HTTPStatus.SERVICE_UNAVAILABLE, "统一认证暂不可用，请从登录入口重新发起。")
@@ -4625,12 +4694,16 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         conn = self._auth_connection()
         try:
             with auth_stage("campus_binding"):
-                user = confirm_campus_login(conn, ticket)
+                user = confirm_campus_login(conn, ticket,commit=False)
+                old=self._current_user(conn)
+                if old:AuthService(conn).logout(self._session_token(),old["id"],commit=False)
+                updates=integration.clear_login(self.headers,conn)
+                binding=conn.execute("select school_id,external_id from campus_accounts where user_id=? and external_id is not null",(user["id"],)).fetchall()
             with auth_stage("session_write"):
                 session = AuthService(conn).session_for_user(
                     user["id"],
                     self.headers.get("User-Agent", ""),
-                    source="campus_sso",
+                    source="campus_sso",binding=binding[0] if len(binding)==1 else None,
                 )
         except CampusLoginError as exc:
             auth_outcome("idp_unavailable" if exc.status == 503 else "identity_rejected")
@@ -4664,6 +4737,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             "Set-Cookie",
             self._format_cookie("hsp_id_token_hint", "", path="/", max_age=0, secure=secure),
         )
+        for line in updates:self.send_header("Set-Cookie",line)
         self.send_header("Set-Cookie", clear_confirm)
         self.end_headers()
 
@@ -4682,6 +4756,9 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         if user:
             source = auth.session_source(token)
             user["session_source"] = source
+            if source in ("sso","campus_sso") and learning.enabled(conn):
+                from .security import hash_token
+                user["integration_binding"]=conn.execute("select integration_binding from auth_sessions where token_hash=?",(hash_token(token),)).fetchone()[0]
             if source in ("sso", "campus_sso"):
                 # Password requirements belong to the identity provider for SSO sessions.
                 user["must_change_password"] = False
@@ -4724,31 +4801,13 @@ class PhysicsHandler(BaseHTTPRequestHandler):
 
     def _send_html(self, content, status=HTTPStatus.OK, *, no_store=False):
         base_path = self._base_path()
-        if base_path:
-            content = re.sub(r"<body(?=[ >])", '<body data-base-path="%s"' % html.escape(base_path, quote=True), content, count=1, flags=re.IGNORECASE)
-
-            def strip_proxy_prefix(match):
-                value = match.group(3)
-                if value == base_path:
-                    value = "/"
-                elif value.startswith(base_path + "/"):
-                    value = value[len(base_path) :]
-                return "%s=%s%s%s" % (match.group(1), match.group(2), value, match.group(2))
-
-            # Production nginx adds /physics to root-relative href/src/action
-            # attributes. Normalize links from views that already received the
-            # forwarded prefix so the public path is only prefixed once.
-            content = re.sub(
-                r"\b(href|src|action)=([\"'])(/(?!/)[^\"']*)\2",
-                strip_proxy_prefix,
-                content,
-                flags=re.IGNORECASE,
-            )
+        from .html_prefix import prefix
+        content=prefix(content,base_path)
         encoded = content.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        if no_store:
-            self.send_header("Cache-Control", "private, no-store")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
@@ -4808,8 +4867,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
     def _redirect(self, target):
         # The production reverse proxy owns the public /physics prefix through
         # proxy_redirect. Keep internal Location values rooted at the app so
-        # nginx adds that prefix exactly once. X-Forwarded-Prefix is still used
-        # to build the SSO callback URI and the page's data-base-path.
+        # nginx adds that prefix exactly once. OIDC always uses the configured origin.
         self.send_response(HTTPStatus.SEE_OTHER)
         self.send_header("Location", target)
         self.end_headers()
@@ -5348,6 +5406,8 @@ def run(
             ).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             PhysicsHandler.release_revision = ""
+        stop=Event()
+        Thread(target=integration.maintenance,args=(db_path,stop),daemon=True).start()
         ready.set()
         milestone("startup_ready")
         print("HighSchoolPhysics running at http://%s:%s" % (host, server.server_port), flush=True)
@@ -5356,6 +5416,7 @@ def run(
     except KeyboardInterrupt:
         pass
     finally:
+        if ready.is_set():stop.set()
         server.shutdown()
         server.server_close()
         PhysicsHandler.startup_ready = None

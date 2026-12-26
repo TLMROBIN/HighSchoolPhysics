@@ -124,6 +124,9 @@ def enqueue(repo,qid,data):
 def eligible_input(repo, school_id, qid, fp, wrong_id=None):
     """Reconstruct only from current, effective wrong-book evidence."""
     c = repo.conn
+    from .self_practice import blocked
+    if blocked(c,qid,school_id):
+        return None
     for snapshot in c.execute("""select distinct s.* from wrong_questions w
             join assessment_sessions a on a.id=w.assessment_id and a.school_id=w.school_id
             join student_responses r on r.id=w.response_id and r.student_id=w.student_id
@@ -143,7 +146,7 @@ def eligible_input(repo, school_id, qid, fp, wrong_id=None):
     for trial in c.execute("""select distinct t.document_json,t.child_key from student_personal_wrongs w
             join student_bank_trials t on t.id=w.trial_id and t.student_id=w.student_id
             join users u on u.id=w.student_id and u.school_id=t.school_id and u.status='active'
-            where t.school_id=? and t.question_id=? and t.outcome in ('wrong','blank')
+            where t.source in ('legacy','bank','similar') and t.school_id=? and t.question_id=? and t.outcome in ('wrong','blank')
               and t.submitted_at is not null and (? is null or w.id=?)
               and not exists(select 1 from student_deleted_wrongs d where d.wrong_id=w.id and d.student_id=w.student_id)
             """, (school_id, qid, wrong_id, wrong_id)):
@@ -161,6 +164,8 @@ def owned_target(repo,user,p):
     qid=str(p.get('question_id') or g['anchor']['question_id'])
     w=next((w for w in g['members'] if w['question_id']==qid),None)
     if not w: raise PermissionDenied('不能诊断其他学生或其他题目')
+    if w.get('personal') and w.get('source') in ('self','studyagent','edusimu'):
+        raise PermissionDenied('自主练习请对照参考答案复习')
     if w.get('personal'):
         data=question_input(repo,qid,trial=w)
     else: data=question_input(repo,qid,snapshot=w['snapshot'])
@@ -428,6 +433,9 @@ def assisted_today(c,student,qid):
     return any(day(r[0])==datetime.now(TZ).date() for r in rows)
 
 def panel(wrong_id,members,extra_html=''):
+    members=[w for w in members if w.get("source") not in ("self","studyagent","edusimu")]
+    if not members:
+        return extra_html
     options=''.join('<option value="%s">%s</option>'%(escape(w['question_id'],quote=True),escape(w.get('part_label') or '本题')) for w in members)
     return '<details class="diagnosis-panel" data-diagnosis-wrong="%s"><summary>选择进行错题诊断（可选）</summary><p>粗略诊断：少量检查，先找线索。精细诊断：在受阻处追问前置理解与应用。全程点选，随时可以收起。</p><label>诊断范围<select data-diagnosis-target>%s</select></label><div data-diagnosis-body aria-live="polite"></div>%s</details>'%(escape(wrong_id,quote=True),options,extra_html)
 

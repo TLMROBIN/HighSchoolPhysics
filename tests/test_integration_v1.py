@@ -1,0 +1,754 @@
+import json
+import os
+import tempfile
+import unittest
+import uuid
+from datetime import datetime, timezone
+from email.message import Message
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlsplit, parse_qs
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jsonschema import Draft202012Validator
+
+from highschoolphysics import (
+    integration as api,
+    integration_protocol as wire,
+    integration_resources as resources,
+    integration_receipts as receipts,
+    integration_identity as identity,
+    integration_flow as flow,
+    self_practice as sp,
+    db,
+    learning,
+    sso,
+)
+from highschoolphysics.auth import AuthService
+from highschoolphysics.html_prefix import prefix
+from highschoolphysics.repository import PhysicsRepository
+from tests.http_support import LivePhysicsServer
+from tests.test_self_practice import question, SCHOOL, CODE, TEACHER, req
+
+FIX = Path(__file__).with_name("fixtures")
+EXAMPLES = (FIX / "integration_v1.json").read_bytes()
+DATA = wire.parse(EXAMPLES)
+VECTOR = DATA[0][1]
+ISSUER = "https://id.example.test/r"
+HOST = "http://127.0.0.1:18080"
+HANDOFF = "/api/internal/v1/handoffs"
+
+
+def secret(n):
+    return bytes([n]) * 32
+
+
+def signed(raw, nonce, stamp, path=HANDOFF, status=None, request=None):
+    signature = wire.signature(secret(4), "edusimu", "hsp", stamp, nonce, path, raw, status, request)
+    headers = Message()
+    for k, v in zip(
+        ("From", "To", "Time", "Nonce", "Signature"), ("edusimu", "hsp", str(stamp), nonce, signature)
+    ):
+        headers["X-Integration-" + k] = v
+    return headers
+
+
+ENV = dict(
+    INTEGRATION_SCHOOL_ID=SCHOOL,
+    INTEGRATION_USER_KEYS="*",
+    INTEGRATION_PUBLIC_ORIGIN=HOST,
+    INTEGRATION_IDENTITY_FILE="",
+    HSP_SELF_PRACTICE_ENABLED="1",
+    INTEGRATION_ENABLED="1",
+    INTEGRATION_RECEIPTS_ENABLED="1",
+    INTEGRATION_RECOMMENDATIONS_ENABLED="1",
+    INTEGRATION_HANDOFF_ENABLED="1",
+    INTEGRATION_CAMPUS_BRIDGE_ENABLED="1",
+    INTEGRATION_LOCAL_KEY=wire.opaque(secret(3)),
+    INTEGRATION_HSP_EDUSIMU_KEY=wire.opaque(secret(4)),
+    INTEGRATION_HSP_STUDYAGENT_KEY=wire.opaque(secret(5)),
+    INTEGRATION_ALLOW_INTRANET_HTTP="1",
+    INTEGRATION_HTTP_ORIGINS="http://127.0.0.1:18000,http://127.0.0.1:18002",
+    INTEGRATION_STUDYAGENT_BASE_URL="http://127.0.0.1:18002",
+    INTEGRATION_EDUSIMU_BASE_URL="http://127.0.0.1:18000",
+)
+
+
+class Contract(unittest.TestCase):
+    def test_hashes_58_round_trips_and_closed_objects(self):
+        raw = (FIX / "integration_v1.schema.json").read_bytes()
+        self.assertEqual("6689145cd340f6debec130066a50f114677cf6b96bbabee1674dac88fd00a4f4", wire.sha(raw))
+        self.assertEqual(
+            "6ff5f7cc975004c944318e6d68b75172c09de729593aa0fae891100fc52c6b20", wire.sha(EXAMPLES)
+        )
+        self.assertEqual(
+            raw, Path(sp.__file__).with_name("data").joinpath("integration_v1.schema.json").read_bytes()
+        )
+        Draft202012Validator.check_schema(json.loads(raw))
+        self.assertEqual(58, len(DATA))
+        self.assertEqual(wire.CODES, {r["stable_code"] for r in sp.MANIFEST})
+        self.assertEqual(158, len(wire.CODES))
+        for kind, p in DATA:
+            with self.subTest(kind=kind):
+                wire.validate(kind, p)
+                self.assertEqual(p, wire.parse(wire.jcs(p)))
+                with self.assertRaises(wire.Error):
+                    wire.validate(kind, dict(p, unexpected_field=True))
+                for k in p:
+                    if (
+                        k
+                        in ("parent_id", "parameters", "again", "version", "limit", "skip_trial_id", "answer")
+                        or kind == "ParameterSchema"
+                    ):
+                        continue
+                    with self.assertRaises(wire.Error, msg=kind + "." + k):
+                        wire.validate(kind, {a: v for a, v in p.items() if a != k})
+
+    def test_invalid_variants(self):
+        for raw in [
+            b'{"v":1,"v":1}',
+            b'{"x":[1,NaN]}',
+            b'{"a":1e999}',
+            b'"\xff"',
+            b'"\x03"',
+            b'"\\ud800"',
+            b"9007199254740992",
+        ]:
+            with self.assertRaises(wire.Error):
+                wire.parse(raw)
+        for k, v in [
+            ("Int", True),
+            ("Int", 1.0),
+            ("Id", "x\n"),
+            ("Code", "K.PEP2019.R1.C00"),
+            ("Opaque", "A" * 42 + "B"),
+            ("Create", dict(VECTOR, epoch_hash=None)),
+            ("Create", dict(VECTOR, identity=dict(VECTOR["identity"], integration_auth="oidc"))),
+            ("Create", dict(VECTOR, nav_id=str(uuid.uuid4()))),
+            ("Create", dict(VECTOR, target=dict(VECTOR["target"], version="anim:" + "a" * 64))),
+            ("Identity", dict(VECTOR["identity"], campus_external_id="")),
+            ("Receipt", dict(dict(DATA)["Receipt"], day="2027-02-29")),
+            ("Context", {"context": DATA[3][1]["context"]}),
+            ("Resume", dict(dict(DATA)["Resume"], nav_id=VECTOR["nav_id"], back_id=VECTOR["nav_id"])),
+        ]:
+            with self.assertRaises(wire.Error, msg=k):
+                wire.validate(k, v)
+
+    @patch.dict(os.environ, ENV)
+    def test_frozen_bytes(self):
+        raw = wire.jcs(VECTOR).encode()
+        digest = wire.sha(raw)
+        self.assertEqual("684817f01bb4450585b7c8b1fa67fc0c1b91c6389a5eae02ec76857ce78ecb4d", digest)
+        nonce = wire.opaque(secret(0))
+        stamp = 1800000000
+        self.assertEqual(
+            "27bd6c679d97927819bba71046d2df1a9f8082b759ae82f62b4ec2b20b05b433",
+            wire.signature(secret(4), "edusimu", "hsp", stamp, nonce, HANDOFF, raw),
+        )
+        ticket = api.ticket(dict(VECTOR, body_hash=digest))
+        self.assertEqual("b32c7c98deb30cddc7765e0ba96855121fa6157e99d4d1be676c17ae959e04c0", wire.sha(ticket))
+        created = dict(DATA)["Created"]
+        self.assertEqual(created["handoff_id"], ticket)
+        self.assertEqual(
+            "5863051753bf94754f1671d183db8a1666e08e42a5ca29fff5903b7f0501210e",
+            wire.signature(
+                secret(4), "hsp", "edusimu", stamp, nonce, HANDOFF, wire.jcs(created).encode(), 200, raw
+            ),
+        )
+        self.assertEqual(wire.sha(wire.opaque(secret(1))), VECTOR["epoch_hash"])
+        self.assertEqual(
+            VECTOR["proof_hash"],
+            wire.sha(
+                wire.prf(
+                    secret(2),
+                    "proof-v1",
+                    "edusimu",
+                    "hsp",
+                    VECTOR["nav_id"],
+                    VECTOR["issued_ms"],
+                    VECTOR["epoch_hash"],
+                )
+            ),
+        )
+
+    @patch.dict(os.environ, ENV)
+    def test_signature_response_duplicate_and_time(self):
+        nonce = wire.opaque()
+        stamp = wire.ms() // 1000
+        h = signed(b"{}", nonce, stamp)
+        self.assertEqual(("edusimu", nonce), wire.verify(h, HANDOFF, b"{}"))
+        for bad, raw in [
+            (h, b"{} "),
+            (signed(b"{}", nonce, stamp - 61), b"{}"),
+            (signed(b"{}", nonce, stamp, path="/other"), b"{}"),
+        ]:
+            with self.assertRaises(wire.Error):
+                wire.verify(bad, HANDOFF, raw)
+        h["X-Integration-Time"] = str(stamp)
+        with self.assertRaises(wire.Error):
+            wire.verify(h, HANDOFF, b"{}")
+        response = signed(b"{}", nonce, stamp, status=200, request=b"request")
+        wire.verify(response, HANDOFF, b"{}", 200, b"request", ("edusimu", nonce))
+        for args in [
+            (201, b"request", ("edusimu", nonce)),
+            (200, b"request ", ("edusimu", nonce)),
+            (200, b"request", ("studyagent", nonce)),
+        ]:
+            with self.assertRaises(wire.Error):
+                wire.verify(response, HANDOFF, b"{}", *args)
+
+    def test_byte_preserving_html_parser(self):
+        raw = """<body><a href='/app?a=1&amp;b=2#q-A' data-src="/api/x"><form action = "/sso/confirm">
+<img src=/assets/x><a href="/"><script>const s='href="/app"';</script><!-- href="/login" -->"""
+        expected = (
+            raw.replace("<body>", '<body data-base-path="/physics">')
+            .replace("'/app?", "'/physics/app?")
+            .replace('"/sso/', '"/physics/sso/')
+            .replace("=/assets/", "=/physics/assets/")
+            .replace('href="/"', 'href="/physics/"')
+        )
+        self.assertEqual(expected, prefix(raw, "/physics"))
+        for url in (
+            "/studyagent/student",
+            "/edusimu/",
+            "/platform/",
+            "/auth/",
+            "/physics/app",
+            "//host/app",
+            "https://host/app",
+            "app?module=bank",
+        ):
+            markup = '<a href="' + url + '">'
+            self.assertEqual(markup, prefix(markup, "/physics"))
+
+    @patch.dict(os.environ, ENV)
+    def test_canonical_paths_origin_and_cookies(self):
+        wire.path("/physics/app?practice=x&queue=a%2Cb&back=today#q-1")
+        for value in (
+            "/physics/app?trial=a&trial=b",
+            "/physics/app?start_question=x",
+            "/physics/app?practice=x&queue=a,b",
+            "/physics/app?module=bank&search=foo",
+            "/physics/app?module=wrong&url=x",
+            "/studyagent/student",
+            "//physics/app",
+            "/physics/app?trial=%252e%252e",
+            "/physics/app?trial=x#other",
+            "/physics/app?trial=x&practice=y",
+            "/physics/app?trial=%78",
+        ):
+            with self.assertRaises(wire.Error):
+                wire.path(value, True)
+        wire.origin("http://127.0.0.1:18000", True)
+        for url in [
+            "http://localhost:18000",
+            "http://127.1:18000",
+            "http://127.0.0.1:18000/",
+            "http://0.0.0.0:8000",
+            "http://169.254.1.1:8000",
+            "http://example.test",
+            "https://a@example.test",
+        ]:
+            with self.assertRaises(wire.Error):
+                wire.origin(url, True)
+        h = Message()
+        h["Cookie"] = api.EPOCH + "=" + wire.opaque()
+        h["Cookie"] = api.EPOCH + "=" + wire.opaque()
+        with self.assertRaises(wire.Error):
+            api.cookies(h)
+
+    def test_signed_oidc_only(self):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+        claims = dict(sub="s1", iss=ISSUER, aud="highschoolphysics", nonce="n", exp=wire.ms() // 1000 + 120)
+        cfg = dict(issuer=ISSUER, client_id=claims["aud"])
+
+        def token(data):
+            return jwt.encode(data, key, algorithm="RS256", headers={"kid": "one"})
+
+        with patch.object(sso, "_read_json", return_value={"keys": [dict(jwk, kid="one")]}):
+            self.assertEqual(claims, sso.verify_id_token(cfg, token(claims), "n"))
+            for changes in (
+                dict(iss="different"),
+                dict(aud="other"),
+                dict(exp=0),
+                dict(sub=""),
+                dict(nonce="wrong"),
+                dict(azp="other"),
+            ):
+                with self.assertRaises(sso.OidcExchangeError):
+                    sso.verify_id_token(cfg, token(dict(claims, **changes)), "n")
+            with self.assertRaises(sso.OidcExchangeError):
+                sso.verify_id_token(cfg, token(claims)[:-8] + "aaaaaaaa", "n")
+
+
+class Handoff(unittest.TestCase):
+    def setUp(self):
+        for ctx in (patch.dict(os.environ, ENV), patch.object(identity, "scid", return_value="school1")):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        c = self.c = db.connect(":memory:")
+        self.addCleanup(c.close)
+        db.initialize_database(c)
+        db.seed_demo_data(c)
+        learning.migrate(c)
+        self.repo = PhysicsRepository(c)
+        self.q = question(self.repo)
+        self.repo.save_oidc_provider_config(
+            "user-admin",
+            "test",
+            ISSUER,
+            "highschoolphysics",
+            "",
+            ISSUER + "/authorize",
+            ISSUER + "/token",
+            enabled=True,
+        )
+        c.execute(
+            "insert into identity_accounts(id,user_id,provider,issuer,subject,status) values('binding','stu-1001','oidc',?,'s1','active')",
+            (ISSUER,),
+        )
+        c.execute(
+            "insert into campus_accounts(school_id,external_id,number,user_id) values('school1','ext1','n1','stu-1001')"
+        )
+        c.commit()
+        self.who = dict(VECTOR["identity"], school_id=SCHOOL)
+        self.p = dict(VECTOR, identity=self.who, target=dict(app="hsp", question_id=self.q, version="q:1"))
+        self.consume = dict(dict(DATA)["Consume"], target_path="/physics/app?start_question=" + self.q)
+        self.jar = {
+            api.EPOCH: wire.opaque(secret(1)),
+            api.PROOF + self.p["nav_id"]: wire.prf(
+                secret(2),
+                "proof-v1",
+                "edusimu",
+                "hsp",
+                VECTOR["nav_id"],
+                VECTOR["issued_ms"],
+                VECTOR["epoch_hash"],
+            ),
+        }
+        self.clock = patch.object(api, "ms", return_value=VECTOR["issued_ms"])
+        self.time = self.clock.start()
+        self.addCleanup(self.clock.stop)
+
+    def create(self, p=None):
+        d = p or self.p
+        with self.c:
+            self.c.execute("begin immediate")
+            return api.create(self.repo, "edusimu", d, wire.jcs(d).encode())["handoff_id"]
+
+    def use(self, hid, jar=None, user=None, body=None):
+        lines = []
+        with self.c:
+            self.c.execute("begin immediate")
+            result = api.consume(
+                self.repo, user, hid, body or self.consume, self.jar if jar is None else jar, True, lines
+            )
+        return result, lines
+
+    def count(self):
+        return [
+            self.c.execute("select count(*) from " + k).fetchone()[0]
+            for k in ("auth_sessions", "student_bank_trials", "student_personal_wrongs", "student_responses")
+        ]
+
+    def test_bridge_over_old_account_replay_and_navigation(self):
+        old = AuthService(self.c).session_for_user("stu-1002", source="campus_sso")
+        token = self.create()
+        self.time.return_value += 298
+        self.assertEqual(token, self.create())
+        with self.assertRaises(wire.Error):
+            self.create(dict(self.p, issued_ms=self.p["issued_ms"] + 1))
+        self.time.return_value = self.p["issued_ms"] + 119999
+        result, lines = self.use(token, dict(self.jar, hsp_session=old.token), old.user)
+        self.assertIsNone(result["session"])
+        self.assertIsNone(AuthService(self.c).user_from_token(old.token))
+        self.assertIn("hsp_id_token_hint=;", lines[1])
+        new = lines[0].split(";")[0].split("=")[1]
+        user = AuthService(self.c).user_from_token(new)
+        self.assertEqual(user["id"], "stu-1001")
+        user["session_source"] = "campus_sso"
+        self.assertEqual(result, self.use(token, user=user)[0])
+        self.assertEqual([2, 1], self.count()[:2])
+        self.assertEqual("edusimu", self.c.execute("select source from student_bank_trials").fetchone()[0])
+        self.assertEqual(result["path"], api.frame(self.c, self.p["nav_id"])["dest"])
+        self.assertEqual(
+            (None, None, None, None),
+            tuple(
+                self.c.execute(
+                    "select payload_json,proof_hash,epoch_hash,proof_expires_ms from integration_handoff"
+                ).fetchone()
+            ),
+        )
+        self.assertIsInstance(self.use(token)[0], wire.Error)
+        self.assertEqual([2, 1], self.count()[:2])
+        with self.assertRaises(wire.Error):
+            self.create()
+        self.time.return_value += 300000
+        with self.assertRaises(wire.Error):
+            self.use(token, user=user)
+
+    def test_invalid_proof_wrong_path_and_expiry(self):
+        token = self.create()
+        before = self.count()
+        for jar in ({}, dict(self.jar, **{api.EPOCH: wire.opaque()})):
+            error, updates = self.use(token, jar)
+            self.assertEqual("login_required", error.code)
+            self.assertTrue(error.data["resume"])
+            self.assertNotIn("hsp_session=", str(updates))
+        for body in (
+            dict(self.consume, return_to="/edusimu/animations/8"),
+            dict(self.consume, target_path="/physics/app?trial=wrong"),
+        ):
+            with self.assertRaises(wire.Error):
+                self.use(token, body=body)
+        self.time.return_value += 120000
+        self.assertIsInstance(self.use(token)[0], wire.Error)
+        self.time.return_value += 180000
+        with self.assertRaises(wire.Error):
+            self.use(token)
+        self.assertEqual(before, self.count())
+
+    def test_rollback_all_and_recheck(self):
+        token = self.create()
+        before = self.count()
+        with patch.object(AuthService, "session_for_user", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self.use(token)
+        self.assertEqual(before, self.count())
+        self.c.execute("update users set status='disabled' where id='stu-1001'")
+        self.c.commit()
+        with self.assertRaises(wire.Error):
+            self.use(token)
+        self.assertEqual(before, self.count())
+
+    def test_binding_file_auto_dual_and_conflict(self):
+        who = identity.resolve(self.c, self.who)
+        self.assertEqual(who["id"], "stu-1001")
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "identity.json"
+            row = dict(dict(DATA)["IdentityFile"]["rows"][0], local_user_id="stu-1001")
+            f.write_text(wire.jcs(dict(version=1, school_id=SCHOOL, issuer=ISSUER, rows=[row])))
+            f.chmod(0o600)
+            with patch.dict(os.environ, INTEGRATION_IDENTITY_FILE=str(f)):
+                auto = dict(
+                    self.who,
+                    expected_user_key=identity.auto(SCHOOL, "campus", ("school1", "ext1")),
+                    expected_subject=None,
+                    oidc_issuer=None,
+                )
+                self.assertEqual(who, identity.resolve(self.c, auto))
+                with self.assertRaises(wire.Error):
+                    identity.resolve(self.c, dict(self.who, expected_subject="mismatch"))
+                f.chmod(0o644)
+                with self.assertRaises(wire.Error):
+                    identity.resolve(self.c, self.who)
+        self.c.execute(
+            "insert into identity_accounts(id,user_id,provider,issuer,subject,status) values('bad','stu-1002','oidc',?,'s1','active')",
+            (ISSUER,),
+        )
+        with self.assertRaises(wire.Error):
+            identity.resolve(self.c, self.who)
+
+    def test_feed_and_search_withdraw(self):
+        p = dict(school_id=SCHOOL, subject="physics", after=0)
+        resources.scan(self.repo, SCHOOL)
+        first = resources.feed(self.repo, p)
+        resources.scan(self.repo, SCHOOL)
+        self.assertEqual(first, resources.feed(self.repo, p))
+        query = dict(school_id=SCHOOL, subject="physics", terms=[], codes=[CODE], candidates=[])
+        self.assertEqual(self.q, resources.search(self.repo, query, "edusimu")["questions"][0]["question_id"])
+        self.assertNotIn("answer", wire.jcs(first))
+        self.assertFalse(
+            resources.search(
+                self.repo, dict(query, candidates=[dict(resource_id=self.q, version="q:2")]), "studyagent"
+            )["questions"]
+        )
+        self.c.execute("update question_tags set enabled=0 where question_id=?", (self.q,))
+        resources.scan(self.repo, SCHOOL)
+        deleted = resources.feed(self.repo, dict(p, after=first["next_after"]))
+        self.assertEqual(["delete"], [r["op"] for r in deleted["items"]])
+        self.assertFalse(resources.search(self.repo, query, "edusimu")["questions"])
+
+    def test_receipt_revisions_order_and_restore(self):
+        u = identity.resolve(self.c, self.who)
+        tid = sp.api(self.repo, u, "next", req(question_id=self.q))["trial"]["trial_id"]
+        with patch.object(learning, "now", return_value="2027-01-15T08:00:00.012999+00:00"):
+            sp.api(self.repo, u, "submit", req(options=["B"]), tid)
+        stamp = int(datetime(2027, 1, 15, 8, tzinfo=timezone.utc).timestamp() * 1000) + 12
+
+        def receipt(rev, delta):
+            return dict(
+                dict(DATA)["Receipt"],
+                identity=self.who,
+                question_id=self.q,
+                version="q:1",
+                revision=rev,
+                earliest_ms=stamp - 5000,
+                latest_ms=stamp + delta,
+                received_ms=stamp + 5000,
+            )
+
+        def purpose():
+            return self.c.execute("select purpose from student_bank_trials where id=?", (tid,)).fetchone()[0]
+
+        self.assertTrue(receipts.receive(self.c, receipt(1, 0))["applied"])
+        self.assertEqual("verify", purpose())
+        self.assertFalse(receipts.receive(self.c, receipt(1, 0))["applied"])
+        with self.assertRaises(wire.Error):
+            receipts.receive(self.c, receipt(1, 1))
+        receipts.receive(self.c, receipt(2, -1))
+        self.assertEqual("learn", purpose())
+        self.assertFalse(receipts.receive(self.c, receipt(1, 0))["applied"])
+        receipts.receive(self.c, dict(receipt(3, -1), day=None, status="pending"))
+        self.assertEqual("verify", purpose())
+
+    def test_exam_redo_receive_and_withdraw_preserves_submissions(self):
+        self.repo.resolve_review_item(TEACHER, "resp-1001-q2", "C", "核对")
+        self.repo.grade_assessment(TEACHER, "assess-week-1", publish=True)
+        with patch.object(learning, "now", return_value="2027-01-15T08:00:00+00:00"):
+            result = learning.submit(
+                self.repo,
+                "stu-1001",
+                dict(
+                    wrong_id="wq-assess-week-1-stu-1001-q-newton-1",
+                    answer="B",
+                    purpose="verify",
+                    request_key="exam-test",
+                ),
+            )
+
+        def read():
+            return dict(self.c.execute("select * from redo_attempts where id=?", (result["id"],)).fetchone())
+
+        before = read()
+        self.assertEqual("verify", before["purpose"])
+        stamp = int(datetime(2027, 1, 15, 8, tzinfo=timezone.utc).timestamp() * 1000)
+        p = dict(
+            dict(DATA)["Receipt"],
+            identity=self.who,
+            question_id="q-newton-1",
+            version="q:1",
+            earliest_ms=stamp - 3,
+            latest_ms=stamp - 1,
+            received_ms=stamp + 86400000,
+        )
+        receipts.receive(self.c, p)
+        self.assertEqual(dict(before, purpose="learn"), read())
+        receipts.receive(self.c, dict(p, revision=2, day=None, status="pending"))
+        self.assertEqual(before, read())
+
+    def test_outbound_idempotency_no_private_storage_in_url(self):
+        auth = AuthService(self.c)
+        session = auth.session_for_user("stu-1001", source="campus_sso", binding=("school1", "ext1"))
+        user = dict(
+            session.user,
+            session_source="campus_sso",
+            integration_binding=wire.sha(wire.jcs(["school1", "ext1"])),
+        )
+        jar = {"hsp_session": session.token, api.EPOCH: self.jar[api.EPOCH]}
+        args = dict(
+            request_id=str(uuid.uuid4()),
+            source=dict(kind="bank", question_id=self.q),
+            target=dict(app="studyagent"),
+            return_to="/physics/app?module=bank",
+        )
+        token = wire.opaque()
+        sent = []
+
+        def fake(peer, endpoint, payload, out):
+            self.assertFalse(self.c.in_transaction)
+            sent.append(wire.jcs(payload))
+            return dict(handoff_id=token, expires_at=payload["issued_ms"] + 300000)
+
+        with patch.object(wire, "call", side_effect=fake):
+            lines = []
+            opened = api.outbound(self.repo, user, args, jar, True, lines)
+            self.assertEqual(opened, api.outbound(self.repo, user, dict(args, parent_id=None), jar, True, []))
+            self.assertEqual(sent[0], sent[1])
+            self.assertEqual(1, len(lines))
+            self.assertIn("HttpOnly", lines[0])
+            self.assertNotIn("合成", opened["url"])
+            self.assertNotIn(token, self.c.execute("select create_json from integration_nav").fetchone()[0])
+            self.assertEqual(args["return_to"], api.frame(self.c, opened["nav_id"], True)["dest"])
+            with self.assertRaises(wire.Error):
+                api.outbound(
+                    self.repo, user, dict(args, return_to="/physics/app?module=bank&page=2"), jar, True, []
+                )
+            with self.assertRaises(wire.Error):
+                api.outbound(self.repo, user, dict(args, parameters={}), jar, True, [])
+        api.cleanup(self.c, VECTOR["issued_ms"] + 300000)
+        self.assertIsNone(self.c.execute("select create_json from integration_nav").fetchone()[0])
+
+    def test_silent_interactive_and_single_state(self):
+        # Use the same synthetic clock at both ends of a local redirect.
+        with patch.object(flow, "ms", self.time):
+            hid = self.create()
+            error, headers = self.use(hid, {})
+            jar = {api.FLOW: headers[0].split(";")[0].split("=")[1]}
+            provider = self.repo.enabled_oidc_provider()
+            params = {"resume": [error.data["resume"]]}
+            url = flow.authorize(self.c, self.repo, provider, params, jar)
+            query = parse_qs(urlsplit(url).query)
+            self.assertEqual(["none"], query["prompt"])
+            with self.assertRaises(wire.Error):
+                flow.authorize(self.c, self.repo, provider, params, jar)
+            h = Message()
+            h["Cookie"] = headers[0].split(";")[0]
+            handler = type("Handler", (), {"headers": h})
+
+            def callback(state, **kw):
+                return flow.callback(handler, self.c, self.repo, kw, state)
+
+            state = query["state"][0]
+            _, resume = callback(state, error=["login_required"])
+            with self.assertRaises(wire.Error):
+                callback(state, code=["x"])
+            second = flow.authorize(
+                self.c, self.repo, provider, dict(resume=[resume], interactive=["1"]), jar
+            )
+            q = parse_qs(urlsplit(second).query)
+            self.assertEqual(["login"], q["prompt"])
+            self.assertNotEqual(query["nonce"], q["nonce"])
+            with patch.object(
+                flow, "exchange_oidc_code_for_claims", return_value=({"iss": ISSUER, "sub": "s1"}, "token")
+            ):
+                target, updates = callback(q["state"][0], code=["x"])
+            self.assertIn(hid, target)
+            self.assertTrue(any(x.startswith("hsp_session=") for x in updates))
+            with self.assertRaises(wire.Error):
+                callback(q["state"][0], code=["x"])
+
+
+class Http(unittest.TestCase):
+    @patch.dict(os.environ, ENV)
+    def test_http_signed_internal_and_browser(self):
+        with tempfile.TemporaryDirectory() as tmp, LivePhysicsServer(Path(tmp) / "test.sqlite3") as server:
+            c = db.connect(server.db_path)
+            learning.migrate(c)
+            q = question(PhysicsRepository(c))
+            c.close()
+            _, cookie, _ = server.login("stu_1001", "student123")
+            h = {
+                "Cookie": cookie,
+                "Content-Type": "application/json",
+                "Origin": HOST,
+                "X-Campus-Request": "1",
+            }
+            status, _, shell = server.request("GET", "/app?trial=test", headers={"Cookie": cookie})
+            self.assertEqual(status, 200)
+            self.assertIn(b"data-campus-launch", shell)
+            self.assertNotIn(b"session-chip", shell)
+            r = server.request("POST", api.PRACTICE + "next", wire.jcs(req(question_id=q)), h)
+            self.assertEqual(200, r[0])
+            self.assertEqual("open", json.loads(r[2])["state"])
+            for name in ("X-Campus-Request", "Origin"):
+                self.assertEqual(
+                    403,
+                    server.request(
+                        "POST", api.PRACTICE + "next", "{}", {k: v for k, v in h.items() if k != name}
+                    )[0],
+                )
+            self.assertEqual(200, server.request("PUT", api.API + "preference", '{"auto_expand":true}', h)[0])
+            self.assertTrue(
+                json.loads(server.request("GET", api.API + "config", headers=h)[2])["auto_expand"]
+            )
+            route = api.INTERNAL + "questions/search"
+            body = wire.jcs(
+                dict(school_id=SCHOOL, subject="physics", codes=[CODE], terms=[], candidates=[])
+            ).encode()
+            nonce = wire.opaque()
+            stamp = wire.ms() // 1000
+            headers = dict(signed(body, nonce, stamp, route))
+            headers["Content-Type"] = "application/json"
+            self.assertEqual(404, server.request("POST", route, body, dict(headers, Origin=HOST))[0])
+            status, response, data = server.request("POST", route, body, headers)
+            self.assertEqual(200, status)
+            self.assertEqual(q, wire.parse(data)["questions"][0]["question_id"])
+            self.assertEqual(
+                wire.signature(
+                    secret(4), "hsp", "edusimu", response["X-Integration-Time"], nonce, route, data, 200, body
+                ),
+                response["X-Integration-Signature"],
+            )
+            self.assertEqual(
+                "nonce_replayed", wire.parse(server.request("POST", route, body, headers)[2])["error"]
+            )
+            headers.update(dict(signed(b"{}", wire.opaque(), stamp, route)))
+            self.assertEqual(422, server.request("POST", route, b"{}", headers)[0])
+            self.assertEqual(
+                "nonce_replayed", wire.parse(server.request("POST", route, b"{}", headers)[2])["error"]
+            )
+
+    @patch.dict(os.environ, ENV)
+    @patch.object(identity, "scid", return_value="school1")
+    def test_two_parallel_consumers_only_one_session(self, _scid):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            LivePhysicsServer(Path(tmp) / "parallel.sqlite3") as server,
+        ):
+            c = db.connect(server.db_path)
+            self.addCleanup(c.close)
+            learning.migrate(c)
+            repo = PhysicsRepository(c)
+            q = question(repo)
+            repo.save_oidc_provider_config(
+                "user-admin",
+                "test",
+                ISSUER,
+                "highschoolphysics",
+                "",
+                ISSUER + "/authorize",
+                ISSUER + "/token",
+                enabled=True,
+            )
+            c.execute(
+                "insert into identity_accounts(id,user_id,provider,issuer,subject,status) values('binding','stu-1001','oidc',?,'s1','active')",
+                (ISSUER,),
+            )
+            c.execute(
+                "insert into campus_accounts(school_id,external_id,number,user_id) values('school1','ext1','n1','stu-1001')"
+            )
+            now = wire.ms()
+            nav = VECTOR["nav_id"]
+            epoch, proof = wire.opaque(), wire.opaque()
+            p = dict(
+                VECTOR,
+                identity=dict(VECTOR["identity"], school_id=SCHOOL),
+                target=dict(app="hsp", question_id=q, version="q:1"),
+                issued_ms=now,
+                proof_expires_ms=now + 120000,
+                epoch_hash=wire.sha(epoch),
+                proof_hash=wire.sha(proof),
+            )
+            hid = api.create(repo, "edusimu", p, wire.jcs(p).encode())["handoff_id"]
+            c.commit()
+            body = dict(dict(DATA)["Consume"], target_path="/physics/app?start_question=" + q)
+            h = {
+                "Content-Type": "application/json",
+                "Origin": HOST,
+                "X-Campus-Request": "1",
+                "X-Forwarded-Prefix": "/physics",
+                "Cookie": api.EPOCH + "=" + epoch + "; " + api.PROOF + nav + "=" + proof,
+            }
+            start = Barrier(2, timeout=5)
+
+            def consume():
+                start.wait()
+                return server.request("POST", api.API + "handoffs/" + hid + "/consume", wire.jcs(body), h)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = [pool.submit(consume) for _ in range(2)]
+                self.assertEqual([200, 401], sorted(r.result()[0] for r in results))
+            for table in ("auth_sessions", "student_bank_trials", "practice_requests"):
+                self.assertEqual(1, c.execute("select count(*) from " + table).fetchone()[0])
+            self.assertEqual(
+                (None, None, None),
+                tuple(
+                    c.execute("select proof_hash,epoch_hash,payload_json from integration_handoff").fetchone()
+                ),
+            )

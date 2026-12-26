@@ -280,7 +280,7 @@ class WeakKnowledgeTests(unittest.TestCase):
                 self.assertIn(b'data-weak-knowledge=', wrong_html)
 
                 status, _, diag_html = srv.request(
-                    'GET', '/app?practice=' + g['id'], headers={'Cookie': cookie}
+                    'GET', '/app?practice=' + g['id'], headers={'Cookie': cookie, 'X-Campus-Request':'1'}
                 )
                 self.assertEqual(200, status)
                 self.assertIn(b'data-weak-knowledge=', diag_html)
@@ -302,7 +302,7 @@ class WeakKnowledgeTests(unittest.TestCase):
                 self.assertEqual([tag_id], data['result']['tag_ids'])
 
                 status, _, reloaded = srv.request(
-                    'GET', '/app?practice=' + g['id'], headers={'Cookie': cookie}
+                    'GET', '/app?practice=' + g['id'], headers={'Cookie': cookie, 'X-Campus-Request':'1'}
                 )
                 self.assertEqual(200, status)
                 self.assertIn(b'aria-pressed="true"', reloaded)

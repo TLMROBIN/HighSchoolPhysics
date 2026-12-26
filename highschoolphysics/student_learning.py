@@ -74,6 +74,9 @@ def migrate(c):
     if c.execute("select 1 from sqlite_master where type='table' and name='snapshot_content_bindings'").fetchone():
         c.execute('create index if not exists idx_snapshot_bindings_revision on snapshot_content_bindings(revision_id)')
     c.commit()
+    from .db import migrate_integration_v1
+    if learning.enabled(c):
+        migrate_integration_v1(c)
 
 
 def require_student(user):
@@ -87,6 +90,15 @@ def owned_trial(c, user, tid):
                     (tid, user['id'], user['school_id'])).fetchone()
     if not row:
         raise ResourceNotFound('试做记录不存在')
+    from .self_practice import NEW,blocked,trial
+    if "source" in row.keys() and row["source"] in NEW:
+        from .integration_protocol import Error
+        try:
+            return trial(c,user,tid)
+        except Error:
+            raise ResourceNotFound("试做记录不存在") from None
+    if blocked(c,row["question_id"],user["school_id"],row["revision_id"],row["question_version"]):
+        raise ResourceNotFound("试做记录不存在")
     return dict(row)
 
 
@@ -95,6 +107,9 @@ def own_question(repo, user, qid):
     q = repo.get_question(qid)
     if not q or q['school_id'] != user['school_id']:
         raise ResourceNotFound('题目不存在')
+    from .self_practice import blocked
+    if blocked(repo.conn,qid,user["school_id"]):
+        raise ResourceNotFound("题目不存在")
     return q
 
 
@@ -194,6 +209,10 @@ def _trial_report_buttons(c, user, trial, document, source, whole_group):
 def trial_render(trial, base_path='', solution=False, options=True, whole_group=False, *, report_view=None):
     url = lambda aid: base_path + '/api/student-question-assets/' + quote(aid) + '?trial_id=' + quote(trial['id'])
     document = loads(trial['document_json'], {})
+    if trial.get("source") in ("self","studyagent","edusimu"):
+        whole_group=False
+        if solution and (trial.get("skipped_at_ms") is not None or not (trial.get("viewed_at") or trial.get("submitted_at"))):
+            raise PermissionDenied("请先完成试做")
     if solution and not trial['revision_id'] and document.get('answer_md') and 'answer_state' not in document:
         rule = loads(trial['rule_json'], {})
         document['answer_state'] = 'verified' if rule.get('verified', True) else 'needs_review'
@@ -278,12 +297,8 @@ def self_outcome(kind, payload, viewed):
 
 
 def _related_wrong_ids(c, uid, g):
-    ids = {w['id'] for w in g['members']}
-    for w in g['members']:
-        ids.update(r[0] for r in c.execute('select id from wrong_questions where student_id=? and question_id=?', (uid, w['question_id'])))
-        ids.update(r[0] for r in c.execute('''select w.id from student_personal_wrongs w
-            join student_bank_trials t on t.id=w.trial_id where w.student_id=? and t.question_id=?''', (uid, w['question_id'])))
-    return ids
+    # Only the effective representatives for this frozen group are affected.
+    return {i for w in g["members"] for i in w.get("_related", [w["id"]])}
 
 
 def api(repo, user, action, p, base_path=''):
@@ -298,7 +313,7 @@ def api(repo, user, action, p, base_path=''):
         raise
 
 
-def _api(repo, user, action, p, base_path=''):
+def _api(repo, user, action, p, base_path='', *, similar=False):
     require_student(user)
     c, uid = repo.conn, user['id']
     if action in ('daily-similar', 'daily-more'):
@@ -431,7 +446,7 @@ def _api(repo, user, action, p, base_path=''):
         return {'message': '关注设置已保存', 'url': 'app'}
     if action == 'bank-start':
         key = str(p.get('request_key', ''))
-        if not key or len(key) > 100:
+        if not key or len(key) > 100 or key.startswith('practice-') or (key.startswith('similar-') and not similar):
             raise InvalidRequest('缺少提交标识')
         old = c.execute('select * from student_bank_trials where student_id=? and request_key=?', (uid, key)).fetchone()
         if old:
@@ -440,15 +455,14 @@ def _api(repo, user, action, p, base_path=''):
             return {'url': 'app?trial=' + quote(old['id'])}
         frozen = frozen_question(repo, user, p.get('question_id', ''))
         tid = 'trial-' + uuid.uuid4().hex
-        c.execute('''insert into student_bank_trials(id,school_id,student_id,question_id,question_version,
-                     revision_id,child_key,document_json,rule_json,tags_json,question_type,request_key)
-                     values(?,?,?,?,?,?,?,?,?,?,?,?)''',
-                  (tid, user['school_id'], uid, *[frozen[k] for k in ('question_id','question_version','revision_id','child_key',
-                   'document_json','rule_json','tags_json','question_type')], key))
-        c.commit()
+        row=dict(id=tid,school_id=user['school_id'],student_id=uid,request_key=key,**frozen)
+        if learning.enabled(c):row['source']='similar' if similar else 'bank'
+        c.execute("insert into student_bank_trials("+",".join(row)+") values("+",".join("?" for _ in row)+")",tuple(row.values()))
         return {'url': 'app?trial=' + quote(tid)}
     if action in ('bank-solution', 'bank-submit', 'bank-add-wrong'):
         t = owned_trial(c, user, p.get('trial_id', ''))
+        if t.get('source','legacy') not in ('legacy','bank','similar'):
+            raise StateConflict('请在单题练习中完成本题')
         if action == 'bank-solution':
             c.execute('update student_bank_trials set viewed_at=coalesce(viewed_at,?) where id=? and outcome is null',
                       (learning.now(), t['id']))
@@ -457,8 +471,9 @@ def _api(repo, user, action, p, base_path=''):
         if action == 'bank-add-wrong':
             if t['outcome'] not in ('wrong', 'blank'):
                 raise InvalidRequest('只有做错的试做题可以加入错题本')
+            legacy = " and t.source in ('legacy','bank','similar')" if learning.enabled(c) else ""
             existing = c.execute('''select w.id from student_personal_wrongs w join student_bank_trials t on t.id=w.trial_id
-                 where w.student_id=? and t.question_id=? and t.question_version=?''', (uid, t['question_id'], t['question_version'])).fetchone()
+                 where w.student_id=? and t.question_id=? and t.question_version=?''' + legacy, (uid, t['question_id'], t['question_version'])).fetchone()
             if not existing:
                 c.execute('insert into student_personal_wrongs values(?,?,?,?)', ('personal-' + uuid.uuid4().hex, uid, t['id'], learning.now()))
             c.commit()
@@ -477,7 +492,8 @@ def _api(repo, user, action, p, base_path=''):
         result = result or trial_outcome(t, answer)
         c.execute('update student_bank_trials set answer=?,outcome=?,submitted_at=? where id=?',
                   (answer, result, learning.now(), t['id']))
-        c.commit()
+        from .integration_receipts import record
+        if learning.enabled(c):record(c, "trial", t["id"], "learn" if t["viewed_at"] else "verify")
         res = {'outcome': result, 'trial_id': t['id']}
         _attach_trial_choice_feedback(repo, t, res, answer, base_path)
         return res
@@ -487,7 +503,7 @@ def _api(repo, user, action, p, base_path=''):
             raise ResourceNotFound('错题不存在')
         t = owned_trial(c, user, w['trial_id'])
         if action == 'personal-solution':
-            result = _api(repo,user,'bank-solution',{'trial_id':t['id']},base_path)
+            result = trial_solution_payload(t,base_path)
             c.execute('insert into learning_views values(?,?,?) on conflict(student_id,question_id) do update set viewed_at=excluded.viewed_at', (uid,t['question_id'],learning.now()))
             c.commit()
             return result
@@ -523,6 +539,8 @@ def _api(repo, user, action, p, base_path=''):
         p_before = personal_progress(c, pw_row, is_mastered=is_mast, policy=policy)
         c.execute('insert into student_personal_redos(id,student_id,wrong_id,answer,outcome,self_reported,submitted_at,request_key,purpose) values(?,?,?,?,?,?,?,?,?)',
                   (rid,uid,w['id'],answer,result,int(t['question_type'] not in CHOICE),learning.now(),key,purpose))
+        from .integration_receipts import record
+        purpose = record(c, "personal_redo",rid,purpose)
         p_after = personal_progress(c, pw_row, is_mastered=is_mast, policy=policy)
         res = {
             'outcome': result,
@@ -574,12 +592,13 @@ def personal_progress(c, w, *, redo_rows=None, is_mastered=False, is_deleted=Fal
         'select * from student_personal_redos where wrong_id=? order by submitted_at,id',
         (w['id'],),
     ).fetchall()
+    from .daily import similar_events
     originals = [w.get('submitted_at') or w.get('created_at')]
     attempts = [(a['submitted_at'], a['outcome'], a['purpose'], True) for a in rows]
     return learning._evaluate_progress(
         originals,
         attempts,
-        (),
+        similar_events(c,w['student_id'],w['id']),
         is_mastered,
         today,
         is_deleted=is_deleted,
@@ -636,10 +655,8 @@ def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, inclu
             continue
         if is_mast and not is_del and not include_mastered:
             continue
-        if raw['question_id'] in unique:
-            continue
         raw.update(snapshot=s,kind=s['question_type'],tag_list=loads(s['tag_snapshot_json'],[]),stem=s['stem'],personal=False)
-        unique[raw['question_id']]=raw
+        unique[raw['id']]=raw
         exam_items.append((raw, s))
     if exam_items:
         progress_map=learning.progress_bulk(
@@ -653,7 +670,10 @@ def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, inclu
     if personal_rows:
         for redo in c.execute('select * from student_personal_redos where student_id=? order by submitted_at,id',(user['id'],)):
             personal_redos[redo['wrong_id']].append(redo)
+    from .self_practice import private_versions
+    hidden=private_versions(c,user["school_id"]) if personal_rows else None
     for r in personal_rows:
+        if hidden(r):continue
         w=dict(r);w['id']=r[0];w['trial_id']=r[1]
         is_del = w['id'] in deleted
         is_mast = w['id'] in mastered
@@ -661,17 +681,30 @@ def wrongs(repo, user, *, include_difficulty=True, include_mastered=False, inclu
             continue
         if is_mast and not is_del and not include_mastered:
             continue
-        if w['question_id'] in unique: continue
         w.update(personal=True,kind=w['question_type'],tag_list=loads(w['tags_json'],[]),stem=loads(w['document_json'],{})['stem_md'])
         w['progress']=personal_progress(
             c, w, redo_rows=personal_redos.get(w['id'], ()), is_mastered=is_mast, is_deleted=is_del, policy=policy
         )
-        unique[w['question_id']]=w
-    stats = statistics(c, list(unique)) if include_difficulty else {}
+        unique[w['id']]=w
+    contents=snapshot_contents_bulk(c,[s['id'] for _,s in exam_items],user['school_id'])
+    def rank(w):
+        p=w['progress']
+        return (not p['is_deleted'] and not p['is_mastered'],not w['personal'],w['created_at'],w['id'])
+    winners={}
+    for w in sorted(unique.values(),key=rank,reverse=True):
+        info=w if w['personal'] else contents.get(w['snapshot']['id'],{})
+        v=info.get('revision_id') or ('q:'+str((w if w['personal'] else w['snapshot'])['question_version']))
+        w['_version']=v
+        key=(w['question_id'],v,info.get('child_key',''))
+        winner=winners.setdefault(key,w)
+        if rank(winner)[0]==rank(w)[0] and (winner is w or rank(w)[0]):
+            winner.setdefault('_related',[]).append(w['id'])
+    unique=winners
+    stats = statistics(c, [w['question_id'] for w in unique.values()]) if include_difficulty else {}
     # Only bank_type is needed here; get_question would repeat the already
     # batched difficulty calculation once per wrong question.
     bank_kinds={}
-    ids=list(unique)
+    ids=list({w['question_id'] for w in unique.values()})
     for start in range(0,len(ids),400):
         batch=ids[start:start+400]
         bank_kinds.update(c.execute('select id,bank_type from questions where id in (%s)' %
@@ -703,7 +736,7 @@ def group_wrongs(repo, user, *, include_difficulty=True, include_mastered=False,
         revision=w.get('revision_id') if w['personal'] else (content or {}).get('revision_id')
         document=loads(w['document_json'],{}) if w['personal'] else (content or {}).get('document',{})
         child=w.get('child_key','') if w['personal'] else (content or {}).get('child_key','')
-        key=('revision:'+revision) if revision and document.get('children') else 'question:'+w['question_id']
+        key=('revision:'+revision) if revision and document.get('children') else 'question:'+w['question_id']+':'+w['_version']
         g=groups.setdefault(key,dict(id=w['id'],key=key,members=[],document=document,revision_id=revision))
         w['child_key']=child
         labels={part['key']:part.get('label',part['key']) for part in document.get('children',[])}
@@ -712,6 +745,10 @@ def group_wrongs(repo, user, *, include_difficulty=True, include_mastered=False,
     from .daily import group_category
     for g in groups.values():
         order={part['key']:i for i,part in enumerate(g['document'].get('children',[]))}
+        active=[m for m in g['members'] if not m['progress']['is_deleted'] and not m['progress']['manually_mastered']]
+        if active:
+            g['members']=active
+            if g['id'] not in {m['id'] for m in active}:g['id']=active[0]['id']
         g['members'].sort(key=lambda w:order.get(w['child_key'],0))
         g['anchor']=g['members'][0]
         g['number']=g['document'].get('number') or ''
@@ -1147,6 +1184,11 @@ def _original_page(c, user, params, base_path):
             back = 'exams?id=%s#exam-question-%s' % (quote(snapshot['assessment_id']), snapshot['position'])
     else:
         raise ResourceNotFound('原题不存在')
+    if kind=='trial' and t.get('skipped_at_ms') is None:
+        related+=integration_buttons('trial',t['question_id'],t['id'])
+    if kind=='response':
+        wrong=c.execute("select id from wrong_questions where response_id=? and student_id=? and is_active=1",(key,uid)).fetchone()
+        if wrong:related+=integration_buttons('wrong',snapshot['question_id'],wrong['id'])
     result = ''
     if attempt:
         answer = '学生自评' if attempt['self_reported'] else '我的作答：' + (attempt['answer'] or '空白')
@@ -1162,7 +1204,8 @@ def _original_page(c, user, params, base_path):
         body += '<details><summary>查看参考答案与解析</summary>%s</details>' % solution
     return ('<section class="panel learning student-workspace"><article class="student-practice">'
             '<a class="daily-go" href="%s">← 返回列表</a><h2>%s</h2><p>原题回看 · 只读</p>%s%s%s'
-            '</article></section><link rel="stylesheet" href="assets/student-learning.css?v=20261217-review">'
+            '</article></section><link rel="stylesheet" href="assets/student-learning.css?v=integration-v141">'
+            '<script src="assets/student-learning.js?v=integration-v141" defer></script>'
             % (esc(back), esc(title), result, body, related))
 
 
@@ -1182,10 +1225,14 @@ def history(repo,user):
        where a.student_id=? and w.student_id=a.student_id and r.student_id=a.student_id
        and e.grading_status='published' and p.status='present' and e.school_id=? ''',(uid,user['school_id']))]
     for a in attempts:a['url']='app?original=redo&id='+quote(a['id'])+'&back=history';a['source']='重做'
+    from .self_practice import private_versions
+    hidden=private_versions(c,user["school_id"])
     for r in c.execute('select * from student_bank_trials where student_id=? and school_id=? and outcome is not null',(uid,user['school_id'])):
-        a=dict(r);a.update(stem=loads(a['document_json'],{})['stem_md'],self_reported=a['question_type'] not in CHOICE,url='app?original=trial&id='+quote(a['id'])+'&back=history',source='题库试做');attempts.append(a)
-    for r in c.execute('''select r.*,t.document_json from student_personal_redos r join student_personal_wrongs w on w.id=r.wrong_id
+        if hidden(r):continue
+        a=dict(r);a.update(stem=loads(a['document_json'],{})['stem_md'],self_reported=a['question_type'] not in CHOICE,url=('app?trial='+quote(a['id']) if a['source'] in ('self','studyagent','edusimu') else 'app?original=trial&id='+quote(a['id'])+'&back=history'),source='题库试做');attempts.append(a)
+    for r in c.execute('''select r.*,t.document_json,t.question_id,t.question_version,t.revision_id from student_personal_redos r join student_personal_wrongs w on w.id=r.wrong_id
                          join student_bank_trials t on t.id=w.trial_id where r.student_id=? and w.student_id=r.student_id and t.student_id=r.student_id and t.school_id=?''',(uid,user['school_id'])):
+        if hidden(r):continue
         a=dict(r);a.update(stem=loads(a['document_json'],{})['stem_md'],url='app?original=personal&id='+quote(a['id'])+'&back=history',source='重做');attempts.append(a)
     for a in sorted(attempts,key=lambda a:a['submitted_at'],reverse=True)[:50]:
         out.append('<li><a href="%s">%s</a><p>%s · %s%s · %s</p></li>'%(esc(a['url']),esc(a['stem'][:90] or '查看原题'),learning.instant(a['submitted_at']).astimezone(learning.TZ).strftime('%Y-%m-%d %H:%M'),a['source'],' · 学生自评' if a['self_reported'] else (' · 选择：'+esc(a['answer']) if a['answer'] else ''),learning.LABELS[a['outcome']]))
@@ -1206,6 +1253,11 @@ def _bank_page_numbers(current, total):
         pages.append(None)
     pages.append(total)
     return pages
+
+
+def integration_buttons(kind,qid,record='',label=''):
+    return '<div class="campus-actions" data-ref="%s" data-question="%s" data-record="%s" data-label="%s"></div>'%(
+        kind,esc(qid),esc(record),esc(label))
 
 
 def bank_page_data(repo, user, params, base_path=''):
@@ -1250,7 +1302,8 @@ def bank_page_data(repo, user, params, base_path=''):
             'has_next': False,
         }
 
-    where = ['q.school_id=?']
+    from .self_practice import PROTECTED
+    where = ['q.school_id=?','not '+PROTECTED]
     args = [school_id]
     kind_filter = value('type')
     if kind_filter:
@@ -1372,10 +1425,16 @@ def bank_page_data(repo, user, params, base_path=''):
         for r in g['rows']:
             mid = r['id']
             label = '小问 ' + labels.get(r['child_key'], r['child_key']) if binding and r['child_key'] else '本题'
+            from .integration_identity import practice_enabled
+            from .self_practice import eligible_question
+            eligible=eligible_question(repo,school_id,mid,stat=stats[mid])
+            direct=eligible and practice_enabled(c,user)
             parts.append(
                 badge(stats[mid], label)
                 + tag_links(tags_by_qid.get(mid, []), active=active_tags)
-                + form('bank-start', hidden('question_id', mid) + '<button>试做%s</button>' % esc(label))
+                + ('<a class="drill-start" href="app?start_question='+quote(mid)+'">试做'+esc(label)+'</a>' if direct
+                   else form('bank-start', hidden('question_id', mid) + '<button>试做%s</button>' % esc(label)))
+                + (integration_buttons('bank',mid,label=label) if eligible else '')
             )
         parts.append('</article>')
         items.append(''.join(parts))
@@ -1759,6 +1818,8 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
                     actions_html += form('wrong-mastered', wrong_id + '<button class="secondary wrong-action-mastered" title="本题我已掌握，不需要再复习">标为已掌握</button>')
                 actions_html += form('wrong-delete', wrong_id + '<button class="wrong-action-delete" title="本题对我没有帮助，我要删除">删除</button>')
             actions_html += original_link('wrong', w['id'], 'wrong', extra=extra)
+            if not g['is_deleted']:
+                actions_html += ''.join(integration_buttons('wrong',m['question_id'],m['id'],m['part_label']) for m in g['members'])
             parts.append(
                 '<article class="student-wrong"><div class="student-wrong-head"><h3>%s</h3><span class="wrong-status-badge %s">%s</span></div>%s%s'
                 '<div class="student-wrong-actions">%s</div>%s'
@@ -1823,6 +1884,8 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
 
 def page(repo,user,params,base_path=''):
     require_student(user);c=repo.conn;uid=user['id']
+    from .integration_identity import practice_enabled
+    allow_drill=practice_enabled(c,user)
     if (params.get('student_id') or [uid])[0] != uid:
         raise PermissionDenied('只能查看自己的学习证据')
     value=lambda k:(params.get(k) or [''])[0]
@@ -1858,6 +1921,7 @@ def page(repo,user,params,base_path=''):
     _, review_link = _today_badge_info(c, user, all_wrongs, due_all)
     out.append((review_link if module != 'today' else '') + '</header>')
     modules=(('today','今日任务'),('wrong','错题本'),('starmap','知识星图'),('history','历史测试'),('bank','题库'))
+    if allow_drill:modules=modules+(('drill','自主练习'),)
     nav_module = 'starmap' if module == 'graph' else module
     back_today = value('back') == 'today'
     if not back_today:
@@ -1866,6 +1930,17 @@ def page(repo,user,params,base_path=''):
         elif wid and not value('review'):
             nav_module = 'wrong'
     out.append('<nav class="student-module-nav" aria-label="学习模块">'+''.join('<a href="app?module=%s"%s>%s</a>'%(k,' aria-current="page"' if k==nav_module else '',v) for k,v in modules)+'</nav>')
+    if allow_drill and not wid and not value('trial') and module in ('home','wrong','today'):
+        next_dates=[w['progress']['due'] for g in all_wrongs if not g['is_deleted'] and not g['is_mastered']
+                    for w in g['members'] if w['progress']['due'] and not w['progress']['is_mastered']]
+        if not any(not g['is_deleted'] for g in all_wrongs):
+            guidance='还没有错题。选一个知识点，先练一道。做错的选择题会自动收好，其他题由你自己决定。'
+        elif not due_all and next_dates:
+            guidance='下一次复习日期为 '+esc(min(next_dates))+'。'
+        else:
+            guidance='还想多练一道？' if module=='home' else ''
+        if guidance:
+            out.append('<aside class="drill drill-guide"><p>'+guidance+'</p><a href="/app?module=drill">按知识点和难度练习</a></aside>')
     wk_catalog = None
     if wid or module == 'wrong':
         from .weak_knowledge import catalog as weak_catalog, catalog_script as weak_catalog_script
@@ -1874,7 +1949,11 @@ def page(repo,user,params,base_path=''):
         t = owned_trial(c, user, value('trial'))
         back = 'today' if back_today else 'bank'
         out.append(_practice_navigation(params, 'trial', t['id'], back) + _similar_origin(c, user, t['id'], back))
-        out.append(practice(repo,user,t,base_path,'app?module=today' if back_today else 'app?module=bank'))
+        if t['source'] in ('self','studyagent','edusimu'):
+            out.append('<section class="drill" data-drill="'+esc(t['id'])+'"><p role="status">正在打开练习…</p></section>')
+        else:
+            out.append(practice(repo,user,t,base_path,'app?module=today' if back_today else 'app?module=bank'))
+            out.append(integration_buttons('trial',t['question_id'],t['id']))
     elif wid:
         w=next((g for g in all_wrongs if any(member['id']==wid for member in g['members'])),None)
         if not w or w.get('is_deleted') or w.get('manually_mastered'):raise PermissionDenied('错题不存在、已标记已掌握、已删除或尚未发布')
@@ -1887,6 +1966,9 @@ def page(repo,user,params,base_path=''):
         next_url='app?practice='+quote(remaining[0])+'&queue='+quote(','.join(remaining[1:]))+suffix if remaining else done_url
         out.append(_practice_navigation(params, 'wrong', wid, 'today' if back_today else 'wrong'))
         out.append(group_practice(repo,user,w,base_path,next_url,catalog_items=wk_catalog))
+        out.extend(integration_buttons('wrong',m['question_id'],m['id'],m['part_label']) for m in w['members'])
+    elif module=='drill' and allow_drill:
+        out.append('<section class="drill" data-drill=""><h2>按知识点和难度练习</h2><p role="status">正在读取知识点…</p></section>')
     elif module=='today':
         from .daily import render as daily_render
         out.append(daily_render(repo,user,all_wrongs,due_all,params))
@@ -1907,6 +1989,6 @@ def page(repo,user,params,base_path=''):
     if wk_catalog is not None:
         out.append(weak_catalog_script(wk_catalog))
     out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261210-feedback-v1"><script src="assets/diagnosis.js?v=20261215-question-reports-v2" defer></script>')
-    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=20261217-review"><script src="assets/student-learning.js?v=20261217-review" defer></script>')
+    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=integration-v141"><script src="assets/student-learning.js?v=integration-v141" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()

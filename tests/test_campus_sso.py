@@ -553,6 +553,7 @@ class CampusSsoHttpTests(unittest.TestCase):
         self.assertEqual(replay_status, 401)
         return post_headers["Location"], session_cookie
 
+    @patch.dict("os.environ", INTEGRATION_PUBLIC_ORIGIN="https://school.example.test")
     def test_student_entry_variants_toolbox_blocking_and_logout_isolation(self):
         student_identity = {
             "school_id": "school-campus-1",
@@ -574,18 +575,18 @@ class CampusSsoHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         app_html = app_body.decode("utf-8")
         self.assertIn('data-action="campus-toolbox-blocked"', app_html)
-        self.assertNotIn("http://10.50.159.62/platform/", app_html)
+        self.assertNotIn("https://school.example.test/platform/", app_html)
 
         # Exams page and 404 error page also block toolbox link
         status, _, exams_body = self.server.request("GET", "/exams", headers={"Cookie": session_cookie})
         self.assertEqual(status, 200)
-        self.assertNotIn("http://10.50.159.62/platform/", exams_body.decode("utf-8"))
+        self.assertNotIn("https://school.example.test/platform/", exams_body.decode("utf-8"))
 
         status_404, _, body_404 = self.server.request("GET", "/no-such-campus-page", headers={"Cookie": session_cookie})
         self.assertEqual(status_404, 404)
         html_404 = body_404.decode("utf-8")
         self.assertIn('data-action="campus-toolbox-blocked"', html_404)
-        self.assertNotIn("http://10.50.159.62/platform/", html_404)
+        self.assertNotIn("https://school.example.test/platform/", html_404)
 
         # Handler request logging redacts token query strings
         from highschoolphysics.server import PhysicsHandler
@@ -604,7 +605,7 @@ class CampusSsoHttpTests(unittest.TestCase):
             self.assertEqual(st, 200)
             pw_html = pw_body.decode("utf-8")
             self.assertIn("当前入口不支持此跳转方式", pw_html)
-            self.assertNotIn("http://10.50.159.62/platform/", pw_html)
+            self.assertNotIn("https://school.example.test/platform/", pw_html)
 
         # /logout revokes local session and goes to /login (NOT Keycloak)
         st, logout_hdrs, _ = self.server.request("GET", "/logout", headers={"Cookie": session_cookie})
@@ -640,6 +641,7 @@ class CampusSsoHttpTests(unittest.TestCase):
         # Cleanup unused cookie warnings
         self.assertTrue(cookie2 and cookie3)
 
+    @patch.dict("os.environ", INTEGRATION_PUBLIC_ORIGIN="https://school.example.test")
     def test_teacher_entry_and_normal_oidc_keeps_toolbox_link(self):
         teacher_identity = {
             "school_id": "school-campus-1",
@@ -654,7 +656,7 @@ class CampusSsoHttpTests(unittest.TestCase):
         self.assertEqual(st, 200)
         tch_html = tch_body.decode("utf-8")
         self.assertIn('data-action="campus-toolbox-blocked"', tch_html)
-        self.assertNotIn("http://10.50.159.62/platform/", tch_html)
+        self.assertNotIn("https://school.example.test/platform/", tch_html)
 
         # Standard OIDC session still keeps the /platform/ link
         conn = connect(self.db_path)
@@ -665,7 +667,7 @@ class CampusSsoHttpTests(unittest.TestCase):
         st, _, normal_body = self.server.request("GET", "/app", headers={"Cookie": f"hsp_session={oidc_session.token}"})
         self.assertEqual(st, 200)
         normal_html = normal_body.decode("utf-8")
-        self.assertIn('href="http://10.50.159.62/platform/"', normal_html)
+        self.assertIn('href="https://school.example.test/platform/"', normal_html)
         self.assertNotIn('data-action="campus-toolbox-blocked"', normal_html)
 
     def test_invalid_token_missing_config_and_http_policy(self):

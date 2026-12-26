@@ -73,6 +73,17 @@ def _node_catalog(c, school_id):
     return result
 
 
+# A similar trial belongs to its original wrong, even though its question differs.
+_REPORT_TRIAL = """t.source in ('legacy','bank','similar') and not exists (
+    select 1 from daily_similar_links link where link.trial_id=t.id and
+      (link.student_id!=t.student_id or not (
+      exists(select 1 from wrong_questions ow where ow.student_id=t.student_id
+        and ow.school_id=t.school_id and ow.id=link.wrong_id and ow.question_id=link.question_id)
+      or exists(select 1 from student_personal_wrongs pw join student_bank_trials ot on ot.id=pw.trial_id
+        where pw.id=link.wrong_id and pw.student_id=t.student_id and ot.student_id=t.student_id
+          and ot.school_id=t.school_id and ot.question_id=link.question_id and ot.source in ('legacy','bank','similar')))))"""
+
+
 def build(repo, user, params=None):
     """Build scoped daily/weekly/overall supervision data for all enrolled students."""
     params = params or {}
@@ -242,7 +253,7 @@ def build(repo, user, params=None):
                        t.document_json, t.tags_json, t.question_type, t.submitted_at
                 from student_personal_wrongs w
                 join student_bank_trials t on t.id=w.trial_id
-                where t.school_id=? and w.student_id in ({ph})
+                where {_REPORT_TRIAL} and t.student_id=w.student_id and t.school_id=? and w.student_id in ({ph})
                 order by w.created_at desc, w.id''',
             (school_id, *batch),
         ):
@@ -296,7 +307,7 @@ def build(repo, user, params=None):
                 from student_personal_redos pr
                 join student_personal_wrongs pw on pw.id=pr.wrong_id
                 join student_bank_trials t on t.id=pw.trial_id
-                where t.school_id=? and pr.student_id in ({ph})
+                where {_REPORT_TRIAL} and pw.student_id=pr.student_id and t.student_id=pr.student_id and t.school_id=? and pr.student_id in ({ph})
                 order by pr.submitted_at, pr.id''',
             (school_id, *batch),
         ):
@@ -309,18 +320,18 @@ def build(repo, user, params=None):
 
         try:
             for r in c.execute(
-                f'''select l.student_id, l.wrong_id, l.question_id, t.submitted_at, t.outcome, t.viewed_at,
+                f'''select l.student_id, l.wrong_id, l.question_id, t.submitted_at, t.outcome, t.viewed_at, t.purpose,
                            t.question_type, t.document_json, t.tags_json
                     from daily_similar_links l
                     join student_bank_trials t on t.id=l.trial_id
-                    where t.school_id=? and l.student_id in ({ph})
+                    where {_REPORT_TRIAL} and l.student_id=t.student_id and t.school_id=? and l.student_id in ({ph})
                       and t.outcome is not null and t.submitted_at is not null
                     order by t.submitted_at''',
                 (school_id, *batch),
             ):
                 d = dict(r)
                 d['kind'] = d['question_type']
-                d['purpose'] = daily.similar_purpose(d['kind'], d['viewed_at'], d['submitted_at'])
+                d['purpose'] = daily.similar_purpose(d['kind'], d['viewed_at'], d['submitted_at'],d['purpose'])
                 d['stem'] = loads(d['document_json'], {}).get('stem_md', '')
                 d['tag_list'] = loads(d['tags_json'], [])
                 similar_links_by_student[d['student_id']].append(d)
@@ -329,8 +340,8 @@ def build(repo, user, params=None):
             pass
 
         for r in c.execute(
-            f'''select student_id, submitted_at from student_bank_trials
-                where school_id=? and student_id in ({ph}) and submitted_at is not null''',
+            f'''select t.student_id, t.submitted_at from student_bank_trials t
+                where {_REPORT_TRIAL} and t.school_id=? and t.student_id in ({ph}) and t.submitted_at is not null''',
             (school_id, *batch),
         ):
             ld = _stamp_date(r['submitted_at'])
@@ -340,12 +351,14 @@ def build(repo, user, params=None):
         try:
             seen_scopes = set()
             for r in c.execute(
-                f'''select e.student_id, e.scope_key, e.tag_ids_json, e.created_at
+                f'''select e.student_id, e.scope_key, e.tag_ids_json, e.created_at,e.sources_json
                     from student_weak_knowledge_events e
                     where e.school_id=? and e.student_id in ({ph})
                     order by e.revision desc''',
                 (school_id, *batch),
             ):
+                from .wrong_causes import teacher_sources
+                if not teacher_sources(c,school_id,r['student_id'],r['sources_json']):continue
                 scope = (r['student_id'], r['scope_key'])
                 marked_on = _stamp_date(r['created_at'])
                 if scope in seen_scopes or not marked_on or marked_on > as_of:
@@ -393,7 +406,7 @@ def build(repo, user, params=None):
         similar_map = defaultdict(list)
         for s_item in similar_links_by_student[sid]:
             if s_item['purpose'] == 'verify':
-                similar_map[s_item['question_id']].append((s_item['submitted_at'], s_item['outcome']))
+                similar_map[s_item['wrong_id']].append((s_item['submitted_at'], s_item['outcome']))
 
         personal_redos_by_wid = defaultdict(list)
         for pr in personal_redos_by_student[sid]:
@@ -409,7 +422,7 @@ def build(repo, user, params=None):
                 w['source_date'] = _stamp_date(w['created_at'])
                 w['originals'] = [w['submitted_at'] or w['created_at']]
                 w['attempts'] = personal_redos_by_wid.get(w['id'], ())
-                w['similar'] = ()
+                w['similar'] = similar_map.get(w['id'], ())
             else:
                 content = contents.get(w['snapshot_id']) or {}
                 w['revision_id'] = content.get('revision_id')
@@ -418,7 +431,7 @@ def build(repo, user, params=None):
                 key = (qid, w['question_version'])
                 w['originals'] = originals_map.get(key, ())
                 w['attempts'] = attempts_map.get(key, ())
-                w['similar'] = similar_map.get(qid, ())
+                w['similar'] = similar_map.get(w['id'], ())
             w['group_key'] = ('revision:' + w['revision_id']) if w['revision_id'] and doc.get('children') else 'question:' + qid
             w['category'] = _category_for(qid, w['kind'])
             w['mastered_at'] = mastered_map.get(w['id'], '')

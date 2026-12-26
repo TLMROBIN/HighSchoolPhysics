@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import uuid
@@ -5356,7 +5357,7 @@ class PhysicsRepository:
             ).fetchone()
         )
 
-    def start_sso_login(self, provider_config_id, redirect_uri):
+    def start_sso_login(self, provider_config_id, redirect_uri, *, flow_nonce=None):
         provider = self.conn.execute(
             """
             select *
@@ -5369,7 +5370,9 @@ class PhysicsRepository:
             raise ResourceNotFound("Enabled SSO provider not found")
         client_config = loads(provider["client_config_json"], {})
         login_state = create_oidc_login_state()
-        state_id = "sso-state-" + uuid.uuid4().hex[:12]
+        if flow_nonce:
+            login_state["nonce"]=flow_nonce
+        state_id = ("sso-flow-" if flow_nonce else "sso-state-") + uuid.uuid4().hex[:12]
         self.conn.execute(
             """
             insert into sso_login_states(
@@ -5381,14 +5384,15 @@ class PhysicsRepository:
                 state_id,
                 provider["school_id"],
                 provider_config_id,
-                login_state["state"],
+                hashlib.sha256(login_state["state"].encode()).hexdigest() if flow_nonce else login_state["state"],
                 login_state["nonce"],
                 login_state["code_verifier"],
                 redirect_uri,
                 "pending",
             ),
         )
-        self.conn.commit()
+        if not flow_nonce:
+            self.conn.commit()
         authorization_url = build_oidc_authorization_url(
             client_config,
             redirect_uri,
@@ -5547,7 +5551,7 @@ class PhysicsRepository:
             )
         else:
             identity_id = existing["id"]
-            if existing["user_id"] != user["id"]:
+            if existing["user_id"] != user["id"] or existing["status"] != 'active':
                 self.conn.rollback()
                 raise PermissionDenied("SSO identity does not match the bound account")
         binding_id = self._record_external_binding(

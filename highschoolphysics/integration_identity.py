@@ -1,0 +1,287 @@
+"""Resolve independent school identities without creating or changing any binding."""
+
+import logging
+import os
+import stat
+import threading
+from pathlib import Path
+
+from .campus_sso import load_campus_config, CampusLoginError
+from .integration_protocol import Error, env, flag, jcs, key, origin, parse, require, sha, validate
+
+_cache = {}
+_lock = threading.RLock()
+
+
+def user_key(user):
+    return sha(jcs([user["school_id"], "hsp", str(user["id"])]))
+
+
+def issuer(c, school):
+    rows = c.execute(
+        "select issuer from auth_provider_configs where school_id=? and enabled=1", (school,)
+    ).fetchall()
+    require(len(rows) == 1 and rows[0][0], "identity_unbound")
+    return rows[0][0]
+
+
+def scid():
+    try:
+        return load_campus_config()["school_id"]
+    except (CampusLoginError, KeyError):
+        raise Error("identity_unbound") from None
+
+
+def directory(c, school):
+    path = env("IDENTITY_FILE")
+    if not path:
+        return []
+    p = Path(path)
+    require(p.is_absolute(), "identity_unbound")
+    with _lock:
+        try:
+            info = p.lstat()
+            require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600, "identity_unbound")
+            stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+            if path not in _cache or _cache[path][0] != stamp:
+                data = validate("IdentityFile", parse(p.read_bytes()))
+                require(
+                    data["school_id"] == school and data["issuer"] == issuer(c, school), "identity_unbound"
+                )
+                for attr in (
+                    "local_user_id",
+                    "expected_subject",
+                    "oidc_username",
+                    "expected_user_key",
+                    "campus_external_id",
+                ):
+                    values = [r[attr] for r in data["rows"] if r[attr] is not None]
+                    require(len(values) == len(set(values)), "identity_unbound")
+                if any(r["campus_school_id"] for r in data["rows"]):
+                    trusted = scid()
+                    require(
+                        all(r["campus_school_id"] in (None, trusted) for r in data["rows"]),
+                        "identity_unbound",
+                    )
+                _cache[path] = (stamp, data)
+        except FileNotFoundError:
+            if path not in _cache:
+                return []
+            logging.error("Integration identity file unavailable. Keeping last verified constraints.")
+        except (OSError, Error):
+            raise Error("identity_unbound") from None
+        data = _cache[path][1]
+        require(data["school_id"] == school and data["issuer"] == issuer(c, school), "identity_unbound")
+        return data["rows"]
+
+
+def included(row):
+    raw = env("USER_KEYS")
+    if raw == "*":
+        return True
+    keys = raw.split(",")
+    if not raw or len(keys) != len(set(keys)):
+        return False
+    for value in keys:
+        validate("Uuid", value)
+    return bool(row and row["expected_user_key"] in keys)
+
+
+def practice_enabled(c, user):
+    if (
+        os.getenv("HSP_SELF_PRACTICE_ENABLED") != "1"
+        or not user
+        or user["role"] != "student"
+        or user.get("status") != "active"
+        or user.get("must_change_password")
+    ):
+        return False
+    if env("SCHOOL_ID") and user["school_id"] != env("SCHOOL_ID"):
+        return False
+    if env("USER_KEYS") == "*":
+        return True
+    try:
+        row = next((r for r in directory(c, user["school_id"]) if r["local_user_id"] == user["id"]), None)
+        return included(row) and resolve(c, identity_for_row(c, user, row))["id"] == user["id"]
+    except Error:
+        return False
+
+
+def identity_for_row(c, user, row, channel=None):
+    sub = row["expected_subject"]
+    return dict(
+        school_id=user["school_id"],
+        expected_user_key=row["expected_user_key"],
+        integration_auth=channel or ("oidc" if sub else "campus"),
+        expected_subject=sub,
+        oidc_issuer=issuer(c, user["school_id"]) if sub else None,
+        campus_school_id=row["campus_school_id"],
+        campus_external_id=row["campus_external_id"],
+    )
+
+
+def pairs(identity):
+    return {
+        "oidc": (identity["oidc_issuer"], identity["expected_subject"]),
+        "campus": (identity["campus_school_id"], identity["campus_external_id"]),
+    }
+
+
+def auto(school, channel, pair):
+    return "auto:" + sha(jcs([school, channel, *pair]))
+
+
+def look(c, channel, authority, uid=None, sub=None):
+    if channel == "campus":
+        sql = """select user_id,external_id,'active' from campus_accounts
+            where school_id=? and (user_id=? or external_id=?)"""
+    else:
+        sql = """select user_id,subject,status from identity_accounts
+            where provider='oidc' and issuer=? and (user_id=? or subject=?)"""
+    rows = c.execute(sql, (authority, uid, sub)).fetchall()
+    if not rows:
+        return None
+    require(
+        len(rows) == 1
+        and rows[0][2] == "active"
+        and rows[0][1]
+        and (uid is None or uid == rows[0][0])
+        and (sub is None or sub == rows[0][1]),
+        "identity_unbound",
+    )
+    return tuple(rows[0][:2])
+
+
+def resolve(c, identity, *, frozen=None, username=None, allow_return=False):
+    validate("Identity", identity)
+    school = identity["school_id"]
+    require(school == env("SCHOOL_ID"), "identity_unbound")
+    channel = identity["integration_auth"]
+    bindings = pairs(identity)
+    route_key = identity["expected_user_key"]
+    automatic = route_key.startswith("auto:")
+    if automatic:
+        require(route_key == auto(school, channel, bindings[channel]), "identity_mismatch")
+    hits = set()
+    for ch, (authority, sub) in bindings.items():
+        if not sub:
+            continue
+        require(authority == (issuer(c, school) if ch == "oidc" else scid()), "identity_unbound")
+        local = look(c, ch, authority, sub=sub)
+        if local:
+            hits.add(local[0])
+    rows = [
+        r
+        for r in directory(c, school)
+        if r["local_user_id"] in hits
+        or r["expected_user_key"] == route_key
+        or (r["expected_subject"] and r["expected_subject"] == identity["expected_subject"])
+        or (r["campus_external_id"] and r["campus_external_id"] == identity["campus_external_id"])
+    ]
+    require(len(rows) <= 1, "identity_mismatch")
+    row = rows[0] if rows else None
+    if row:
+        hits.add(row["local_user_id"])
+        require(automatic or row["expected_user_key"] == route_key, "identity_mismatch")
+        if username and row["oidc_username"]:
+            require(username == row["oidc_username"], "identity_mismatch")
+    require(len(hits) == 1, "identity_unbound")
+    uid = hits.pop()
+    for ch, (authority, sub) in bindings.items():
+        if row:
+            verified = row["expected_subject" if ch == "oidc" else "campus_external_id"]
+            require(sub == verified or (automatic and not sub), "identity_mismatch")
+            if verified and not sub:
+                look(c, ch, issuer(c, school) if ch == "oidc" else scid(), uid, verified)
+        if sub:
+            require(look(c, ch, authority, uid, sub) or row, "identity_unbound")
+    user = c.execute(
+        "select id,school_id,role,status,class_id from users where id=? and school_id=? and role='student' and status='active'",
+        (uid, school),
+    ).fetchone()
+    require(user, "identity_unbound")
+    require(not frozen or user_key(user) == frozen, "identity_mismatch")
+    require(allow_return or included(row), "disabled")
+    return dict(user)
+
+
+def local_identity(c, user, channel, *, allow_return=False):
+    school = user["school_id"]
+    require(school == env("SCHOOL_ID") and channel in ("campus", "oidc"), "identity_unbound")
+    row = next((r for r in directory(c, school) if r["local_user_id"] == user["id"]), None)
+    if row:
+        identity = identity_for_row(c, user, row, channel)
+    else:
+        authority = issuer(c, school) if channel == "oidc" else scid()
+        local = look(c, channel, authority, user["id"])
+        require(local, "identity_unbound")
+        sub = local[1]
+        identity = dict(
+            school_id=school,
+            expected_user_key=auto(school, channel, (authority, sub)),
+            integration_auth=channel,
+            expected_subject=sub if channel == "oidc" else None,
+            oidc_issuer=authority if channel == "oidc" else None,
+            campus_school_id=authority if channel == "campus" else None,
+            campus_external_id=sub if channel == "campus" else None,
+        )
+    resolve(c, identity, frozen=user_key(user), allow_return=allow_return)
+    return identity
+
+
+def session_identity(c, user, *, allow_return=False):
+    require(user, "login_required")
+    ch = {"sso": "oidc", "campus_sso": "campus"}.get(user.get("session_source"))
+    result = local_identity(c, user, ch, allow_return=allow_return)
+    expected = sha(jcs(list(pairs(result)[ch])))
+    if ch == "oidc" or user.get("integration_binding"):
+        require(user.get("integration_binding") == expected, "identity_unbound")
+    else:
+        # Legacy campus sessions must still possess a real, unique campus binding.
+        authority, sub = pairs(result)[ch]
+        require(look(c, ch, authority, user["id"], sub), "identity_unbound")
+    return result
+
+
+def active():
+    if not flag("ENABLED") or os.getenv("INTEGRATION_ENABLED_SUBJECTS", "physics") != "physics":
+        return False
+    try:
+        origin(env("PUBLIC_ORIGIN"))
+        validate("Id", env("SCHOOL_ID"))
+        return True
+    except Error:
+        return False
+
+
+def config(c, user):
+    enabled = False
+    if active():
+        try:
+            session_identity(c, user)
+            enabled = True
+        except Error:
+            pass
+
+    def available(peer):
+        try:
+            key(peer)
+            key()
+            origin(env(peer.upper() + "_BASE_URL"), True)
+            return True
+        except Error:
+            return False
+
+    pref = c.execute(
+        "select auto_expand from integration_preference where user_key=?", (user_key(user),)
+    ).fetchone()
+    receipts = enabled and flag("RECEIPTS_ENABLED")
+    jump = enabled and flag("HANDOFF_ENABLED")
+    return dict(
+        enabled=enabled,
+        practice=practice_enabled(c, user),
+        auto_expand=bool(pref and pref[0]),
+        recommendations=jump and flag("RECOMMENDATIONS_ENABLED") and available("edusimu"),
+        ask=jump and receipts and available("studyagent"),
+        receipts=receipts,
+    )

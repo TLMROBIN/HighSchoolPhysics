@@ -1939,3 +1939,43 @@ def seed_demo_data(conn):
         ),
     )
     conn.commit()
+
+
+def migrate_integration_v1(conn):
+    """Add v1 only to learning databases. Never run the baseline conversion here."""
+    import re
+    from pathlib import Path
+    if conn.in_transaction:
+        raise RuntimeError("integration migration requires its own transaction")
+    if not conn.execute("select 1 from sqlite_master where name='learning_state'").fetchone():
+        raise RuntimeError("learning module has not been enabled")
+    conn.execute("pragma foreign_keys=on")
+    sql = Path(__file__).with_name("migrations").joinpath("integration_v1.sql").read_text()
+    def canonical(s):
+        return re.sub(r"\s+", "", s.replace("IF NOT EXISTS", "")).rstrip(";")
+    with conn:
+        conn.execute("begin immediate")
+        for stmt in re.sub(r"--.*", "", sql).split(";"):
+            stmt = stmt.strip()
+            if not stmt:
+                continue
+            alter = re.fullmatch(r"ALTER TABLE (\w+) ADD COLUMN (\w+) (.+)", stmt, re.S)
+            if alter:
+                table, name, definition = alter.groups()
+                cols = {r[1] for r in conn.execute(f"pragma table_info({table})")}
+                if name in cols:
+                    actual = conn.execute("select sql from sqlite_master where name=?", (table,)).fetchone()[0]
+                    if not re.search(r"[(,]"+re.escape(canonical(name+" "+definition))+r"(?=[,)])", canonical(actual)):
+                        raise RuntimeError("incompatible column "+name)
+                    continue
+                conn.execute(stmt)
+            else:
+                name = re.match(r"CREATE (?:TABLE|INDEX) IF NOT EXISTS (\w+)",stmt)[1]
+                conn.execute(stmt)
+                actual = conn.execute("select sql from sqlite_master where name=?", (name,)).fetchone()[0]
+                if canonical(actual) != canonical(stmt):
+                    raise RuntimeError("incompatible schema "+name)
+        if conn.execute("pragma foreign_key_check").fetchone():
+            raise RuntimeError("integration foreign key violation")
+    if conn.execute("pragma integrity_check").fetchone()[0] != "ok":
+        raise RuntimeError("integration integrity check failed")

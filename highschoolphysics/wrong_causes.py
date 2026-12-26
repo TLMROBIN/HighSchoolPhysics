@@ -121,3 +121,27 @@ def matches(c,user,group,cause,*,states=None):
     if cause not in CAUSES and cause!='unmarked':return False
     causes=(states[scope(group)[0]] if states is not None else state(c,user,group))['causes']
     return not causes if cause=='unmarked' else cause in causes
+
+
+def teacher_sources(c,school,student,sources_json):
+    """Filter before revision selection. A mixed or unresolved scope is private."""
+    from .teacher_progress import _REPORT_TRIAL
+    try:
+        sources=json.loads(sources_json)
+        if not isinstance(sources,list) or not sources:return False
+        for triple in sources:
+            if not isinstance(triple,list) or len(triple)!=3 or not all(isinstance(s,str) for s in triple):return False
+            wid,qid,ref=triple
+            if not c.execute(f"""select 1 from wrong_questions w join student_responses r on r.id=w.response_id
+                join assessment_sessions a on a.id=r.assessment_id and a.grading_status='published'
+                join assessment_participants p on p.assessment_id=a.id and p.student_id=w.student_id and p.status='present'
+                where w.school_id=? and w.student_id=? and w.id=? and w.question_id=? and r.snapshot_id=?
+                and r.student_id=w.student_id and r.question_id=w.question_id
+                and w.assessment_id=r.assessment_id and w.school_id=r.school_id and a.school_id=w.school_id
+                union all select 1 from student_personal_wrongs w join student_bank_trials t on t.id=w.trial_id
+                where t.school_id=? and t.student_id=? and w.id=? and t.question_id=? and t.id=?
+                and w.student_id=t.student_id and {_REPORT_TRIAL}""",
+                (school,student,wid,qid,ref)*2).fetchone():return False
+        return True
+    except (ValueError,TypeError):
+        return False
