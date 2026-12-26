@@ -77,6 +77,8 @@ def migrate(c):
     from .db import migrate_integration_v1
     if learning.enabled(c):
         migrate_integration_v1(c)
+        from .challenge import migrate as migrate_challenge
+        migrate_challenge(c)
 
 
 def require_student(user):
@@ -380,7 +382,7 @@ def _api(repo, user, action, p, base_path='', *, similar=False):
         key=str(p.get('request_key',''))
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,60}',key):raise InvalidRequest('缺少有效提交标识')
         prefix='group:'+key+':'
-        previous=[dict(r) for r in c.execute("select wrong_question_id wrong_id,answer,outcome,purpose from redo_attempts where student_id=? and substr(request_key,1,?)=? union all select wrong_id,answer,outcome,purpose from student_personal_redos where student_id=? and substr(request_key,1,?)=?",(uid,len(prefix),prefix,uid,len(prefix),prefix))]
+        previous=[dict(r) for r in c.execute("select id,wrong_question_id wrong_id,answer,outcome,purpose from redo_attempts where student_id=? and substr(request_key,1,?)=? union all select id,wrong_id,answer,outcome,purpose from student_personal_redos where student_id=? and substr(request_key,1,?)=?",(uid,len(prefix),prefix,uid,len(prefix),prefix))]
         if previous:
             old={r['wrong_id']:r for r in previous}
             if not set(old).issubset({w['id'] for w in g['members']}):raise StateConflict('重复请求内容不一致')
@@ -402,7 +404,9 @@ def _api(repo, user, action, p, base_path='', *, similar=False):
                     reset_on_wrong=policy['reset_on_wrong'],
                     replay=True,
                 )
-                part_res = dict(label=w['part_label'],outcome=old[w['id']]['outcome'],progress_message=msg)
+                kind = 'personal_redo' if w['personal'] else 'exam_redo'
+                part_res = dict(label=w['part_label'],outcome=old[w['id']]['outcome'],progress_message=msg,
+                                correction={'kind':kind,'id':old[w['id']]['id']})
                 cf = _wrong_choice_feedback(c, user, w, old[w['id']]['answer'], old[w['id']]['outcome'])
                 if cf is not None:
                     part_res['choice_feedback'] = cf
@@ -427,7 +431,8 @@ def _api(repo, user, action, p, base_path='', *, similar=False):
         results=[]
         for i,w,item in payloads:
             result=_api(repo,user,'personal-submit',item,base_path) if w['personal'] else learning.submit(repo,uid,item,_transaction=False,base_path=base_path)
-            part_res = dict(label=w['part_label'],outcome=result['outcome'],progress_message=result.get('progress_message',''))
+            part_res = dict(label=w['part_label'],outcome=result['outcome'],progress_message=result.get('progress_message',''),
+                            correction=result['correction'])
             if result.get('choice_feedback') is not None:
                 part_res['choice_feedback'] = result['choice_feedback']
                 part_res['field_index'] = i
@@ -532,7 +537,7 @@ def _api(repo, user, action, p, base_path='', *, similar=False):
             if old['wrong_id']!=w['id'] or old['answer']!=answer or (result and old['outcome']!=result):
                 raise StateConflict('重复请求内容不一致')
             p_after = personal_progress(c, pw_row, is_mastered=is_mast, policy=policy)
-            res = dict(old)
+            res = dict(old, correction={'kind':'personal_redo','id':old['id']})
             res['progress'] = p_after
             res['progress_message'] = learning.progress_feedback_message(
                 p_after, p_after, res['outcome'], res['purpose'], reset_on_wrong=policy['reset_on_wrong'], replay=True
@@ -553,6 +558,7 @@ def _api(repo, user, action, p, base_path='', *, similar=False):
         p_after = personal_progress(c, pw_row, is_mastered=is_mast, policy=policy)
         res = {
             'outcome': result,
+            'correction': {'kind':'personal_redo','id':rid},
             'progress': p_after,
             'progress_message': learning.progress_feedback_message(
                 p_before, p_after, result, purpose, reset_on_wrong=policy['reset_on_wrong']
@@ -1232,8 +1238,8 @@ def _original_page(c, user, params, base_path):
         body += '<details><summary>查看参考答案与解析</summary>%s</details>' % solution
     return ('<section class="panel learning student-workspace"><article class="student-practice">'
             '<a class="daily-go" href="%s">← 返回列表</a><h2>%s</h2><p>原题回看 · 只读</p>%s%s%s'
-            '</article></section><link rel="stylesheet" href="assets/student-learning.css?v=integration-v141">'
-            '<script src="assets/student-learning.js?v=integration-v141-2" defer></script>'
+            '</article></section><link rel="stylesheet" href="assets/student-learning.css?v=challenge-v1">'
+            '<script src="assets/student-learning.js?v=challenge-v1" defer></script>'
             % (esc(back), esc(title), result, body, related))
 
 
@@ -2034,6 +2040,6 @@ def page(repo,user,params,base_path=''):
     if wk_catalog is not None:
         out.append(weak_catalog_script(wk_catalog))
     out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261210-feedback-v1"><script src="assets/diagnosis.js?v=20261215-question-reports-v2" defer></script>')
-    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=integration-v141"><script src="assets/student-learning.js?v=integration-v141-2" defer></script>')
+    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=challenge-v1"><script src="assets/student-learning.js?v=challenge-v1" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()

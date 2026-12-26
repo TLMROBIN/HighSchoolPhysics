@@ -462,7 +462,11 @@ def similar_question(repo, user, w):
     ranked.sort(key=lambda r: (-r[0], r[1]))
     from .question_seal import StudentSeal
     seal = StudentSeal(c, user['school_id'])
-    return next((qid for _,_,qid in ranked if not seal.blocks(qid)),None)
+    from .challenge import exposure_for_legacy
+    from .challenge_selection import family
+    challenge_exposure = exposure_for_legacy(c, user)
+    return next((qid for _,_,qid in ranked if not seal.blocks(qid)
+                 and not (challenge_exposure and family(c,user['school_id'],qid) & challenge_exposure)),None)
 
 
 def api(repo, user, action, p, groups, due):

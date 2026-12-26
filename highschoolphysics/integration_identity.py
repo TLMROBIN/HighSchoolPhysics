@@ -268,6 +268,30 @@ def session_identity(c, user, *, allow_return=False):
     return result
 
 
+def require_live_session_binding(c, user):
+    """Check the actual login channel separately from directory-based admission."""
+    school = user["school_id"]
+    ch = {"sso": "oidc", "campus_sso": "campus"}.get(user.get("session_source"))
+    require(school == env("SCHOOL_ID") and ch, "identity_unbound")
+    authority = issuer(c, school) if ch == "oidc" else scid()
+    live = look(c, ch, authority, user["id"])
+    require(live, "identity_unbound")
+    subject = live[1]
+    require(user.get("integration_binding") == sha(jcs([authority, subject]))
+            and look(c, ch, authority, user["id"], subject), "identity_unbound")
+
+    subject_field = "expected_subject" if ch == "oidc" else "campus_external_id"
+    rows = [r for r in directory(c, school)
+            if r["local_user_id"] == user["id"] or r[subject_field] == subject]
+    require(len(rows) <= 1, "identity_mismatch")
+    row = rows[0] if rows else None
+    require(included(row), "disabled")
+    if row:
+        require(row["local_user_id"] == user["id"] and row[subject_field] in (None, subject),
+                "identity_mismatch")
+        resolve(c, identity_for_row(c, user, row), frozen=user_key(user))
+
+
 _SWITCHES = (
     "INTEGRATION_ENABLED", "INTEGRATION_HANDOFF_ENABLED", "INTEGRATION_RECEIPTS_ENABLED",
     "INTEGRATION_RECOMMENDATIONS_ENABLED", "INTEGRATION_CAMPUS_BRIDGE_ENABLED",

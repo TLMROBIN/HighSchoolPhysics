@@ -86,6 +86,10 @@
 .starmap-cta-links { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 10px; }
 .starmap-wrong-link { display: inline-flex; align-items: center; padding: 5px 10px; border-radius: 8px; background: #fff4ed; border: 1px solid #fdba74; color: #c2410c; font-size: 12.5px; text-decoration: none; font-weight: 600; }
 .starmap-wrong-link:hover { background: #ffedd5; }
+.starmap-challenge-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--teal, #08766f); background: var(--teal, #08766f); color: #fff; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+.starmap-challenge-btn:hover { background: #065f59; border-color: #065f59; }
+.starmap-challenge-btn:focus-visible { outline: 3px solid var(--teal, #08766f); outline-offset: 3px; }
+.starmap-challenge-hint { margin: 4px 0 8px; font-size: 13px; color: var(--muted, #667085); }
 .starmap-compare-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0 4px; padding: 6px 8px; border-radius: 7px; background: #f8fafc; font-size: 12.5px; color: #334e68; }
 .starmap-lift { padding: 1px 6px; border-radius: 999px; background: #dcfce7; color: #166534; font-style: normal; font-weight: 700; font-size: 11.5px; }
 .starmap-rv { padding: 0 5px; border-radius: 999px; font-style: normal; font-size: 11px; }

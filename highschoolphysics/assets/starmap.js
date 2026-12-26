@@ -321,6 +321,29 @@
     const panel = q('[data-starmap-panel]');
     const matrixEl = q('[data-starmap-matrix]');
     const viewSwitch = q('[data-starmap-views]');
+    const readChallengeState = () => {
+      const opt = window.HSPChallenge?.getOptions?.();
+      if (!opt || !opt.enabled) return { enabled: false, codes: new Map() };
+      const codes = new Map();
+      (opt.nodes || []).forEach(item => {
+        if (item && item.code) codes.set(item.code, item.code);
+        if (item && item.id && item.code) codes.set(item.id, item.code);
+      });
+      return { enabled: true, codes };
+    };
+    let challengeState = readChallengeState();
+    window.addEventListener?.('hsp-challenge-ready', e => {
+      const d = e?.detail;
+      const codes = new Map();
+      if (d && d.enabled) {
+        (d.nodes || []).forEach(item => {
+          if (item && item.code) codes.set(item.code, item.code);
+          if (item && item.id && item.code) codes.set(item.id, item.code);
+        });
+      }
+      challengeState = { enabled: Boolean(d && d.enabled), codes };
+      if (selected) renderPanel();
+    });
     const bankUrl = n => DATA.audience === 'student'
       ? `app?module=bank&${n.kind === 'ability' ? 'ability' : 'knowledge'}=${encodeURIComponent(n.id)}`
       : `question-bank?tag_family=${encodeURIComponent(n.kind)}&tag_id=${encodeURIComponent(n.id)}`;
@@ -400,13 +423,23 @@
       const wrongPracticeLink = DATA.audience === 'student' && n.kind === 'knowledge'
         ? `<a class="starmap-wrong-link" href="app?module=wrong&amp;filters=1&amp;knowledge=${encodeURIComponent(n.id)}&amp;view=unmastered">去错题本重做本知识点错题 →</a>`
         : '';
+      const challengeCode = (DATA.audience === 'student' && challengeState.enabled && n.kind === 'knowledge' && n.depth >= 3)
+        ? (challengeState.codes.get(n.code) || challengeState.codes.get(n.sort) || challengeState.codes.get(n.id) || '')
+        : '';
+      const challengeAction = challengeCode
+        ? `<button type="button" class="starmap-challenge-btn" data-starmap-challenge="${esc(challengeCode)}">练一道新题 →</button>`
+        : '';
+      const challengeChapterHint = (DATA.audience === 'student' && challengeState.enabled && n.kind === 'knowledge' && n.depth === 2)
+        ? '<p class="starmap-challenge-hint">展开下方具体小节，可针对单节发起新题挑战。</p>'
+        : '';
       panel.innerHTML = `<button type="button" class="starmap-back" data-go="">← 返回概况</button>
         <p class="starmap-caption">${path || typeName(n)}</p>
         <h3>${esc(n.name)} <span class="starmap-chip">${typeName(n)}</span></h3>
         <div class="starmap-cta-links">
           <a class="starmap-bank-link" href="${esc(bankUrl(n))}">${DATA.audience === 'student' ? '前往题库练习' : '前往题库查看'}该${n.kind === 'ability' ? '能力' : '知识点'}相关题目 →</a>
+          ${challengeAction}
           ${wrongPracticeLink}
-        </div>
+        </div>${challengeChapterHint}
         <div class="starmap-score" style="border-left-color:${COLORS[lv]}">
           <div><strong style="color:${lv === 'none' ? 'inherit' : COLORS[lv]}">${s ? pct(mainRate) : '—'}</strong><span>${scoreLabel}</span><em class="starmap-chip" style="color:${COLORS[lv]};border-color:${COLORS[lv]}">${LABEL[lv]}</em></div>
           ${s && DATA.review_state ? `<div class="starmap-compare-bar">首考 <b>${pct(s.rate)}</b> → 复习后综合 <b>${pct(s.currRate)}</b>${liftPct > 0 ? `<em class="starmap-lift">+${liftPct}%</em>` : ''}</div>` : ''}
@@ -468,6 +501,12 @@
       select(b.dataset.go || null, false);
     });
     panel.addEventListener('click', e => {
+      const ch = e.target.closest('[data-starmap-challenge]');
+      if (ch && ch.dataset?.starmapChallenge) {
+        e.preventDefault?.();
+        window.HSPChallenge?.openNode?.(ch.dataset.starmapChallenge, { returnUrl: location.href, returnLabel: '返回知识星图' });
+        return;
+      }
       const b = e.target.closest('[data-go]'); if (!b) return;
       select(b.dataset.go || null);
       if (e.detail === 0) panel.focus({preventScroll:true});

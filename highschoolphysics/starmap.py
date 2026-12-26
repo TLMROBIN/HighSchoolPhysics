@@ -17,7 +17,7 @@ from . import learning
 from .errors import InvalidRequest, PermissionDenied
 from .repository import loads
 
-ASSET_VERSION = '20261217-review'
+ASSET_VERSION = '20261226-challenge-v1'
 WINDOWS = (('all', '全部测评'), ('90', '最近90天'), ('30', '最近30天'))
 
 

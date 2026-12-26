@@ -10,10 +10,11 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from highschoolphysics import campus_sso
+from highschoolphysics import campus_sso, learning
 from highschoolphysics.auth import AuthService
 from highschoolphysics.db import bootstrap_admin, connect, initialize_database
-from highschoolphysics.security import hash_password
+from highschoolphysics.security import hash_password, hash_token
+from highschoolphysics.integration_protocol import jcs, sha
 from tests.http_support import LivePhysicsServer
 
 
@@ -552,6 +553,24 @@ class CampusSsoHttpTests(unittest.TestCase):
         )
         self.assertEqual(replay_status, 401)
         return post_headers["Location"], session_cookie
+
+    def test_confirmation_records_current_campus_binding_with_historical_school(self):
+        identity = dict(school_id="school-campus-1", external_id="ext-101", number="2026101",
+                        role="student", name="陈新生")
+        route = "/sso?token=opaque-campus-tok"
+        _, first = self._complete_login(route, identity)
+        from contextlib import closing
+
+        with closing(connect(self.db_path)) as c:
+            learning.migrate(c)
+            user = AuthService(c).user_from_token(first.split("=", 1)[1])
+            c.execute("""INSERT INTO campus_accounts(school_id,external_id,number,user_id)
+                         VALUES ('historical-campus','historical-subject','historical-number',?)""",(user["id"],))
+            c.commit()
+            _, current = self._complete_login(route, identity)
+            session = c.execute("SELECT user_id,integration_binding FROM auth_sessions WHERE token_hash=?",
+                                (hash_token(current.split("=", 1)[1]),)).fetchone()
+            self.assertEqual((user["id"],sha(jcs([identity["school_id"],identity["external_id"]]))),tuple(session))
 
     @patch.dict("os.environ", INTEGRATION_PUBLIC_ORIGIN="https://school.example.test")
     def test_student_entry_variants_toolbox_blocking_and_logout_isolation(self):

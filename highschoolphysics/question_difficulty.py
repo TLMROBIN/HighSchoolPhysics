@@ -12,7 +12,7 @@ def classify(correct_count, response_count):
     return '送分'
 
 
-def statistics(conn, question_ids):
+def statistics(conn, question_ids, *, versions=None):
     from .exam_statistics import multiple_choice_credit
     from .repository import loads
     ids = list(dict.fromkeys(question_ids))
@@ -23,7 +23,7 @@ def statistics(conn, question_ids):
     outcome = 'r.outcome' if outcome_mode else "case when r.score is null then 'pending' when r.score=r.max_score then 'correct' else 'wrong' end"
     for start in range(0, len(ids), 400):
         batch = ids[start:start + 400]
-        rows = conn.execute('''select r.question_id,r.final_answer,r.review_status,s.grading_rule_json,s.options_json,%s effective_outcome
+        rows = conn.execute('''select r.question_id,r.final_answer,r.review_status,s.grading_rule_json,s.options_json,s.question_version,%s effective_outcome
             from student_responses r
             join questions q on q.id=r.question_id and q.school_id=r.school_id
             join assessment_sessions a on a.id=r.assessment_id and a.school_id=r.school_id
@@ -37,6 +37,8 @@ def statistics(conn, question_ids):
         aggregates = {}
         for source in rows:
             row = dict(source)
+            if versions is not None and row['question_version'] != versions.get(row['question_id']):
+                continue
             row['outcome'] = row['effective_outcome']
             is_multiple = loads(row['grading_rule_json'], {}).get('type') == 'multiple_choice'
             credit = multiple_choice_credit(row, row) if is_multiple else float(row['outcome'] == 'correct')

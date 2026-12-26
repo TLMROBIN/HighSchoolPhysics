@@ -785,16 +785,19 @@ class Handoff(unittest.TestCase):
         self.assertTrue(indexed[qid].startswith("公共条件\n如下\n目标\n 小问\n"))
 
         # A reader stuck on a pre-fix page can continue without mutating its event.
-        old = json.loads(wire.jcs(feed["items"][0]))
+        native_event = next(x for x in feed["items"] if x["resource_id"] == self.q)
+        old = json.loads(wire.jcs(native_event))
+        seq = old["seq"]
         old["card"]["preview"] = original
-        c.execute("update integration_feed set change_json=? where seq=1", (wire.jcs(old),))
+        c.execute("update integration_feed set change_json=? where school_id=? and seq=?", (wire.jcs(old),SCHOOL,seq))
         c.commit()
-        page = wire.validate("FeedResponse", resources.feed(self.repo, dict(params, limit=1)))
+        page = wire.validate("FeedResponse", resources.feed(self.repo, dict(params, after=seq-1, limit=1)))
         self.assertEqual("小车 速度 [含图]", page["items"][0]["card"]["preview"])
-        self.assertTrue(page["has_more"])
-        self.assertEqual(1, page["next_after"])
-        self.assertEqual(2, resources.feed(self.repo, dict(params, after=1))["next_after"])
-        self.assertEqual(wire.jcs(old), c.execute("select change_json from integration_feed where seq=1").fetchone()[0])
+        self.assertEqual(seq < feed["next_after"], page["has_more"])
+        self.assertEqual(seq, page["next_after"])
+        self.assertEqual(feed["next_after"], resources.feed(self.repo, dict(params, after=seq))["next_after"])
+        self.assertEqual(wire.jcs(old), c.execute("select change_json from integration_feed where school_id=? and seq=?",
+                                                (SCHOOL,seq)).fetchone()[0])
 
     def test_feed_reader_allows_writer_and_discards_stale_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:

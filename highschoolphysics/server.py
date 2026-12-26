@@ -3137,6 +3137,11 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         try:
             if self._respond_while_starting():
                 return
+            from . import challenge
+            challenge_path = challenge.path_for(self.path, self._base_path())
+            if challenge_path is not None:
+                challenge.handle(self, challenge_path)
+                return
             if integration.handles(self.path):
                 integration.handle(self)
                 return
@@ -3378,6 +3383,8 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     repo = PhysicsRepository(conn)
                     if learning.enabled(conn):
                         params = parse_qs(parsed.query)
+                        if params.get("module") == ["wrong"] and params.get("view") == ["collected"]:
+                            params = {key: value for key, value in params.items() if key not in ("view","filters","save","reset")}
                         codes={}
                         if params.get("module",[""])[0] in ("bank","wrong"):
                             codes={node["id"]:code for code,node in integration.sp.nodes(conn,user["school_id"]).items()}
@@ -3450,12 +3457,22 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 student_learning.require_student(user)
                 if not learning.enabled(conn):
                     raise ResourceNotFound("学习模块未启用")
-                result = student_learning.wrong_book_page_data(
-                    PhysicsRepository(conn),
-                    user,
-                    parse_qs(parsed.query),
-                    self._base_path(),
-                )
+                from . import challenge
+                repo = PhysicsRepository(conn)
+                options = parse_qs(parsed.query)
+                overlay = challenge.book_overlay(repo, user, options, self._base_path())
+                collected = options.get('view') == ['collected']
+                if collected and not overlay:
+                    raise ResourceNotFound('主动收录暂不可查看')
+                legacy_options = options
+                if collected:
+                    legacy_options = {key: value for key, value in options.items()
+                                      if key not in ('filters','save','reset')}
+                    legacy_options['view'] = ['all']
+                result = student_learning.wrong_book_page_data(repo, user, legacy_options, self._base_path())
+                result.update(overlay)
+                if collected:
+                    result['view'] = 'collected'
                 self._send_json({"ok": True, "result": result}, no_store=True)
             elif path == "/api/teacher/review-progress":
                 if not user:
@@ -3563,6 +3580,11 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         try:
             if self._respond_while_starting():
                 return
+            from . import challenge
+            challenge_path = challenge.path_for(self.path, self._base_path())
+            if challenge_path is not None:
+                challenge.handle(self, challenge_path)
+                return
             if integration.handles(self.path):
                 integration.handle(self)
                 return
@@ -3655,6 +3677,8 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             payload = self._read_payload(max_bytes=30 * 1024 * 1024 if path in ('/api/learning/scan-upload', '/api/learning/answers-file') else 2 * 1024 * 1024)
             auth = AuthService(conn)
             if path.startswith("/api/learning/"):
+                if not re.fullmatch(r"/api/learning/[A-Za-z0-9_-]+", path):
+                    raise ResourceNotFound("学习入口不存在")
                 result = learning.api(PhysicsRepository(conn), user, path.rsplit("/", 1)[-1], payload, self._base_path())
                 self._send_json({"ok": True, "result": result})
                 return
@@ -4716,16 +4740,15 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         conn = self._auth_connection()
         try:
             with auth_stage("campus_binding"):
-                user = confirm_campus_login(conn, ticket,commit=False)
+                user, binding = confirm_campus_login(conn, ticket, commit=False, with_binding=True)
                 old=self._current_user(conn)
                 if old:AuthService(conn).logout(self._session_token(),old["id"],commit=False)
                 updates=integration.clear_login(self.headers,conn)
-                binding=conn.execute("select school_id,external_id from campus_accounts where user_id=? and external_id is not null",(user["id"],)).fetchall()
             with auth_stage("session_write"):
                 session = AuthService(conn).session_for_user(
                     user["id"],
                     self.headers.get("User-Agent", ""),
-                    source="campus_sso",binding=binding[0] if len(binding)==1 else None,
+                    source="campus_sso", binding=binding,
                 )
         except CampusLoginError as exc:
             auth_outcome("idp_unavailable" if exc.status == 503 else "identity_rejected")

@@ -549,7 +549,7 @@ def submit(repo, actor, payload, _transaction=True, base_path=''):
         old=c.execute('select * from redo_attempts where student_id=? and request_key=?',(actor,key)).fetchone()
         if old:
             if old['answer']!=answer or old['wrong_question_id']!=wrong['id'] or (payload.get('self_outcome') and old['outcome']!=payload['self_outcome']): raise StateConflict('重复请求内容不一致')
-            res = dict(old)
+            res = dict(old, correction={'kind':'exam_redo','id':old['id']})
             p_after = progress(c, wrong, policy=policy)
             res['progress'] = p_after
             res['progress_message'] = progress_feedback_message(p_after, p_after, res['outcome'], res['purpose'], reset_on_wrong=policy['reset_on_wrong'], replay=True)
@@ -582,7 +582,7 @@ def submit(repo, actor, payload, _transaction=True, base_path=''):
         purpose = record(c,"exam_redo",aid,purpose)
         if payload.get('self_outcome'):
             c.execute('update redo_attempts set self_reported=1 where id=?',(aid,))
-        res = dict(c.execute('select * from redo_attempts where id=?',(aid,)).fetchone())
+        res = dict(c.execute('select * from redo_attempts where id=?',(aid,)).fetchone(), correction={'kind':'exam_redo','id':aid})
         p_after = progress(c, wrong, policy=policy)
         res['progress'] = p_after
         res['progress_message'] = progress_feedback_message(p_before, p_after, outcome, purpose, reset_on_wrong=policy['reset_on_wrong'])

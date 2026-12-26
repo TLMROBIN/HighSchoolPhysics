@@ -161,24 +161,43 @@ def fields(t):
     return doc, unit(doc, t["child_key"])
 
 
-def public_doc(t):
+def public_doc(t, *, strict=False):
     doc, u = fields(t)
     if t["child_key"]:
+        if strict:
+            return dict(stem_md=doc["stem_md"], children=[u])
         doc["children"] = [u]
     return doc
 
 
-def assets(c, school, t, *, stamps=None):
+def assets(c, school, t, *, include_solution=False, strict=False, stamps=None):
     from .document_ingestion import _store_for_db
     from .document_store import DocumentStoreError
 
-    for aid in sorted(visible_question_asset_ids(public_doc(t), t["child_key"])):
+    for aid in sorted(visible_question_asset_ids(public_doc(t, strict=strict), t["child_key"], include_solution=include_solution)):
         if not t["revision_id"]:
             native = c.execute(
                 "select png from exam_assets where id=? and school_id=? and question_id=? and student_id is null and assessment_id is null",
                 (aid, school, t["question_id"]),
             ).fetchone()
             require(native, "resource_withdrawn")
+            if strict:
+                import io
+
+                from .document_store import MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS
+
+                require(len(native[0]) <= MAX_IMAGE_BYTES, "resource_withdrawn")
+                try:
+                    from PIL import Image
+                except ImportError:
+                    raise Error("resource_withdrawn") from None
+                try:
+                    with Image.open(io.BytesIO(native[0])) as png:
+                        require(png.format == "PNG" and 0 < png.width * png.height <= MAX_IMAGE_PIXELS,
+                                "resource_withdrawn")
+                        png.verify()
+                except (OSError, SyntaxError, Image.DecompressionBombError):
+                    raise Error("resource_withdrawn") from None
             if stamps is not None:
                 stamps.append((aid, sha(native[0])))
             yield aid, "image/png", native[0]
@@ -225,7 +244,7 @@ def native_stem(c, school, qid, stem):
     return stem
 
 
-def eligible_question(repo, school, qid, *, stat=None, seal=None, stamps=None):
+def eligible_question(repo, school, qid, *, stat=None, strict=False, verify_assets=True, seal=None, stamps=None):
     """Return a validated frozen unit or None. A broken binding is never native."""
     c = repo.conn
     q = c.execute(
@@ -284,7 +303,7 @@ def eligible_question(repo, school, qid, *, stat=None, seal=None, stamps=None):
                 opts = {chr(i + 65): v for i, v in enumerate(opts)}
             doc = u = dict(
                 kind=q["question_type"],
-                stem_md=native_stem(c, school, qid, q["stem"]),
+                stem_md=q["stem"],
                 options=[dict(key=k, markdown=v) for k, v in opts.items()],
                 children=[],
                 answer_md=str(ans),
@@ -293,6 +312,17 @@ def eligible_question(repo, school, qid, *, stat=None, seal=None, stamps=None):
                 rubric_md=rule.get("rubric_md", ""),
                 grading_rule=rule,
             )
+            if strict:
+                visible = visible_question_asset_ids(doc)
+                solution_only = visible_question_asset_ids(doc, include_solution=True) - visible
+                for a in c.execute(
+                    "select id from exam_assets where question_id=? and school_id=? and student_id is null and assessment_id is null order by id",
+                    (qid, school),
+                ):
+                    if a[0] not in solution_only and a[0] not in visible:
+                        doc["stem_md"] += "\n\n![题图](asset:" + a[0] + ")"
+            else:
+                doc["stem_md"] = native_stem(c, school, qid, doc["stem_md"])
             child, rid, group = "", None, None
         require(usable(doc["stem_md"]) and (not child or usable(u["stem_md"])) and usable(u["answer_md"]))
         kind = validate("Kind", u["kind"])
@@ -325,7 +355,8 @@ def eligible_question(repo, school, qid, *, stat=None, seal=None, stamps=None):
         validate("QVersion", version(t))
         if stamps is not None:
             stamps.append(sha(jcs(dict(q))))
-        list(assets(c, school, t, stamps=stamps))
+        if verify_assets:
+            list(assets(c, school, t, strict=strict, stamps=stamps))
         t["band"], t["estimated"] = band(
             stat or question_difficulty.statistics(c, [qid])[qid], q["difficulty"]
         )
@@ -338,8 +369,11 @@ def eligible_question(repo, school, qid, *, stat=None, seal=None, stamps=None):
         AttributeError,
         TypeError,
         ValueError,
-        sqlite3.OperationalError,
     ):
+        return None
+    except sqlite3.OperationalError:
+        if strict:
+            raise
         return None
 
 
@@ -520,7 +554,12 @@ def draw(repo, user, p, now):
     ids = [qid for qid in codes if selected.intersection(codes[qid])]
     stats = question_difficulty.statistics(c, ids)
     seal = StudentSeal(c, school)
+    from .challenge import exposure_for_legacy
+    from .challenge_selection import family
+    challenge_exposure = exposure_for_legacy(c, user)
     for qid in sorted(ids, key=lambda i: (i in done, i in active, sha(p["request_id"] + "/" + i))):
+        if challenge_exposure and family(c, school, qid) & challenge_exposure:
+            continue
         q = eligible_question(repo, school, qid, stat=stats[qid], seal=seal)
         if q and q["exposure_key"] not in exposed and p["band"] in (None, q["band"]):
             return q
