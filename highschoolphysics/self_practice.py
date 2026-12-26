@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 import uuid
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -50,17 +51,14 @@ def blocked(c, qid, school, revision=None, version=None):
     )
 
 
-def private_versions(c, user):
-    """Build the same embargo for a whole history page in one pass."""
-    from .integration_identity import class_allowed
-
-    school = user["school_id"]
-    restricted = not class_allowed(c, user)
-    versions = set()
-    ids = set()
-    revisions = set()
-    for qid, version, rev, current, shared in c.execute(
-        """select s.question_id, s.question_version, sb.revision_id, q.id, sibling.question_id
+def protected_versions(c, school):
+    """Same current-question and sibling embargo as blocked(), in one pass."""
+    location = c.execute("pragma database_list").fetchone()[2]
+    scope = (location or id(c), c.execute("pragma data_version").fetchone()[0], school)
+    # data_version is connection-local. Recheck all embargo inputs even for same-second edits.
+    rows = c.execute(
+        """select s.question_id, s.question_version, sb.revision_id, q.id, sibling.question_id,
+                  a.id, a.grading_status, s.id
            from assessment_sessions a join question_version_snapshots s on s.assessment_id=a.id
            left join snapshot_content_bindings sb on sb.snapshot_id=s.id
            left join question_content_revisions r on r.id=sb.revision_id
@@ -70,7 +68,16 @@ def private_versions(c, user):
                  and (q.version=s.question_version or q.stem=s.stem)
            where a.school_id=? and a.grading_status is not 'published'""",
         (school,),
-    ):
+    )
+    return _protected_sets(scope, tuple(map(tuple, rows)))
+
+
+@lru_cache(maxsize=8)
+def _protected_sets(scope, rows):
+    versions = set()
+    ids = set()
+    revisions = set()
+    for qid, version, rev, current, shared, *_ in rows:
         versions.add((qid, version))
         if rev:
             revisions.add(rev)
@@ -78,6 +85,15 @@ def private_versions(c, user):
             ids.add(current)
         if shared:
             ids.add(shared)
+    return (*scope, sha(jcs(rows))), frozenset(ids), frozenset(versions), frozenset(revisions)
+
+
+def private_versions(c, user):
+    """Build the same embargo for a whole history page in one pass."""
+    from .integration_identity import class_allowed
+
+    restricted = not class_allowed(c, user)
+    _, ids, versions, revisions = protected_versions(c, user["school_id"])
 
     def hidden(row):
         return (
@@ -115,17 +131,20 @@ def filters(c, school):
     )
 
 
-def tags(c, school, allowed):
+def tags(c, school, allowed, ids=None, *, stamps=None):
     result = {}
-    for qid, code in c.execute(
-        """select distinct t.question_id,k.stable_code from question_tags t
+    subset = "" if ids is None else "and t.question_id in (select value from json_each(?))"
+    for qid, code, node, tag, version, confirmed_by in c.execute(
+        f"""select t.question_id,k.stable_code,k.id,t.id,t.version,t.confirmed_by from question_tags t
         join knowledge_nodes k on k.id=t.tag_id and k.school_id=t.school_id and k.ontology_version_id=t.ontology_version_id
         where t.school_id=? and t.tag_type='knowledge' and t.enabled=1 and trim(t.confirmed_by)!=''
-        and k.enabled=1 and k.deleted_at is null order by k.level desc,k.stable_code""",
-        (school,),
+        and k.enabled=1 and k.deleted_at is null {subset} order by k.level desc,k.stable_code""",
+        (school,) if ids is None else (school, json.dumps(ids)),
     ):
-        if code in allowed:
+        if code in allowed and allowed[code]["id"] == node:
             result.setdefault(qid, []).append(code)
+            if stamps is not None:
+                stamps.setdefault(qid, []).append((tag, version, confirmed_by, code, node, allowed[code]["version"]))
     return result
 
 
@@ -177,7 +196,7 @@ def public_doc(t):
     return doc
 
 
-def assets(c, school, t):
+def assets(c, school, t, *, stamps=None):
     from .document_ingestion import _store_for_db
     from .document_store import DocumentStoreError
 
@@ -188,6 +207,8 @@ def assets(c, school, t):
                 (aid, school, t["question_id"]),
             ).fetchone()
             require(native, "resource_withdrawn")
+            if stamps is not None:
+                stamps.append((aid, sha(native[0])))
             yield aid, "image/png", native[0]
             continue
         row = c.execute(
@@ -199,9 +220,11 @@ def assets(c, school, t):
         try:
             location = c.execute("pragma database_list").fetchone()[2]
             require(location, "resource_withdrawn")
-            raw = _store_for_db(location, create=False).read(
-                row["storage_key"], row["sha256"], max_bytes=25 * 1024 * 1024
-            )
+            store = _store_for_db(location, create=False)
+            raw = store.read(row["storage_key"], row["sha256"], max_bytes=25 * 1024 * 1024)
+            if stamps is not None:
+                stat = store._path(row["storage_key"]).stat()
+                stamps.append((aid, row["sha256"], stat.st_mtime_ns, stat.st_size))
         except (OSError, DocumentStoreError):
             raise Error("resource_withdrawn") from None
         yield aid, row["mime_type"], raw
@@ -221,13 +244,22 @@ def reviewed(issues):
     )
 
 
-def eligible_question(repo, school, qid, *, stat=None):
+def native_stem(c, school, qid, stem):
+    for a in c.execute(
+        "select id from exam_assets where question_id=? and school_id=? and student_id is null and assessment_id is null order by id",
+        (qid, school),
+    ):
+        stem += "\n\n![题图](asset:" + a[0] + ")"
+    return stem
+
+
+def eligible_question(repo, school, qid, *, stat=None, protected_ids=None, stamps=None):
     """Return a validated frozen unit or None. A broken binding is never native."""
     c = repo.conn
     q = c.execute(
         "select * from questions where school_id=? and id=? and review_status='confirmed'", (school, qid)
     ).fetchone()
-    if not q or blocked(c, qid, school):
+    if not q or (blocked(c, qid, school) if protected_ids is None else qid in protected_ids):
         return None
     try:
         validate("Id", qid)
@@ -280,7 +312,7 @@ def eligible_question(repo, school, qid, *, stat=None):
                 opts = {chr(i + 65): v for i, v in enumerate(opts)}
             doc = u = dict(
                 kind=q["question_type"],
-                stem_md=q["stem"],
+                stem_md=native_stem(c, school, qid, q["stem"]),
                 options=[dict(key=k, markdown=v) for k, v in opts.items()],
                 children=[],
                 answer_md=str(ans),
@@ -289,11 +321,6 @@ def eligible_question(repo, school, qid, *, stat=None):
                 rubric_md=rule.get("rubric_md", ""),
                 grading_rule=rule,
             )
-            for a in c.execute(
-                "select id from exam_assets where question_id=? and school_id=? and student_id is null and assessment_id is null order by id",
-                (qid, school),
-            ):
-                doc["stem_md"] += "\n\n![题图](asset:" + a[0] + ")"
             child, rid, group = "", None, None
         require(usable(doc["stem_md"]) and (not child or usable(u["stem_md"])) and usable(u["answer_md"]))
         kind = validate("Kind", u["kind"])
@@ -324,7 +351,9 @@ def eligible_question(repo, school, qid, *, stat=None):
             group_id=group,
         )
         validate("QVersion", version(t))
-        list(assets(c, school, t))
+        if stamps is not None:
+            stamps.append(sha(jcs(dict(q))))
+        list(assets(c, school, t, stamps=stamps))
         t["band"], t["estimated"] = band(
             stat or question_difficulty.statistics(c, [qid])[qid], q["difficulty"]
         )

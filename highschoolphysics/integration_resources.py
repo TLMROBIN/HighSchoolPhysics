@@ -5,6 +5,11 @@ import io
 import json
 import re
 import unicodedata
+from collections import OrderedDict
+from copy import deepcopy
+from functools import lru_cache
+from threading import Lock
+
 from PIL import Image
 
 from . import self_practice as sp, student_learning as sl, question_difficulty
@@ -24,16 +29,29 @@ def safe(s):
     return s
 
 
-def terms(codes, body):
-    result = []
+def _tokens():
     for m in sp.MANIFEST:
         for name in [m["name"], *m["aliases"]]:
             token = re.sub(r"^(?:第[一二三四五六七八九十\d]+章|\d+[.．、]?)", "", text(name))
             if token in ("实验", "问题", "物理") or not 2 <= len(token) <= 48:
                 continue
-            if (m["stable_code"] in codes or token in text(body)) and token not in result:
-                result.append(token)
-    return result[:12]
+            yield m["stable_code"], token
+
+
+_TOKENS = tuple(_tokens())
+_BODY_TERM = re.compile("|".join(re.escape(token) for _, token in _TOKENS))
+
+
+@lru_cache(maxsize=256)
+def _code_terms(codes):
+    return tuple(dict.fromkeys(token for code, token in _TOKENS if code in codes))[:12]
+
+
+def terms(codes, body):
+    body = text(body)
+    if not _BODY_TERM.search(body):
+        return list(_code_terms(tuple(codes)))
+    return list(dict.fromkeys(token for code, token in _TOKENS if code in codes or token in body))[:12]
 
 
 def preview(stem, child=""):
@@ -76,20 +94,117 @@ def projection(q, codes):
     )
 
 
-def catalogue(repo, school, allowed, ids=None):
-    codes = sp.tags(repo.conn, school, allowed)
-    ids = list(codes) if ids is None else [i for i in ids if i in codes]
-    stats = question_difficulty.statistics(repo.conn, ids)
+_projections = OrderedDict()
+_projection_lock = Lock()
+
+
+def _project(scope, q, codes, stamps):
+    # Only public projections are retained. Eligibility and asset hashes are always checked first.
+    key = scope, sha(jcs(q)), tuple(stamps)
+    with _projection_lock:
+        item = _projections.get(key)
+        if item is not None:
+            _projections.move_to_end(key)
+            return deepcopy(item)
+    item = projection(q, codes)
+    with _projection_lock:
+        _projections[key] = deepcopy(item)
+        if len(_projections) > 512:
+            _projections.popitem(last=False)
+    return item
+
+
+def _ranked_ids(c, school, ids, codes, stats, query, fallback):
+    """Rank by the same stems and live bands as projection, before reading any image bytes."""
+    keywords = set(query["terms"])
+    rows = c.execute(
+        """select q.id,q.difficulty,q.stem,b.child_key,case when ? then r.document_json end document_json,
+                  exists(select 1 from exam_assets where question_id=q.id and school_id=q.school_id) has_assets
+           from questions q left join question_content_bindings b on b.question_id=q.id
+           left join question_content_groups g on g.id=b.group_id and g.school_id=q.school_id
+           left join question_content_revisions r on r.id=g.current_revision_id and r.group_id=g.id
+           where q.school_id=? and q.review_status='confirmed' and q.id in (select value from json_each(?))""",
+        (bool(keywords), school, jcs(ids)),
+    )
+    scores = []
+    for row in rows:
+        qid = row["id"]
+        hits = 0
+        if keywords:
+            try:
+                if row["child_key"] is None:
+                    body = sp.native_stem(c, school, qid, row["stem"]) if row["has_assets"] else row["stem"]
+                else:
+                    doc, unit = sp.fields(row)
+                    body = doc["stem_md"] + (unit["stem_md"] if row["child_key"] else "")
+                hits = len(keywords.intersection(terms(codes[qid], body)))
+            except (Error, KeyError, AttributeError, TypeError, ValueError):
+                continue
+        if not fallback or hits:
+            band = sp.band(stats[qid], row["difficulty"])[0]
+            scores.append((codes[qid][0] != query["codes"][0], -hits, sp.ORDER.index(band), qid))
+    return [score[-1] for score in sorted(scores)]
+
+
+def catalogue(repo, school, allowed, ids=None, *, wanted=None, query=None, fallback=False):
+    c = repo.conn
+    if wanted is not None:
+        if not wanted:
+            return
+        nodes = [allowed[k]["id"] for k in wanted]
+        ids = [row[0] for row in c.execute(
+            """select distinct question_id from question_tags
+               where school_id=? and tag_type='knowledge' and enabled=1 and trim(confirmed_by)!=''
+               and tag_id in (select value from json_each(?)) order by question_id""",
+            (school, jcs(nodes)),
+        )]
+    stamps = {}
+    codes = sp.tags(c, school, allowed, ids, stamps=stamps)
+    # A fourth tag can contribute terms, but cannot match the three-code public card.
+    if wanted is not None:
+        codes = {qid: keys for qid, keys in codes.items() if not wanted.isdisjoint(keys[:3])}
+    if not codes:
+        return
+    scope, protected, _, _ = sp.protected_versions(c, school)
+    ids = [qid for qid in codes if qid not in protected]
+    stats = question_difficulty.statistics(c, ids)
+    if query:
+        ids = _ranked_ids(c, school, ids, codes, stats, query, fallback)
     for qid in ids:
-        q = sp.eligible_question(repo, school, qid, stat=stats[qid])
+        q = sp.eligible_question(repo, school, qid, stat=stats[qid], protected_ids=protected, stamps=stamps[qid])
         if q:
             try:
-                yield projection(q, codes[qid])
+                yield _project(scope, q, codes[qid], stamps[qid])
             except Error:
                 continue
 
 
 def search(repo, p, peer):
+    c = repo.conn
+    if c.in_transaction:
+        return _search(repo, p, peer)
+    # Discard a read snapshot if a concurrent writer could have withdrawn a result.
+    for _ in range(3):
+        with c:
+            c.execute("begin")
+            version = c.execute("pragma data_version").fetchone()[0]
+            result = _search(repo, p, peer)
+        if c.execute("pragma data_version").fetchone()[0] == version:
+            return result
+    raise Error("unavailable")
+
+
+def _first_three(cards):
+    out = {}
+    for card in cards:
+        key = ("g", card["group_id"]) if card["group_id"] else ("q", card["question_id"])
+        out.setdefault(key, card)
+        if len(out) == 3:
+            break
+    return list(out.values())
+
+
+def _search(repo, p, peer):
     school = p["school_id"]
     allowed = sp.nodes(repo.conn, school)
     require(set(p["codes"]) <= allowed.keys(), "subject_denied")
@@ -100,13 +215,12 @@ def search(repo, p, peer):
         for a in candidates:
             validate("QVersion", a["version"])
         cards = {d["card"]["question_id"]: d["card"] for d in catalogue(repo, school, allowed, ids)}
-        ranked = [
+        ranked = _first_three(
             cards[a["resource_id"]]
             for a in candidates
             if a["resource_id"] in cards and cards[a["resource_id"]]["version"] == a["version"]
-        ]
+        )
     else:
-
         def parents(codes):
             return {
                 allowed[k]["parent_id"] if allowed[k]["level"] == 3 else allowed[k]["id"]
@@ -114,32 +228,15 @@ def search(repo, p, peer):
                 if allowed[k]["level"] >= 2
             }
 
-        def leaves(codes):
-            return {k for k in codes if allowed[k]["level"] == 3}
+        def matches(wanted, fallback=False):
+            items = catalogue(repo, school, allowed, wanted=wanted, query=p, fallback=fallback)
+            return _first_three(item["card"] for item in items)
 
-        matches = []
-        for item in catalogue(repo, school, allowed):
-            card = item["card"]
-            codes = card["codes"]
-            exact = leaves(codes) & leaves(p["codes"])
-            hits = len(set(p["terms"]) & set(item["terms"]))
-            if exact or (hits and parents(codes) & parents(p["codes"])):
-                matches.append(
-                    (
-                        not exact,
-                        codes[0] != p["codes"][0],
-                        -hits,
-                        sp.ORDER.index(card["band"]),
-                        card["question_id"],
-                        card,
-                    )
-                )
-        matches.sort()
-        ranked = [m[-1] for m in matches if m[0] == matches[0][0]]
-    out = {}
-    for card in ranked:
-        out.setdefault(("g", card["group_id"]) if card["group_id"] else ("q", card["question_id"]), card)
-    return dict(questions=list(out.values())[:3])
+        ranked = matches({k for k in p["codes"] if allowed[k]["level"] == 3})
+        if not ranked and p["terms"]:
+            chapters = parents(p["codes"])
+            ranked = matches({k for k in allowed if chapters & parents([k])}, fallback=True)
+    return dict(questions=ranked)
 
 
 def _feed_changes(repo, school):
@@ -340,7 +437,7 @@ def source(repo, user, ref):
     t["group_id"] = group[0] if t["child_key"] else None
     t["attempt"] = attempt
     allowed = sp.nodes(c, school)
-    codes = sp.tags(c, school, allowed).get(qid, [])
+    codes = sp.tags(c, school, allowed, [qid]).get(qid, [])
     if ref["kind"] != "bank":
         frozen = json.loads(t.get("tags_json") or wrong["snapshot"]["tag_snapshot_json"])
         ids = {r.get("tag_id") for r in frozen if r.get("tag_type") == "knowledge"}

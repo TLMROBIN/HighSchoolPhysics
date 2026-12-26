@@ -120,10 +120,8 @@ def target(repo, user, d):
     require(d["app"] == "hsp", "service_denied")
     require(sp.learning.enabled(repo.conn) and identities.practice_enabled(repo.conn, user), "disabled")
     q = sp.current(repo, user["school_id"], d["question_id"], d["version"])
-    require(
-        sp.tags(repo.conn, user["school_id"], sp.nodes(repo.conn, user["school_id"])).get(q["question_id"]),
-        "resource_withdrawn",
-    )
+    school = user["school_id"]
+    require(sp.tags(repo.conn, school, sp.nodes(repo.conn, school), [q["question_id"]]), "resource_withdrawn")
 
 
 def create(repo, peer, p, raw):

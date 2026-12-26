@@ -195,7 +195,7 @@ def path(value, returning=False):
     require(len(value.encode()) <= 1536 and not re.search(r"//|\\|\s|[\x00-\x1f]", value))
     try:
         u = urlsplit(value)
-        pairs = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, errors="strict")
+        pairs = parse_qsl(u.query, keep_blank_values=True, strict_parsing=True, errors="strict") if u.query else []
     except ValueError:
         raise Error() from None
     d = dict(pairs)

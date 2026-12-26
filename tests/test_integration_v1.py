@@ -248,6 +248,23 @@ class Contract(unittest.TestCase):
             markup = '<a href="' + url + '">'
             self.assertEqual(markup, prefix(markup, "/physics"))
 
+    def test_empty_query_on_python_310(self):
+        parse = wire.parse_qsl
+
+        def strict(query, **kwargs):
+            if not query and kwargs["strict_parsing"]:
+                raise ValueError("bad query field")
+            return parse(query, **kwargs)
+
+        with patch.object(wire, "parse_qsl", side_effect=strict) as parser:
+            for url in ("/edusimu/animations/232", "/physics/app"):
+                self.assertEqual({}, wire.path(url, True))
+                with self.assertRaises(wire.Error):
+                    wire.path(url + "?", True)
+            parser.assert_not_called()
+            self.assertEqual({"module": "bank"}, wire.path("/physics/app?module=bank", True))
+            parser.assert_called_once_with("module=bank", keep_blank_values=True, strict_parsing=True, errors="strict")
+
     @patch.dict(os.environ, ENV)
     def test_canonical_paths_origin_and_cookies(self):
         wire.path("/physics/app?practice=x&queue=a%2Cb&back=today#q-1")
@@ -307,6 +324,173 @@ class Contract(unittest.TestCase):
                     sso.verify_id_token(cfg, token(dict(claims, **changes)), "n")
             with self.assertRaises(sso.OidcExchangeError):
                 sso.verify_id_token(cfg, token(claims)[:-8] + "aaaaaaaa", "n")
+
+
+class Search(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "search.sqlite3"
+        self.c = db.connect(self.path)
+        self.addCleanup(self.c.close)
+        db.initialize_database(self.c)
+        db.seed_demo_data(self.c)
+        learning.migrate(self.c)
+        self.repo = PhysicsRepository(self.c)
+        self.nodes = sp.nodes(self.c, SCHOOL)
+        self.query = dict(school_id=SCHOOL, subject="physics", terms=[], codes=[CODE], candidates=[])
+
+    def add(self, *codes, stem="合成题面", difficulty="medium"):
+        qid = question(self.repo, tag=False, stem=stem)
+        self.c.execute("update questions set difficulty=? where id=?", (difficulty, qid))
+        self.repo.confirm_question_tags(TEACHER, qid, knowledge_node_ids=[self.nodes[k]["id"] for k in codes])
+        return qid
+
+    def search(self, **kw):
+        peer = "studyagent" if kw.get("candidates") else "edusimu"
+        return resources.search(self.repo, dict(self.query, **kw), peer)["questions"]
+
+    def exam(self, qid):
+        paper = self.repo.assemble_paper(TEACHER, "测评", "test", [dict(question_id=qid, points=4)])
+        return self.repo.create_assessment_from_paper(
+            TEACHER, paper["paper"]["id"], "class-physics-1", "测评", "", "高二", ""
+        )["id"]
+
+    def test_exact_fallback_and_candidate_order_and_scope(self):
+        second, third, fourth = (CODE[:-1] + str(i) for i in (2, 3, 4))
+        terms = ["质点参考系", "时间位移"]
+        high = self.add(second, stem="质点参考系", difficulty="hard")
+        low = self.add(second, difficulty="easy")
+        secondary = self.add(CODE, second)
+        same = self.add(CODE)
+        both = self.add(third, stem="质点参考系 时间位移", difficulty="hard")
+        tie = self.add(CODE)
+        unrelated = self.add("K.PEP2019.R1.C02.S01", stem="质点参考系 时间位移")
+        # Expected cards use the original full-tag projection and single-question embargo.
+        codes = sp.tags(self.c, SCHOOL, self.nodes)
+        cards = {i: resources.projection(sp.current(self.repo, SCHOOL, i), codes[i])["card"]
+                 for i in (high, low, secondary, same, both, tie, unrelated)}
+        with patch.object(resources, "projection", wraps=resources.projection) as project:
+            result = self.search(codes=[second], terms=terms)
+            self.assertEqual([cards[high], cards[low], cards[secondary]], result)
+            self.assertCountEqual([high, low, secondary], [x.args[0]["question_id"] for x in project.call_args_list])
+            project.reset_mock()
+            self.assertFalse(self.search(codes=[fourth]))
+            self.assertEqual([cards[i] for i in [secondary, *sorted((both, high))]],
+                             self.search(codes=[fourth], terms=terms))
+            self.assertNotIn(unrelated, [x.args[0]["question_id"] for x in project.call_args_list])
+            project.reset_mock()
+            candidates = [dict(resource_id=i, version="q:1") for i in (unrelated, low)]
+            self.assertEqual([cards[unrelated], cards[low]], self.search(candidates=candidates))
+            self.assertEqual([unrelated], [x.args[0]["question_id"] for x in project.call_args_list])
+        # Exact rows exist in SQL but none survives content validation.
+        self.c.executemany("update questions set stem='待补' where id=?", [(high,), (low,), (secondary,)])
+        self.assertEqual([cards[i] for i in [both, *sorted((same, tie))]], self.search(codes=[second], terms=terms))
+
+    def test_partial_term_hits_stop_after_three_eligible_groups(self):
+        ids = sorted(self.add(CODE) for _ in range(8))
+        with self.c:
+            self.c.execute("update questions set stem='待补' where id=?", (ids[0],))
+        with patch.object(resources, "projection", wraps=resources.projection) as project:
+            result = self.search(terms=["质点参考系", "时间位移"])
+            self.assertEqual(ids[1:4], [x["question_id"] for x in result])
+            self.assertEqual(3, project.call_count)
+
+    def test_hot_cache_rechecks_content_tags_nodes_and_embargo(self):
+        qid = self.add(CODE)
+        other = self.add(CODE[:-1] + "2")
+        c = self.c
+        with patch.object(resources, "projection", wraps=resources.projection) as project:
+            hits = sp._protected_sets.cache_info().hits
+            self.search()[0]["codes"].clear()
+            self.assertEqual([CODE], self.search()[0]["codes"])
+            self.assertEqual(1, project.call_count)
+            self.assertGreater(sp._protected_sets.cache_info().hits, hits)
+            c.execute("update questions set stem='改题' where id=?", (qid,))
+            self.assertEqual("改题", self.search()[0]["preview"])
+            c.execute("update question_tags set version=version+1 where question_id=?", (qid,))
+            self.search()
+            self.assertEqual(3, project.call_count)
+            c.execute("update question_tags set tag_id=? where question_id=?", (self.nodes[CODE[:-1] + "2"]["id"], qid))
+            self.assertFalse(self.search())
+            c.execute("update question_tags set tag_id=? where question_id=?", (self.nodes[CODE]["id"], qid))
+            c.execute("update knowledge_nodes set enabled=0 where stable_code=?", (CODE,))
+            with self.assertRaises(wire.Error) as denied:
+                self.search()
+            self.assertEqual("subject_denied", denied.exception.code)
+            c.execute("update knowledge_nodes set enabled=1 where stable_code=?", (CODE,))
+            c.commit()
+            self.assertTrue(self.search())
+            exam = self.exam(qid)
+            self.assertFalse(self.search())
+            self.assertFalse(self.search(candidates=[dict(resource_id=qid, version="q:1")]))
+            c.execute("update question_version_snapshots set question_id=? where assessment_id=?", (other, exam))
+            self.assertTrue(self.search())
+            c.execute("update question_version_snapshots set question_id=? where assessment_id=?", (qid, exam))
+            self.assertFalse(self.search())
+            c.execute("update assessment_sessions set grading_status='published' where id=?", (exam,))
+            c.commit()
+            self.assertTrue(self.search())
+        writer = db.connect(self.path)
+        self.addCleanup(writer.close)
+        with writer:
+            writer.execute("update assessment_sessions set grading_status='pending' where id=?", (exam,))
+        self.assertFalse(self.search())
+
+    def test_concurrent_embargo_discards_projection(self):
+        qid = self.add(CODE)
+        exam = self.exam(qid)
+        with self.c:
+            self.c.execute("update assessment_sessions set grading_status='published' where id=?", (exam,))
+        writer = db.connect(self.path)
+        self.addCleanup(writer.close)
+        project = resources.projection
+
+        def withdraw(q, codes):
+            with writer:
+                writer.execute("update assessment_sessions set grading_status='pending' where id=?", (exam,))
+            return project(q, codes)
+
+        with patch.object(resources, "projection", side_effect=withdraw) as mocked:
+            self.assertFalse(self.search())
+            mocked.assert_called_once()
+
+    def test_group_and_asset_rechecked_on_warm_cache(self):
+        c = self.c
+        ids = [self.add(CODE), self.add(CODE)]
+        doc = dict(stem_md="题图 ![图](asset:fig)", children=[
+            dict(key=k, stem_md="小问", kind="fill", answer_md="甲", answer_state="verified") for k in ("a", "b")
+        ])
+        c.execute("insert into question_content_groups(id,school_id,created_by) values('g',?,?)", (SCHOOL, TEACHER))
+        c.execute("""insert into question_content_revisions(id,group_id,revision_no,document_json,
+                  content_sha256,review_state,answer_state,created_by,change_reason)
+                  values('rev1','g',1,?,?,'verified','missing',?,'test')""",
+                  (wire.jcs(doc), wire.sha(wire.jcs(doc)), TEACHER))
+        c.execute("update question_content_groups set current_revision_id='rev1' where id='g'")
+        c.executemany("insert into question_content_bindings values(?,'g',?)", zip(ids, ("a", "b")))
+        file = self.path.parent / "fig.png"
+        file.write_bytes(b"synthetic")
+        c.execute("""insert into document_assets(id,school_id,sha256,mime_type,byte_size,width_px,height_px,storage_key)
+                     values('fig',?,?,'image/png',9,1,1,'fig.png')""", (SCHOOL, wire.sha(file.read_bytes())))
+        c.execute("insert into content_asset_refs values('rev1','fig','stem_md')")
+        c.commit()
+        with patch.dict(os.environ, HSP_DOCUMENT_ROOT=str(file.parent)), \
+                patch.object(resources, "projection", wraps=resources.projection) as project:
+            self.assertEqual([min(ids)], [x["question_id"] for x in self.search()])
+            self.assertTrue(self.search())
+            self.assertEqual(2, project.call_count)
+            stamp = file.stat().st_mtime_ns + 1000000000
+            os.utime(file, ns=(stamp, stamp))
+            self.assertTrue(self.search())
+            self.assertEqual(4, project.call_count)
+            file.write_bytes(b"corrupted")
+            os.utime(file, ns=(stamp, stamp))
+            self.assertFalse(self.search())
+            file.write_bytes(b"synthetic")
+            self.assertTrue(self.search())
+            self.exam(ids[0])
+            self.assertTrue(sp.blocked(c, ids[1], SCHOOL))
+            self.assertFalse(self.search())
 
 
 class Handoff(unittest.TestCase):
