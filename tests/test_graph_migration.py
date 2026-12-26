@@ -152,6 +152,27 @@ class MigrationTests(unittest.TestCase):
             with self.assertRaises(Halt):
                 self.run_tool("resume")
 
+    def test_resume_before_and_after_manifest_acceptance(self):
+        for written in (False, True):
+            self.target = self.root / f"sealing-{written}"
+            original = tool.atomic_json
+
+            def interrupt(path, data, **kw):
+                if isinstance(data, dict) and "acceptance" in data:
+                    if written:
+                        original(path, data, **kw)
+                    raise KeyboardInterrupt
+                original(path, data, **kw)
+
+            with patch.object(tool, "atomic_json", interrupt), self.assertRaises(KeyboardInterrupt):
+                self.run_tool(version=20)
+            with self.assertRaises(RuntimeError):
+                connect(self.target)
+            self.assertEqual(self.run_tool("resume")["releases"], 19)
+            self.assertEqual(self.run_tool("verify")["version"], 20)
+            with self.assertRaises(Halt):
+                self.run_tool("resume")
+
     def test_byte_budget_stops_before_crossing(self):
         with patch.object(tool, "BATCH_BYTES", 20000):
             self.interrupt(lambda s: tool.GRAPH in s["done"])

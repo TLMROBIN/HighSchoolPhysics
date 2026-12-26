@@ -47,7 +47,7 @@ def preflight(c, *, startup=True):
     if version == 20:
         expected += ('base_version', 'depth')
         _check(tuple(r[1] for r in c.execute('pragma table_info(learning_graph_heads)')) ==
-               ('school_id', 'version', 'write_policy', 'raw_bytes'), 'Invalid graph head schema')
+               ('school_id', 'version', 'write_policy', 'chain_sha256', 'raw_bytes'), 'Invalid graph head schema')
     _check(cols == expected and ('learning_graph_heads' in names) == (version == 20),
            'Graph columns do not match marker')
     types = {'version': 'INTEGER', 'raw_size': 'INTEGER', 'payload': 'BLOB',
@@ -94,6 +94,7 @@ def create_schema(c, version):
         c.execute("""create table learning_graph_heads (
             school_id text primary key not null, version integer not null,
             write_policy text not null check(write_policy in ('b4','b8','raw','zlib')),
+            chain_sha256 blob not null check(typeof(chain_sha256)='blob' and length(chain_sha256)=32),
             raw_bytes blob not null check(typeof(raw_bytes)='blob' and length(raw_bytes)>0),
             foreign key(school_id,version) references learning_graph_releases(school_id,version))""")
 
@@ -282,25 +283,55 @@ def _logical(row, raw):
     return {k: text if k == 'graph_json' else row[k] for k in COLUMNS}, _parse(text)
 
 
-def _rebuild(c, row, version):
+def _chain(c, row):
     if not row['depth']:
-        return _decode(c, row)
-    chain = c.execute(_metadata(version) + 'where school_id=? and version between ? and ? order by version',
-                      (row['school_id'], row['version'] - row['depth'], row['version']))
-    raw = None
+        yield row
+        return
+    first = row['version'] - row['depth']
+    chain = c.execute(_metadata(20) + 'where school_id=? and version between ? and ? order by version',
+                      (row['school_id'], first, row['version']))
+    last = None
     for i, part in enumerate(chain):
-        _validate(part, version)
-        _check(part['depth'] == i and part['version'] == row['version'] - row['depth'] + i,
-               'Broken graph ancestry')
+        _validate(part, 20)
+        _check(part['depth'] == i and part['version'] == first + i, 'Broken graph ancestry')
+        last = part['id']
+        yield part
+    _check(last == row['id'], 'Missing graph ancestor')
+
+
+def _rebuild(c, row):
+    raw = None
+    for part in _chain(c, row):
         raw = _decode(c, part, raw)
-    _check(raw is not None and part['id'] == row['id'])
     return raw
 
 
+def _chain_hash(c, row):
+    # A healthy replica must not mask corrupted authoritative bytes. Hash
+    # compressed spans without replaying patches on every latest read.
+    digest = hashlib.sha256()
+    for part in _chain(c, row):
+        raw = part['codec'] == 'raw-v1'
+        size = part['raw_size'] if raw else part['psize']
+        digest.update(struct.pack('>QQQ', part['version'], part['raw_size'], size))
+        digest.update(part['digest'])
+        digest.update(part['codec'].encode())
+        for data in _chunks(c, TABLE, 'graph_json' if raw else 'payload', part['rid'], size):
+            digest.update(data)
+    return digest.digest()
+
+
+def _check_watermark(c, school, latest):
+    highest = c.execute('select version from learning_graph_heads where school_id=?', (school,)).fetchone()
+    _check(not highest or (latest and type(highest[0]) is int and highest[0] <= latest['version']),
+           'Graph head is ahead of publication history')
+
+
 def _head(c, row):
-    head = c.execute("""select rowid,typeof(raw_bytes),length(raw_bytes) from learning_graph_heads
+    head = c.execute("""select rowid,typeof(raw_bytes),length(raw_bytes),
+                        case when length(chain_sha256)=32 then chain_sha256 end from learning_graph_heads
                         where school_id=? and version=?""", (row['school_id'], row['version'])).fetchone()
-    if head and head[1] == 'blob' and head[2] == row['raw_size']:
+    if head and head[1] == 'blob' and head[2] == row['raw_size'] and head[3] == _chain_hash(c, row):
         raw = b''.join(_chunks(c, 'learning_graph_heads', 'raw_bytes', head[0], head[2]))
         if hashlib.sha256(raw).digest() == row['digest']:
             return raw
@@ -314,13 +345,15 @@ def read(c, school, release_id=None):
         query = _metadata(version) + 'where school_id=? '
         if release_id is None:
             row = c.execute(query + 'order by version desc limit 1', (school,)).fetchone()
+            if version == 20:
+                _check_watermark(c, school, row)
         else:
             row = c.execute(query + 'and id=?', (school, release_id)).fetchone()
         if row is None:
             return None, {'nodes': [], 'edges': [], 'cards': {}}
         _validate(row, version)
         raw = _head(c, row) if version == 20 and release_id is None else None
-        return _logical(row, raw if raw is not None else _rebuild(c, row, version))
+        return _logical(row, raw if raw is not None else _rebuild(c, row))
 
 
 def get_release(c, school, release_id):
@@ -370,10 +403,11 @@ def insert_release(c, row, *, rowid=None, policy=None):
         values.update(base_version=None, depth=0)
         previous = c.execute(_metadata(version) + 'where school_id=? order by version desc limit 1',
                              (row['school_id'],)).fetchone()
+        _check_watermark(c, row['school_id'], previous)
         if previous:
             _validate(previous, version)
             _check(previous['version'] < row['version'], 'Graph versions must be appended')
-            base = _rebuild(c, previous, version)
+            base = _rebuild(c, previous)
             same_policy = c.execute('select 1 from learning_graph_heads where school_id=? and version=? '
                                     'and write_policy=?', (row['school_id'], previous['version'], policy)).fetchone()
             if (same_policy and policy in ('b4', 'b8') and previous['version'] + 1 == row['version']
@@ -389,10 +423,13 @@ def insert_release(c, row, *, rowid=None, policy=None):
     c.execute(f'insert into learning_graph_releases ({names}) values ({slots})', tuple(values.values()))
 
     if version == 20:
-        c.execute("""insert into learning_graph_heads(school_id,version,write_policy,raw_bytes) values(?,?,?,?)
+        inserted = c.execute(_metadata(20) + 'where school_id=? and version=?',
+                             (row['school_id'], row['version'])).fetchone()
+        c.execute("""insert into learning_graph_heads(school_id,version,write_policy,chain_sha256,raw_bytes)
+            values(?,?,?,?,?)
             on conflict(school_id) do update set version=excluded.version,
-                write_policy=excluded.write_policy,raw_bytes=excluded.raw_bytes""",
-            (row['school_id'], row['version'], policy, raw))
+                write_policy=excluded.write_policy,chain_sha256=excluded.chain_sha256,raw_bytes=excluded.raw_bytes""",
+            (row['school_id'], row['version'], policy, _chain_hash(c, inserted), raw))
 
 
 def verify(c):

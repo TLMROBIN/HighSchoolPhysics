@@ -333,6 +333,24 @@ class StorageTests(unittest.TestCase):
         with self.assertLogs(level="WARNING"), self.assertRaises(ERROR):
             graph.latest(c, "a")
 
+    def test_healthy_head_cannot_mask_damage_or_allow_reuse_of_deleted_version(self):
+        c = self.database()
+        for n in (1, 2):
+            storage.insert_release(c, release(n, body=history(n)))
+        c.commit()
+        c.execute("pragma foreign_keys=off")
+        c.execute("drop trigger graph_release_no_update")
+        for damage in ("update learning_graph_releases set payload=x'01' where version=1",
+                       "delete from learning_graph_releases where version=2",
+                       "delete from learning_graph_releases"):
+            with self.subTest(damage=damage):
+                c.execute(damage)
+                with self.assertRaises(ERROR):
+                    graph.latest(c, "a")
+                with self.assertRaises(ERROR):
+                    storage.insert_release(c, release(3))
+                c.rollback()
+
     def test_session_release_must_belong_to_same_school(self):
         c = self.database()
         storage.insert_release(c, release(1))

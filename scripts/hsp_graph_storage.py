@@ -410,11 +410,20 @@ def random_reads(conn, data):
                 "random_readback")
 
 
+def sealing_record(conn, binding):
+    return dict(stage="SEALING", binding=binding, schema=digest(schema(conn)))
+
+
 def verify_target(path, task_hash):
     with readonly(path) as conn:
-        record = conn.execute("select binding, progress from hsp_graph_migration").fetchone()
-        require(record and record[0] == task_hash and json.loads(record[1])["ready"], "not_ready")
-        data = inventory(conn, building=True)
+        building = conn.execute("select 1 from sqlite_master where name=?", (MARKER,)).fetchone()
+        if building:
+            record = conn.execute("select binding, progress from hsp_graph_migration").fetchone()
+            require(record and record[0] == task_hash and json.loads(record[1])["ready"], "not_ready")
+        else:
+            gate = Path(str(path) + ".graph-pending")
+            require(json.loads(gate.read_text()) == sealing_record(conn, task_hash), "missing_seal")
+        data = inventory(conn, building=bool(building))
         random_reads(conn, data)
         return dict(checksum=digest(data), version=storage.schema_version(conn))
 
@@ -422,17 +431,22 @@ def verify_target(path, task_hash):
 def migrate(src, source, target, info, task, args, budget):
     manifest = Path(str(target) + ".graph.json")
     gate = Path(str(target) + ".graph-pending")
+    accepted = None
     resume = args.command == "resume"
     if resume:
         require(identity(manifest) and not manifest.stat().st_mode & 0o077, "unsafe_manifest")
         saved = json.loads(manifest.read_text())
+        accepted = saved.pop("acceptance", None)
         require(identity(target) == saved["target"] and not target.stat().st_mode & 0o077,
                 "wrong_target")
         task.update(target=saved["target"], batch=saved["batch"], version=saved["version"],
                     k=saved["k"])
         require(task == saved and (args.version is None or args.version == task["version"]),
                 "source_or_tool_changed")
-        require(identity(gate) and json.loads(gate.read_text()) == task["batch"], "gate_mismatch")
+        require(os.path.lexists(gate) and identity(gate), "migration_not_pending")
+        phase = json.loads(gate.read_text())
+        require(phase == task["batch"] or (isinstance(phase, dict)
+                and phase.get("binding") == digest(task) and phase.get("stage") == "SEALING"), "gate_mismatch")
         closed(target, recovery=True)
     else:
         require(not os.path.lexists(manifest) and not os.path.lexists(target), "target_exists")
@@ -471,10 +485,17 @@ def migrate(src, source, target, info, task, args, budget):
             dst.row_factory = sqlite3.Row
             dst.execute("pragma foreign_keys=off")
             dst.execute("pragma synchronous=full")
-            state = progress(dst, task) if resume else create_target(src, dst, task, schema(src))
+            sealed = resume and not dst.execute("select 1 from sqlite_master where name=?", (MARKER,)).fetchone()
+            if sealed:
+                require(phase == sealing_record(dst, digest(task)), "unverified_seal")
+                require(journal(target) == task["journal"], "journal_mode_mismatch")
+            else:
+                require(not accepted, "inconsistent_seal")
+                state = progress(dst, task) if resume else create_target(src, dst, task, schema(src))
             try:
                 require(pragmas(dst) == pragmas(src), "pragmas_changed")
-                copy_rows(src, dst, task, state, budget, check_source)
+                if not sealed:
+                    copy_rows(src, dst, task, state, budget, check_source)
             finally:
                 dst.rollback()
                 dst.execute("pragma foreign_keys=on")
@@ -494,19 +515,27 @@ def migrate(src, source, target, info, task, args, budget):
         check_source()
         require(stamp == fingerprint(target), "target_changed")
         budget.check(MIB)
-        with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True, timeout=0)) as dst:
-            dst.row_factory = sqlite3.Row
-            dst.execute("pragma foreign_keys=on")
-            require(progress(dst, task)["ready"], "not_ready")
-            require(scalar(dst, "pragma journal_mode=" + task["journal"]) == task["journal"],
-                    "journal_mode_mismatch")
-            with dst:
-                dst.execute("begin exclusive")
-                dst.execute("drop table hsp_graph_migration")
-                storage.preflight(dst)
-                require(not dst.execute("pragma foreign_key_check").fetchone(), "foreign_key_check")
-                check_source()
-                budget.check()
+        if accepted:
+            require(accepted["sha256"] == digest_file(target)
+                    and accepted["logical_sha256"] == digest(comparison), "changed_after_seal")
+        if not sealed:
+            with closing(sqlite3.connect(target.as_uri() + "?mode=rw", uri=True, timeout=0)) as dst:
+                dst.row_factory = sqlite3.Row
+                dst.execute("pragma foreign_keys=on")
+                require(progress(dst, task)["ready"], "not_ready")
+                # If the process dies after DROP, the external gate still binds
+                # this batch and schema. Resume repeats independent full verification.
+                atomic_json(gate, sealing_record(dst, digest(task)))
+                gate_stamp = fingerprint(gate)
+                require(scalar(dst, "pragma journal_mode=" + task["journal"]) == task["journal"],
+                        "journal_mode_mismatch")
+                with dst:
+                    dst.execute("begin exclusive")
+                    dst.execute("drop table hsp_graph_migration")
+                    storage.preflight(dst)
+                    require(not dst.execute("pragma foreign_key_check").fetchone(), "foreign_key_check")
+                    check_source()
+                    budget.check()
         closed(target)
         with target.open("rb") as stream:
             os.fsync(stream.fileno())
@@ -516,6 +545,8 @@ def migrate(src, source, target, info, task, args, budget):
             result = report(dst, target, comparison)
         budget.check()
         result.update(batch=task["batch"], **budget.stats)
+        if accepted:
+            result = {k: v for k, v in accepted.items() if k not in ("sha256", "logical_sha256")}
         check_source()
         atomic_json(manifest, dict(task, acceptance=dict(result, sha256=digest_file(target),
                                                         logical_sha256=digest(comparison))))
