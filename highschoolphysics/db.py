@@ -21,6 +21,12 @@ def connect(path=DEFAULT_DB_PATH, *, busy_timeout_ms=5000):
         path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=busy_timeout_ms / 1000)
     conn.row_factory = sqlite3.Row
+    from .learning_graph_storage import preflight
+    try:
+        preflight(conn, startup=False)
+    except Exception:
+        conn.close()
+        raise
     conn.execute("pragma foreign_keys = on")
     if str(path) != ":memory:":
         # Simultaneous first connections can both try to convert a copied DB to WAL.
@@ -277,6 +283,8 @@ def _migrate_admin_provider_operations(conn):
 
 
 def initialize_database(conn):
+    from .learning_graph_storage import preflight
+    preflight(conn)
     version = _schema_version(conn)
     if version > SCHEMA_VERSION:
         raise RuntimeError(

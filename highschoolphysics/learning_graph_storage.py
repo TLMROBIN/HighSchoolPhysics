@@ -1,0 +1,238 @@
+"""Lossless logical publications. The caller owns the database transaction."""
+import hashlib
+import json
+import os
+import zlib
+from contextlib import contextmanager
+
+TABLE = 'learning_graph_releases'
+FEATURE = 'connected_learning_graph'
+COLUMNS = ('id', 'school_id', 'version', 'graph_json', 'author_id', 'source', 'created_at')
+EXTRA = ('codec', 'payload', 'raw_size', 'raw_sha256')
+MAX_RAW = 64 << 20
+MAX_PAYLOAD = 65 << 20
+CHUNK = 1 << 20
+
+
+class GraphStorageError(RuntimeError):
+    """No publication data in error messages or logs."""
+
+
+def _check(ok, message='Invalid graph publication'):
+    if not ok:
+        raise GraphStorageError(message)
+
+
+def schema_version(c):
+    row = c.execute('select version from app_schema_migrations where feature=?', (FEATURE,)).fetchone()
+    _check(row and row[0] in (18, 19), 'Unsupported learning graph schema')
+    return row[0]
+
+
+def preflight(c, *, startup=True):
+    names = {r[0] for r in c.execute("""select name from sqlite_master where name in
+        ('app_schema_migrations','learning_graph_releases','learning_graph_heads','hsp_graph_migration')""")}
+    _check('hsp_graph_migration' not in names, 'Incomplete storage migration')
+    present = 'app_schema_migrations' in names and c.execute(
+        'select 1 from app_schema_migrations where feature=?', (FEATURE,)).fetchone()
+    if not present and TABLE not in names and 'learning_graph_heads' not in names:
+        return
+    _check(present and TABLE in names, 'Missing learning graph schema or marker')
+    version = schema_version(c)
+    cols = tuple(r[1] for r in c.execute('pragma table_info(learning_graph_releases)'))
+    _check(cols == COLUMNS + (EXTRA if version >= 19 else ()), 'Graph columns do not match marker')
+    _check('learning_graph_heads' not in names)
+    _check(c.execute('pragma encoding').fetchone()[0] == 'UTF-8', 'Unsupported database encoding')
+    if startup and version >= 19:
+        _check(not c.execute("""select 1 from learning_graph_releases where codec is null
+            or codec not in ('raw-v1','zlib-v1') limit 1""").fetchone(), 'Unknown graph codec')
+
+
+def create_schema(c, version):
+    """Offline only. The cloner preserves the original trigger and migration metadata."""
+    _check(version in (18, 19), 'Unknown target')
+    if version == 18:
+        c.execute("""create table learning_graph_releases (
+      id text primary key, school_id text not null references schools(id), version integer not null,
+      graph_json text not null, author_id text references users(id), source text not null, created_at text not null,
+      unique(school_id,version))""")
+        return
+    c.execute("""create table learning_graph_releases (
+        id text primary key not null, school_id text not null references schools(id),
+        version integer not null check(typeof(version)='integer' and version>0),
+        graph_json text, author_id text references users(id), source text not null, created_at text not null,
+        codec text not null, payload blob,
+        raw_size integer not null check(typeof(raw_size)='integer' and raw_size>0),
+        raw_sha256 blob not null check(typeof(raw_sha256)='blob' and length(raw_sha256)=32),
+        unique(school_id,version),
+        check((codec='raw-v1' and typeof(graph_json)='text' and payload is null
+               and length(cast(graph_json as blob))=raw_size)
+           or (codec='zlib-v1' and graph_json is null and typeof(payload)='blob' and length(payload)>0)))""")
+
+
+@contextmanager
+def write_transaction(c):
+    if c.in_transaction:
+        yield
+    else:
+        with c:
+            c.execute('begin immediate')
+            yield
+
+
+@contextmanager
+def _snapshot(c):
+    own = not c.in_transaction
+    if own:
+        c.execute('begin')
+    try:
+        yield
+    finally:
+        if own:
+            c.rollback()
+
+
+def _reject_constant(_):
+    raise GraphStorageError('Non-JSON numeric constant')
+
+
+def _parse(text):
+    try:
+        value = json.loads(text, parse_constant=_reject_constant)
+        _check(isinstance(value, dict))
+        return value
+    except (ValueError, RecursionError) as exc:
+        raise GraphStorageError('Invalid graph JSON') from exc
+
+
+def _inflate(chunks, limit):
+    stream = zlib.decompressobj()
+    out = bytearray()
+    try:
+        for chunk in chunks:
+            out.extend(stream.decompress(chunk, limit + 1 - len(out)))
+            _check(len(out) <= limit and not stream.unconsumed_tail and not stream.unused_data,
+                   'Oversize or trailing compressed data')
+    except zlib.error as exc:
+        raise GraphStorageError('Invalid compressed graph') from exc
+    _check(stream.eof, 'Truncated compressed graph')
+    return bytes(out)
+
+
+def _chunks(c, table, column, key, size):
+    if hasattr(c, 'blobopen'):
+        with c.blobopen(table, column, key, readonly=True) as blob:
+            _check(len(blob) == size)
+            for _ in range(0, size, CHUNK):
+                yield blob.read(CHUNK)
+    else:  # Python 3.9/3.10
+        for offset in range(0, size, CHUNK):
+            yield c.execute(f'select substr(cast({column} as blob),?,?) from {table} where rowid=?',
+                            (offset + 1, CHUNK, key)).fetchone()[0]
+
+
+def _metadata(version):
+    extra = ("""codec,raw_size,case when typeof(raw_sha256)='blob' and length(raw_sha256)=32
+             then raw_sha256 end as digest,typeof(payload) as ptype,length(payload) as psize"""
+             if version >= 19 else """'raw-v1' as codec,length(cast(graph_json as blob)) as raw_size,
+             null as digest,'null' as ptype,null as psize""")
+    return f"""select rowid as rid,id,school_id,version,author_id,source,created_at,
+        typeof(graph_json) as gtype,length(cast(graph_json as blob)) as gsize,{extra}
+        from learning_graph_releases """
+
+
+def _validate(row, version):
+    _check(all(isinstance(row[k], str) for k in ('id', 'school_id', 'source', 'created_at'))
+           and (row['author_id'] is None or isinstance(row['author_id'], str))
+           and type(row['version']) is int and row['version'] > 0)
+    _check(type(row['raw_size']) is int and 0 < row['raw_size'] <= MAX_RAW, 'Invalid graph size')
+    if version >= 19:
+        _check(row['digest'] is not None, 'Invalid graph digest')
+    if row['codec'] == 'raw-v1':
+        _check(row['gtype'] == 'text' and row['gsize'] == row['raw_size'] and row['ptype'] == 'null')
+    else:
+        _check(row['codec'] == 'zlib-v1' and row['gtype'] == 'null'
+               and row['ptype'] == 'blob' and 0 < row['psize'] <= MAX_PAYLOAD, 'Invalid graph codec or payload')
+
+
+def _decode(c, row):
+    if row['codec'] == 'raw-v1':
+        raw = b''.join(_chunks(c, TABLE, 'graph_json', row['rid'], row['raw_size']))
+    else:
+        raw = _inflate(_chunks(c, TABLE, 'payload', row['rid'], row['psize']), row['raw_size'])
+    _check(len(raw) == row['raw_size'] and
+           (row['digest'] is None or hashlib.sha256(raw).digest() == row['digest']), 'Graph digest mismatch')
+    return raw
+
+
+def _logical(row, raw):
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeError as exc:
+        raise GraphStorageError('Invalid graph UTF-8') from exc
+    return {k: text if k == 'graph_json' else row[k] for k in COLUMNS}, _parse(text)
+
+
+def read(c, school, release_id=None):
+    with _snapshot(c):
+        version = schema_version(c)
+        query = _metadata(version) + 'where school_id=? '
+        if release_id is None:
+            row = c.execute(query + 'order by version desc limit 1', (school,)).fetchone()
+        else:
+            row = c.execute(query + 'and id=?', (school, release_id)).fetchone()
+        if row is None:
+            return None, {'nodes': [], 'edges': [], 'cards': {}}
+        _validate(row, version)
+        return _logical(row, _decode(c, row))
+
+
+def get_release(c, school, release_id):
+    return read(c, school, release_id)[0] if release_id is not None else None
+
+
+def iter_graphs(c, school=None):
+    version = schema_version(c)
+    query = _metadata(version) + ('' if school is None else 'where school_id=? ')
+    for row in c.execute(query + 'order by school_id,version', () if school is None else (school,)):
+        _validate(row, version)
+        yield _logical(row, _decode(c, row))
+
+
+def iter_releases(c, school=None):
+    for row, _ in iter_graphs(c, school):
+        yield row
+
+
+def insert_release(c, row, *, rowid=None, policy=None):
+    version = schema_version(c)
+    values = {k: row[k] for k in COLUMNS}
+    text = values['graph_json']
+    _check(isinstance(text, str) and 0 < len(text) <= MAX_RAW)
+    raw = text.encode('utf-8')
+    _check(len(raw) <= MAX_RAW, 'Graph exceeds size limit')
+    _parse(text)
+    if rowid is not None:
+        values['rowid'] = rowid
+    if version >= 19:
+        policy = policy or os.environ.get('HSP_GRAPH_WRITE_POLICY') or 'zlib'
+        _check(policy in ('raw', 'zlib'), 'Unsupported graph write policy')
+        values.update(codec='raw-v1', payload=None, raw_size=len(raw), raw_sha256=hashlib.sha256(raw).digest())
+        if policy != 'raw':
+            payload = zlib.compress(raw, 3)
+            if len(payload) < len(raw):
+                _check(len(payload) <= MAX_PAYLOAD and _inflate([payload], len(raw)) == raw)
+                values.update(codec='zlib-v1', payload=payload, graph_json=None)
+    names = ','.join(values)
+    slots = ','.join('?' for _ in values)
+    c.execute(f'insert into learning_graph_releases ({names}) values ({slots})', tuple(values.values()))
+
+
+def verify(c):
+    with _snapshot(c):
+        count = sum(1 for _ in iter_releases(c))
+        if c.execute("select 1 from sqlite_master where name='diagnostic_sessions'").fetchone():
+            _check(not c.execute("""select 1 from diagnostic_sessions s where s.graph_release_id is not null
+                and not exists(select 1 from learning_graph_releases r where r.id=s.graph_release_id
+                    and r.school_id=s.school_id) limit 1""").fetchone(), 'Dangling graph reference')
+        return count

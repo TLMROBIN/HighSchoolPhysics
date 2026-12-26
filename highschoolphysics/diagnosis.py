@@ -2,6 +2,7 @@
 import hashlib
 import errno
 import socket
+import sqlite3
 import json
 import re
 import uuid
@@ -566,6 +567,7 @@ def test_config(repo,user):
 def run_once(db_path):
     from .db import connect,initialize_database
     from .repository import PhysicsRepository
+    from .learning_graph_storage import GraphStorageError
     c=connect(db_path)
     try:
         if c.execute("""select count(*) from sqlite_master where type='table'
@@ -624,16 +626,20 @@ def run_once(db_path):
             c.rollback()
             return None
         c.commit()
+        generated = False
         try:
             card=generate(repo,cfg,job)
+            generated = True
             c.execute('begin immediate')
-            claimed=c.execute("select 1 from diagnostic_jobs where id=? and status='running' and lease_token=?",(job['id'],token)).fetchone()
+            claimed=c.execute("select 1 from diagnostic_jobs where id=? and status='running' and lease_token=? and lease_until>?",(job['id'],token,now())).fetchone()
             if claimed:
                 store_card(repo,job['question_id'],data,card,'model:'+cfg['model_name'])
             c.commit()
         except Exception as exc:
             c.rollback()
             code=getattr(exc,'code','generation_failed')
+            if generated or isinstance(exc, (sqlite3.Error, GraphStorageError)):
+                code='diagnosis_storage_failed'
             if code == 'diagnosis_config_changed':
                 c.execute("""update diagnostic_jobs set status='waiting_config',attempts=attempts-1,
                     error_code=?,updated_at=?,lease_until=null,lease_token=null where id=? and lease_token=?""",

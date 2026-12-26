@@ -93,11 +93,11 @@ class LearningRegionsTests(unittest.TestCase):
 
     def test_verification_requires_its_own_target_review(self):
         self.review(1)
-        _, data = graph.latest(self.c, self.user['school_id']); gid = next(iter(data['shared_goals']))
+        base, data = graph.latest(self.c, self.user['school_id']); gid = next(iter(data['shared_goals']))
         # Candidate verification is deliberately not implied by check approval.
         binding = data['adaptive_bindings'][self.card_id]['bindings'][1]
         binding['verification'] = dict(binding, status='curated')
-        graph.publish(self.c, self.user['school_id'], data, source='test-candidate'); self.c.commit()
+        graph.publish(self.c, self.user['school_id'], data, source='test-candidate', expected=base); self.c.commit()
         s = self.block_model(); s = self.event(s, 'probe', answer=1); s = self.event(s, 'practice', answer=0)
         row = self.c.execute("select id,result_json from diagnostic_events where action='practice'").fetchone()
         result = json.loads(row['result_json']); result['at'] = (datetime.now(timezone.utc)-timedelta(hours=25)).isoformat()

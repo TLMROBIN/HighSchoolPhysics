@@ -5,6 +5,7 @@ import uuid
 from html import escape as esc
 from pathlib import Path
 from urllib.parse import quote
+from . import learning_graph_storage as storage
 from .diagnosis import dumps, now, validate_card
 from .errors import InvalidRequest, PermissionDenied, StateConflict
 
@@ -13,8 +14,7 @@ RELATIONS={'contains':'包含','prerequisite':'必要前置','supports':'有助�
 STATUS={'draft':'模型目标候选，待教师审核','curated':'系统整理，待教师确认','approved':'教师已确认','rejected':'已排除'}
 
 def migrate(c):
-    v=c.execute("select version from app_schema_migrations where feature='connected_learning_graph'").fetchone()
-    if v and v[0]>18:raise RuntimeError('Learning graph schema is newer than this application')
+    storage.preflight(c)
     c.executescript('''create table if not exists learning_graph_releases (
       id text primary key, school_id text not null references schools(id), version integer not null,
       graph_json text not null, author_id text references users(id), source text not null, created_at text not null,
@@ -35,21 +35,32 @@ def catalog(c,school):
     return nodes
 
 def latest(c,school):
-    row=c.execute('select * from learning_graph_releases where school_id=? order by version desc limit 1',(school,)).fetchone()
-    if row:return dict(row),json.loads(row['graph_json'])
-    return None,{'nodes':[],'edges':[],'cards':{}}
+    return storage.read(c, school)
 
-def publish(c,school,graph,author=None,source='system-curated'):
-    version=c.execute('select coalesce(max(version),0)+1 from learning_graph_releases where school_id=?',(school,)).fetchone()[0]
-    rid='gr-'+uuid.uuid4().hex
-    c.execute('insert into learning_graph_releases values(?,?,?,?,?,?,?)',(rid,school,version,dumps(graph),author,source,now()))
-    return rid
+
+def publish(c, school, graph, author=None, source='system-curated', *, expected):
+    with storage.write_transaction(c):
+        row = c.execute('select id, version from learning_graph_releases where school_id=? '
+                        'order by version desc limit 1', (school,)).fetchone()
+        if (row is None) != (expected is None) or (row and (
+                expected['school_id'] != school or (expected['id'], expected['version']) != tuple(row))):
+            raise StateConflict('图谱版本已变化，请刷新后继续')
+        rid = 'gr-' + uuid.uuid4().hex
+        storage.insert_release(c, dict(id=rid, school_id=school, version=row['version'] + 1 if row else 1,
+                               graph_json=dumps(graph), author_id=author, source=source, created_at=now()))
+        return rid
+
 
 def edge(source,target,kind,reason,locator,conditions='',status='curated'):
     key=hashlib.sha256((source+'|'+target+'|'+kind).encode()).hexdigest()[:20]
     return dict(id='ge-'+key,source=source,target=target,kind=kind,reason=reason,locator=locator,conditions=conditions,status=status,reviewer=None)
 
 def backfill(repo):
+    with storage.write_transaction(repo.conn):
+        return _backfill(repo)
+
+
+def _backfill(repo):
     manifest=json.loads((Path(__file__).with_name('diagnostic_data')/'graph-20261007.json').read_text())
     c=repo.conn;added=0
     for schoolrow in c.execute('select id from schools').fetchall():
@@ -107,10 +118,15 @@ def backfill(repo):
             for source,target,kind,reason,conditions in cross_links:
                 e=edge(source,target,kind,reason,source.replace('lo-','q-')+' 与 '+target.replace('lo-','q-')+' / 对应检查目标',conditions)
                 if source in known and target in known and e['id'] not in seen:graph['edges'].append(e)
-            publish(c,school,graph)
-    c.commit();return {'mapped_cards':added}
+            publish(c,school,graph,expected=release)
+    return {'mapped_cards':added}
 
-def prepare_candidate(repo,card_id):
+def prepare_candidate(repo, card_id):
+    with storage.write_transaction(repo.conn):
+        return _prepare_candidate(repo, card_id)
+
+
+def _prepare_candidate(repo,card_id):
     """Future model preparations enter staff review; never publish guessed tag causality."""
     c=repo.conn;card=c.execute('select * from diagnostic_cards where id=?',(card_id,)).fetchone()
     if not card:return
@@ -130,7 +146,7 @@ def prepare_candidate(repo,card_id):
         graph['nodes'].append(dict(id=nid,kind='objective',name=name,definition=definition,parent=knowledge,level=4,status='draft'))
         mappings.append(dict(node_id=nid,objective_name=name,objective_definition=definition,knowledge_id=knowledge,ability_id=ability,literacy_id=literacy,status='draft',reason='按题目标签和检查阶段准备的候选，尚未确认。',locator=f"{card['question_id']} / 内容指纹 {card['fingerprint']} / 检查点 {i+1}"))
     graph['cards'][card_id]=dict(card=content,mappings=mappings,status='draft',reviewer=None)
-    publish(c,card['school_id'],graph,source='model-candidate')
+    publish(c,card['school_id'],graph,source='model-candidate',expected=release)
 
 def effective(c,card):
     release,graph=latest(c,card['school_id']);entry=graph['cards'].get(card['id'])
@@ -215,7 +231,7 @@ def api(repo,user,action,p):
                     e=edge(s,t,k,'教师核对本检查点的教学任务后确认；不能据此推断整个知识点或素养的掌握。',locator,status='approved');e['reviewer']=user['id'];graph['edges'].append(e)
             graph['cards'][card['id']]=dict(card=content,mappings=clean,status='approved',reviewer=user['id'],reviewed_at=now())
         else:raise InvalidRequest('图谱操作无效')
-        rid=publish(c,user['school_id'],graph,user['id'],'teacher-reviewed');c.commit()
+        rid=publish(c,user['school_id'],graph,user['id'],'teacher-reviewed',expected=release);c.commit()
         return {'release_id':rid,'version':(release['version'] if release else 0)+1}
     except Exception:c.rollback();raise
 

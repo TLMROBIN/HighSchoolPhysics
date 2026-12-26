@@ -134,6 +134,9 @@ binding. Unknown answers and prerequisite probes cannot become goal failures.
         f'where s.school_id=? and s.student_id in ({placeholders})', [school, *student_ids]).fetchall()
     out = []
     from .question_content import snapshot_content
+    from .learning_graph import session_card
+    from .learning_graph_storage import iter_graphs
+    visible, pending = [], defaultdict(list)
     for row in rows:
         s = dict(row)
         if s['assessment_id']:
@@ -146,21 +149,28 @@ binding. Unknown answers and prerequisite probes cannot become goal failures.
         elif assessment_ids is not None:
             # Class views deliberately use school work, not personal bank trials.
             continue
-        maps = loads(s.get('graph_mapping_json'), [])
-        frozen = loads(s.get('effective_card_json'), {})
+        item = [s, loads(s.get('graph_mapping_json'), []), loads(s.get('effective_card_json'), {})]
+        visible.append(item)
         if s.get('graph_mapping_json') is None and s['protocol_version'] != 3:
-            # Compatibility display only: recover a completely matching old
-            # card from its first immutable publication. Never rewrite the
-            # session or treat a retrospectively recovered binding as approved.
-            from .learning_graph import session_card
-            frozen = session_card(c, s)
-            for old in c.execute('select id,graph_json from learning_graph_releases '
-                                 'where school_id=? order by version', (school,)):
-                entry = loads(old['graph_json'], {}).get('cards', {}).get(s['card_id'])
-                if entry and entry['card'] == frozen:
-                    maps = [dict(m, status='curated') for m in entry['mappings']]
-                    s['graph_release_id'] = old['id']
-                    break
+            item[2] = session_card(c, s)
+            pending[s['card_id']].append(item)
+
+    # Recover the first exact historical match once, after permission filtering.
+    if pending:
+        for old, graph in iter_graphs(c, school):
+            cards = graph.get('cards', {})
+            for card_id in pending.keys() & cards.keys():
+                entry = cards[card_id]
+                for item in pending[card_id][:]:
+                    if entry and entry['card'] == item[2]:
+                        item[1] = [dict(m, status='curated') for m in entry['mappings']]
+                        item[0]['graph_release_id'] = old['id']
+                        pending[card_id].remove(item)
+                if not pending[card_id]:
+                    del pending[card_id]
+            if not pending:
+                break
+    for s, maps, frozen in visible:
         if not maps:
             continue
         events = [dict(r) for r in c.execute('select * from diagnostic_events where session_id=? '
