@@ -147,12 +147,10 @@ def save_binding(c, user, graph, p):
         entry['bindings'][index] = binding
 
 
-def review_html(c, user, card):
-    from .learning_graph import latest
+def review_html(c, user, card, release, graph, reviewed):
     from .diagnosis_adaptive import content_for
     from html import escape as esc
-    release, graph = latest(c, user['school_id'])
-    content = content_for(c, card)
+    content = content_for(c, card, reviewed=reviewed)
     if not content:
         return '<p>本题尚无可用的分支诊断；原诊断卡继续按原版本使用。</p>'
     entry = graph.get('adaptive_bindings', {}).get(card['id'], {})

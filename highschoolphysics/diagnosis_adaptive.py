@@ -54,9 +54,11 @@ def migrate(c):
     c.execute("insert or ignore into app_schema_migrations(feature,version) values('adaptive_diagnosis',21)");c.commit()
 
 
-def content_for(c,card):
+def content_for(c, card, *, reviewed=None):
     from .learning_graph import effective
-    original=json.loads(card['card_json']);reviewed,_,_=effective(c,card)
+    original = json.loads(card['card_json'])
+    if reviewed is None:
+        reviewed, _, _ = effective(c, card)
     if reviewed.get('adaptive'):return reviewed['adaptive']
     # A later teacher correction wins over this separately reviewed supplement.
     if reviewed!=original:return None

@@ -149,7 +149,11 @@ def _prepare_candidate(repo,card_id):
     publish(c,card['school_id'],graph,source='model-candidate',expected=release)
 
 def effective(c,card):
-    release,graph=latest(c,card['school_id']);entry=graph['cards'].get(card['id'])
+    return _effective(card, *latest(c, card['school_id']))
+
+
+def _effective(card, release, graph):
+    entry = graph['cards'].get(card['id'])
     return (entry['card'],entry['mappings'],release['id']) if entry else (json.loads(card['card_json']),[],release['id'] if release else None)
 
 def session_card(c,s):
@@ -239,7 +243,10 @@ def curriculum_data(repo,user):
     """Read the school's visible curriculum without any student's evidence."""
     if user['role'] not in ('student','teacher','admin'):
         raise PermissionDenied('需要有效的学习或教学身份')
-    c=repo.conn;release,graph=latest(c,user['school_id'])
+    return _curriculum(repo.conn, user, *latest(repo.conn, user['school_id']))
+
+
+def _curriculum(c, user, release, graph):
     nodes=catalog(c,user['school_id']);allowed={n['id'] for n in nodes}
     objectives=[n for n in graph['nodes'] if n.get('parent') in allowed and n.get('status') not in ('draft','rejected')];nodes+=objectives;allowed|={n['id'] for n in objectives}
     edges=[e for e in graph['edges'] if e['status'] not in ('rejected','draft') and e['source'] in allowed and e['target'] in allowed]
@@ -300,8 +307,9 @@ def explorer(data,teacher=False):
 def select_nodes(nodes,kind,value=''):
     return ''.join('<option value="%s"%s>%s</option>'%(esc(n['id'],quote=True),' selected' if value==n['id'] else '',esc(n['name'])) for n in nodes if n['kind']==kind)
 
-def _review_section(repo,user,params):
-    require_staff(user);c=repo.conn;release,graph=latest(c,user['school_id']);version=release['version'] if release else 0
+def _review_section(repo, user, params, release, graph):
+    c = repo.conn
+    version = release['version'] if release else 0
     nodes=catalog(c,user['school_id'])+graph['nodes'];byid={n['id']:n for n in nodes}
     cards=c.execute('select * from diagnostic_cards where school_id=? order by question_id,created_at desc',(user['school_id'],)).fetchall()
     value=lambda k:(params.get(k) or [''])[0]
@@ -313,8 +321,8 @@ def _review_section(repo,user,params):
     out.append('</select></label><button>查看诊断卡</button></form>')
     if selected:
         from .learning_goals import review_html
-        out.append(review_html(c,user,selected))
-        content,maps,_=effective(c,selected)
+        content, maps, _ = _effective(selected, release, graph)
+        out.append(review_html(c, user, selected, release, graph, content))
         from .question_rendering import render_question,render_markdown
         source=json.loads(selected['input_json']);document=source.get('content')
         if document:
@@ -350,12 +358,15 @@ def _review_section(repo,user,params):
     return ''.join(out)+'<button>确认关系并发布</button></form></section>'
 
 def review_page(repo,user,params):
-    return _review_section(repo,user,params)+assets()
+    require_staff(user)
+    return _review_section(repo, user, params, *latest(repo.conn, user['school_id'])) + assets()
 
 def teacher_page(repo,user,params):
     value=lambda k:(params.get(k) or [''])[0]
     review_open=' open' if value('card') or value('edge') else ''
-    return explorer(curriculum_data(repo,user),teacher=True)+f'<details class="atlas-review-disclosure"{review_open}><summary>诊断目标与关系审核 <span>编辑诊断卡、确认关系并发布</span></summary>'+_review_section(repo,user,params)+'</details>'+assets()
+    require_staff(user)
+    publication = latest(repo.conn, user['school_id'])
+    return explorer(_curriculum(repo.conn, user, *publication),teacher=True)+f'<details class="atlas-review-disclosure"{review_open}><summary>诊断目标与关系审核 <span>编辑诊断卡、确认关系并发布</span></summary>'+_review_section(repo, user, params, *publication)+'</details>'+assets()
 
 if __name__=='__main__':
     import argparse
