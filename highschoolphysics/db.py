@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -17,6 +18,8 @@ TAGGING_QUEUE_SCHEMA_VERSION = 13
 
 def connect(path=DEFAULT_DB_PATH, *, busy_timeout_ms=5000):
     path = Path(path)
+    if os.path.lexists(str(path) + ".graph-pending"):
+        raise RuntimeError("Graph database maintenance in progress")
     if path.parent:
         path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=busy_timeout_ms / 1000)

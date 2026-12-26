@@ -5946,24 +5946,24 @@ class PhysicsRepository:
         self.conn.commit()
         return {"assigned": to_assign, "removed": to_remove}
 
-    def _audit_backup(self, actor_id):
+    def _audit_backup(self, actor_id, tables):
         self._require_admin_actor(actor_id)
         self.audit(
             actor_id,
             "backup_exported",
             "school",
             self.school_id_for_actor(actor_id),
-            {"tables": backup.BACKUP_TABLES},
+            {"tables": tables},
         )
         self.conn.commit()
 
     def export_backup(self, actor_id):
-        self._audit_backup(actor_id)
-        return dict(backup.export_tables(self.conn), _metadata=backup.METADATA)
+        self._audit_backup(actor_id, backup.RESTORE_TABLES)
+        return dict(backup.export_tables(self.conn), _metadata=dict(backup.METADATA, tables=backup.RESTORE_TABLES))
 
     def backup_snapshot(self, actor_id):
         # Record the authorized export before opening the long read snapshot.
-        self._audit_backup(actor_id)
+        self._audit_backup(actor_id, backup.BACKUP_TABLES)
         return backup.snapshot(self.conn)
 
     def restore_backup(self, payload):

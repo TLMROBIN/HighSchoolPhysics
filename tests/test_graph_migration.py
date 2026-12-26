@@ -136,6 +136,8 @@ class MigrationTests(unittest.TestCase):
 
         with patch.object(tool, "save", stop), self.assertRaises(KeyboardInterrupt):
             self.run_tool(version=20)
+        with self.assertRaises(RuntimeError):
+            connect(self.target)
         with database(self.target) as c, self.assertRaises(storage.GraphStorageError):
             storage.preflight(c)
 
@@ -273,11 +275,15 @@ class MigrationTests(unittest.TestCase):
                 insert into response_decisions values('d','e',null),('d2',null,'d');
                 insert into student_responses values('r','d2');
             """)
-            payload = json.loads(b"".join(backup.iter_json(c)))
+            download = json.loads(b"".join(backup.iter_json(c)))
+            self.assertTrue(set(backup._REQUIRED).isdisjoint(download))
+            payload = backup.export_tables(c)
         self.assertEqual([r["id"] for r in payload["exam_assets"]], ["used"])
         with database(":memory:") as dst:
             initialize(dst)
             extra(dst)
+            with self.assertRaisesRegex(ValueError, "foreign key"):
+                backup.restore_backup(dst, download)
             with self.assertRaisesRegex(ValueError, "foreign key"):
                 backup.restore_backup(dst, {**payload, "response_decisions": []})
             self.assertEqual(dst.execute("pragma foreign_keys").fetchone()[0], 1)

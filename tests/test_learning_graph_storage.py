@@ -246,6 +246,14 @@ class StorageTests(unittest.TestCase):
             self.assertEqual((None, 0), tuple(r))
         self.assertEqual(21, storage.verify(c))
 
+    def test_policy_transition_always_resets_ancestry(self):
+        c = self.database()
+        for n, policy in enumerate(("b8", "b8", "b4", "b4", "zlib", "b8", "raw", "b8"), 1):
+            storage.insert_release(c, release(n, body=history(n)), policy=policy)
+        self.assertEqual([0, 1, 0, 1, 0, 0, 0, 0], [row[0] for row in c.execute(
+            "select depth from learning_graph_releases order by version")])
+        self.assertEqual(8, storage.verify(c))
+
     def test_delta_cutoff_uses_compressed_size_including_wire_header(self):
         # Two valid patches for identical bytes, just below and above the 80% cutoff.
         c = self.database()

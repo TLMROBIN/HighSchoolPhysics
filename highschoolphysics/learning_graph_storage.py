@@ -41,14 +41,19 @@ def preflight(c, *, startup=True):
         return
     _check(present and TABLE in names, 'Missing learning graph schema or marker')
     version = schema_version(c)
-    cols = tuple(r[1] for r in c.execute('pragma table_info(learning_graph_releases)'))
+    info = list(c.execute('pragma table_xinfo(learning_graph_releases)'))
+    cols = tuple(r[1] for r in info)
     expected = COLUMNS + (EXTRA if version >= 19 else ())
     if version == 20:
         expected += ('base_version', 'depth')
         _check(tuple(r[1] for r in c.execute('pragma table_info(learning_graph_heads)')) ==
-               ('school_id', 'version', 'raw_bytes'), 'Invalid graph head schema')
+               ('school_id', 'version', 'write_policy', 'raw_bytes'), 'Invalid graph head schema')
     _check(cols == expected and ('learning_graph_heads' in names) == (version == 20),
            'Graph columns do not match marker')
+    types = {'version': 'INTEGER', 'raw_size': 'INTEGER', 'payload': 'BLOB',
+             'raw_sha256': 'BLOB', 'base_version': 'INTEGER', 'depth': 'INTEGER'}
+    _check(all(r[2].upper() == types.get(r[1], 'TEXT') and not r[6] for r in info)
+           and info[3][3] == (version == 18), 'Invalid graph column definition')
     _check(c.execute('pragma encoding').fetchone()[0] == 'UTF-8', 'Unsupported database encoding')
     if startup and version >= 19:
         _check(not c.execute("""select 1 from learning_graph_releases where codec is null
@@ -88,6 +93,7 @@ def create_schema(c, version):
     if version == 20:
         c.execute("""create table learning_graph_heads (
             school_id text primary key not null, version integer not null,
+            write_policy text not null check(write_policy in ('b4','b8','raw','zlib')),
             raw_bytes blob not null check(typeof(raw_bytes)='blob' and length(raw_bytes)>0),
             foreign key(school_id,version) references learning_graph_releases(school_id,version))""")
 
@@ -207,7 +213,7 @@ def _patch(base, raw):
         copy = start is not None and base.startswith(block, start)
         if not copy:
             start = pos
-        if spans and spans[-1][0] == copy and sum(spans[-1][1:]) == start:
+        if spans and spans[-1][0] == copy and spans[-1][1] + spans[-1][2] == start:
             spans[-1][2] += len(block)
         else:
             spans.append([copy, start, len(block)])
@@ -368,7 +374,9 @@ def insert_release(c, row, *, rowid=None, policy=None):
             _validate(previous, version)
             _check(previous['version'] < row['version'], 'Graph versions must be appended')
             base = _rebuild(c, previous, version)
-            if (policy in ('b4', 'b8') and previous['version'] + 1 == row['version']
+            same_policy = c.execute('select 1 from learning_graph_heads where school_id=? and version=? '
+                                    'and write_policy=?', (row['school_id'], previous['version'], policy)).fetchone()
+            if (same_policy and policy in ('b4', 'b8') and previous['version'] + 1 == row['version']
                     and previous['codec'] != 'raw-v1' and previous['depth'] < int(policy[1]) - 1
                     and values['payload'] is not None):
                 delta = _patch(base, raw)
@@ -381,9 +389,10 @@ def insert_release(c, row, *, rowid=None, policy=None):
     c.execute(f'insert into learning_graph_releases ({names}) values ({slots})', tuple(values.values()))
 
     if version == 20:
-        c.execute("""insert into learning_graph_heads(school_id,version,raw_bytes) values(?,?,?)
-            on conflict(school_id) do update set version=excluded.version,raw_bytes=excluded.raw_bytes""",
-            (row['school_id'], row['version'], raw))
+        c.execute("""insert into learning_graph_heads(school_id,version,write_policy,raw_bytes) values(?,?,?,?)
+            on conflict(school_id) do update set version=excluded.version,
+                write_policy=excluded.write_policy,raw_bytes=excluded.raw_bytes""",
+            (row['school_id'], row['version'], policy, raw))
 
 
 def verify(c):

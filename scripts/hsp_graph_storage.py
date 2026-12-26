@@ -421,6 +421,7 @@ def verify_target(path, task_hash):
 
 def migrate(src, source, target, info, task, args, budget):
     manifest = Path(str(target) + ".graph.json")
+    gate = Path(str(target) + ".graph-pending")
     resume = args.command == "resume"
     if resume:
         require(identity(manifest) and not manifest.stat().st_mode & 0o077, "unsafe_manifest")
@@ -431,6 +432,7 @@ def migrate(src, source, target, info, task, args, budget):
                     k=saved["k"])
         require(task == saved and (args.version is None or args.version == task["version"]),
                 "source_or_tool_changed")
+        require(identity(gate) and json.loads(gate.read_text()) == task["batch"], "gate_mismatch")
         closed(target, recovery=True)
     else:
         require(not os.path.lexists(manifest) and not os.path.lexists(target), "target_exists")
@@ -442,19 +444,25 @@ def migrate(src, source, target, info, task, args, budget):
         if version == 18:
             budget.check(sum(r["size"] for r in info["releases"]))
         budget.check(len(json.dumps(task).encode()) * 2 + MIB)
+        batch = uuid.uuid4().hex
+        require(not os.path.lexists(gate), "maintenance_conflict")
+        atomic_json(gate, batch, exclusive=True)
+        require(identity(gate) and json.loads(gate.read_text()) == batch, "maintenance_conflict")
         fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         os.close(fd)
-        task.update(batch=uuid.uuid4().hex, version=version, k=8 if version == 20 else 0,
+        task.update(batch=batch, version=version, k=8 if version == 20 else 0,
                     target=identity(target))
         atomic_json(manifest, task, exclusive=True)
         require(identity(manifest) and json.loads(manifest.read_text()) == task, "manifest_conflict")
 
     evidence = fingerprint(manifest)
+    gate_stamp = fingerprint(gate)
 
     def check_source():
         require(fingerprint(source) == task["source"], "source_changed")
         require(identity(target) == task["target"], "target_changed")
         require(fingerprint(manifest) == evidence, "manifest_changed")
+        require(fingerprint(gate) == gate_stamp, "gate_changed")
 
     with manifest.open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -511,6 +519,9 @@ def migrate(src, source, target, info, task, args, budget):
         check_source()
         atomic_json(manifest, dict(task, acceptance=dict(result, sha256=digest_file(target),
                                                         logical_sha256=digest(comparison))))
+        require(fingerprint(gate) == gate_stamp and fingerprint(source) == task["source"], "seal_changed")
+        gate.unlink()
+        sync_directory(target.parent)
         return result
 
 

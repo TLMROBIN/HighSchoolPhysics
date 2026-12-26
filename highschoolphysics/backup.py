@@ -43,16 +43,10 @@ BACKUP_TABLES = [
     "question_version_snapshots",
     "scan_batches",
     "student_responses",
-    "response_decisions",
-    "response_evidence",
-    "response_import_batches",
-    "exam_assets",
     "wrong_questions",
     "mastery_marks",
     "knowledge_mastery_marks",
     "student_mastery_metrics",
-    "document_files",
-    "document_conversions",
     "document_parse_tasks",
     "parsed_question_items",
     "export_tasks",
@@ -142,6 +136,11 @@ _REQUIRED = {
 }
 
 
+# Only the in-process restore path can carry extra FK parents. Downloading
+# v2 must never add scans, evidence, raw imports or document storage keys.
+RESTORE_TABLES = [*BACKUP_TABLES, *_REQUIRED]
+
+
 def _rows(conn, table):
     if not _table_exists(conn, table):
         return
@@ -166,7 +165,7 @@ def _rows(conn, table):
 
 def export_tables(conn):
     with snapshot(conn):
-        return {table: list(_rows(conn, table)) for table in BACKUP_TABLES}
+        return {table: list(_rows(conn, table)) for table in RESTORE_TABLES}
 
 
 def iter_json(conn):
@@ -216,7 +215,7 @@ def restore_backup(conn, backup):
     if (metadata.get("format", METADATA["format"]) != METADATA["format"]
             or not {"schools", "users"} <= source.keys()
             or any(t not in source for t in metadata.get("tables", []))
-            or any(t not in BACKUP_TABLES and t != "_metadata" for t in source)):
+            or any(t not in RESTORE_TABLES and t != "_metadata" for t in source)):
         raise ValueError("Invalid v2 backup")
     placeholder_hash = hash_password("RestoredPlaceholder123")
     restored_rows = 0
@@ -225,12 +224,12 @@ def restore_backup(conn, backup):
     try:
         conn.execute("begin immediate")
         storage.preflight(conn)
-        for table in BACKUP_TABLES:
+        for table in RESTORE_TABLES:
             if _table_exists(conn, table) and conn.execute("select 1 from " + table + " limit 1").fetchone():
                 raise ValueError("Restore requires an empty destination")
         if _table_exists(conn, "learning_graph_heads"):
             conn.execute("delete from learning_graph_heads")
-        for table in BACKUP_TABLES:
+        for table in RESTORE_TABLES:
             rows = source.get(table, [])
             if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
                 raise ValueError("Invalid backup rows")
@@ -256,7 +255,7 @@ def restore_backup(conn, backup):
         raise
     finally:
         conn.execute("pragma foreign_keys = %d" % fk)
-    return {"restored_rows": restored_rows, "tables": len(BACKUP_TABLES)}
+    return {"restored_rows": restored_rows, "tables": len(RESTORE_TABLES)}
 
 
 def consistency_check(conn):
