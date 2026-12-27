@@ -1239,7 +1239,7 @@ def _original_page(c, user, params, base_path):
     return ('<section class="panel learning student-workspace"><article class="student-practice">'
             '<a class="daily-go" href="%s">← 返回列表</a><h2>%s</h2><p>原题回看 · 只读</p>%s%s%s'
             '</article></section><link rel="stylesheet" href="assets/student-learning.css?v=challenge-v1">'
-            '<script src="assets/student-learning.js?v=challenge-v1" defer></script>'
+            '<script src="assets/student-learning.js?v=challenge-v2" defer></script>'
             % (esc(back), esc(title), result, body, related))
 
 
@@ -2040,6 +2040,6 @@ def page(repo,user,params,base_path=''):
     if wk_catalog is not None:
         out.append(weak_catalog_script(wk_catalog))
     out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261210-feedback-v1"><script src="assets/diagnosis.js?v=20261215-question-reports-v2" defer></script>')
-    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=challenge-v1"><script src="assets/student-learning.js?v=challenge-v1" defer></script>')
+    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=challenge-v1"><script src="assets/student-learning.js?v=challenge-v2" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()

@@ -9,6 +9,15 @@ document.addEventListener("click", event => {
   } catch (_) {}
 });
 
+function recoverCampusSession(payload) {
+  if (payload.error !== "campus_session_invalidated") return;
+  try {
+    sessionStorage.removeItem("campus_learning_nav_stack");
+    sessionStorage.removeItem("hsp-nav-owner");
+  } catch (_) {}
+  location.replace((document.body.dataset.basePath || "") + "/app?campus_reopen=1");
+}
+
 async function postJSON(url, payload) {
   let response;
   try {
@@ -30,8 +39,10 @@ async function postJSON(url, payload) {
     data = {};
   }
   if (!response.ok || data.error) {
+    recoverCampusSession(data);
     const error = new Error(data.message || data.error || "request_failed");
     error.status = response.status;
+    error.code = data.error;
     throw error;
   }
   return data;
@@ -230,6 +241,9 @@ function restoreRedoDraft(form) {
 function friendlyStudentError(error, actionLabel) {
   if (!error || error.status === 0 || error.message === "network_unavailable") {
     return `${actionLabel}没有完成。请检查网络后重试，你填写的内容仍保留在页面中。`;
+  }
+  if (error.code === "campus_session_invalidated") {
+    return error.message;
   }
   if (error.status === 401) {
     return "登录状态已失效。请重新登录后继续，当前填写的内容仍保留在页面中。";

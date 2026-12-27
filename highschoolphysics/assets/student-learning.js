@@ -6,7 +6,7 @@ window.HSPUUID = function () {
 };
 (()=>{
  'use strict';
- const request=async(action,p)=>{const r=await fetch('api/learning/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});const d=await r.json();if(!r.ok||d.ok===false)throw Error(d.error?.message||d.message||'保存失败，请重试');return d.result||d;};
+ const request=async(action,p)=>{const r=await fetch('api/learning/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});const d=await r.json();if(!r.ok||d.ok===false){window.recoverCampusSession?.(d);throw Error(d.error?.message||d.message||'保存失败，请重试');}return d.result||d;};
  const key=window.HSPUUID;
  const payload=f=>{const p={};for(const[k,v]of new FormData(f)){if(k in p)p[k]=[].concat(p[k],v);else p[k]=v;}return p;};
  const wrongFilters=document.querySelector('[data-remember-wrong-filters]');
@@ -256,6 +256,7 @@ window.HSPUUID = function () {
     try{
      const r=await fetch('api/student/wrongs?'+q.toString(),{signal:controller.signal,cache:'no-store'});
      const d=await r.json();
+     window.recoverCampusSession?.(d);
      if(!r.ok||d.ok===false)throw Error(d.error?.message||d.message||'加载失败，请重试');
      if(seq!==wrongRequestSeq)return;
      const res=d.result;
@@ -486,6 +487,7 @@ window.HSPUUID = function () {
    try{
     const r=await fetch('api/learning/bank?'+q.toString(),{signal:controller.signal,cache:'no-store'});
     const d=await r.json();
+    window.recoverCampusSession?.(d);
     if(!r.ok||d.ok===false)throw Error(d.error?.message||d.message||'加载失败，请重试');
     if(controller!==activeController)return;
     const res=d.result;
@@ -763,6 +765,7 @@ window.HSPUUID = function () {
         body:payload?JSON.stringify(Object.assign({request_id:retry.id},payload)):undefined});
       const result = await r.json();
       if (!r.ok) {
+        window.recoverCampusSession?.(result);
         if (r.status<500 && r.status!==429) retry=null;
         throw Error(result.message);
       }
@@ -1124,6 +1127,7 @@ window.HSPUUID = function () {
       throw e;
     }
     if (!response.ok || data.ok === false) {
+      window.recoverCampusSession?.(data);
       const info = data.error || {};
       const code = info.code || data.error_code || (typeof data.error === 'string' ? data.error : 'request_failed');
       const retryable = Boolean(info.retryable || response.status === 503 || response.status === 429 || response.status >= 500);

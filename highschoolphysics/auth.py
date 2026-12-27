@@ -56,7 +56,8 @@ class AuthService:
         user.pop("password_hash", None)
         return LoginResult(token=token, user=user)
 
-    def session_for_user(self, user_id, user_agent="", source="sso", *, commit=True, binding=None):
+    def session_for_user(self, user_id, user_agent="", source="sso", *, commit=True, binding=None,
+                         campus_epoch_hash=None):
         if source not in ("sso", "campus_sso"):
             raise ValueError("Unsupported external session source")
         row = self.conn.execute(
@@ -79,6 +80,9 @@ class AuthService:
             from .integration_protocol import sha, jcs
             self.conn.execute("update auth_sessions set integration_binding=? where token_hash=?",
                               (sha(jcs(list(binding))),hash_token(token)))
+        if campus_epoch_hash is not None:
+            self.conn.execute("update auth_sessions set campus_epoch_hash=? where token_hash=?",
+                              (campus_epoch_hash, hash_token(token)))
         audit_action = "campus_sso_login" if source == "campus_sso" else "sso_login"
         self._identity_audit(row["id"], audit_action, row["id"], {"user_agent": user_agent})
         if commit:

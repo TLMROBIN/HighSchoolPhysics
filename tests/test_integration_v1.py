@@ -1,14 +1,17 @@
 import json
+import http.client
 import os
 import subprocess
 import tempfile
 import unittest
 import uuid
 from datetime import datetime, timezone
+from contextlib import closing
 from email.message import Message
+from http.cookies import SimpleCookie
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import quote, urlsplit, parse_qs
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -702,6 +705,79 @@ class Handoff(unittest.TestCase):
             self.use(token)
         self.assertEqual(before, self.count())
 
+    def test_gateway_handoff_replaces_out_of_scope_session_and_recovers_pure_campus(self):
+        grade = self.c.execute("select class_id from users where id='stu-1001'").fetchone()[0]
+        self.c.execute("update class_groups set name='高三18班' where id=?", (grade,))
+        self.c.execute("""insert into class_groups(id,school_id,name,grade,school_year)
+                          select 'excluded',school_id,'高三压测班',grade,school_year from class_groups where id=?""",
+                       (grade,))
+        self.c.execute("update users set class_id='excluded' where id='stu-1002'")
+        self.c.commit()
+        auth = AuthService(self.c)
+        old = auth.session_for_user("stu-1002", source="sso")
+        legacy = auth.session_for_user("stu-1001", source="campus_sso")
+        who = dict(self.who, expected_subject=None, oidc_issuer=None,
+                   expected_user_key=identity.auto(SCHOOL,"campus",("school1","ext1")))
+        epoch = "a" * 32 + identity.campus_epoch_tag(("school1", "ext1"))
+        proof = wire.opaque()
+        with patch.dict(os.environ, INTEGRATION_ALLOWED_CLASSES="高三18班"):
+            hid = self.create(dict(self.p, identity=who, epoch_hash=wire.sha(epoch), proof_hash=wire.sha(proof)))
+            with tempfile.TemporaryDirectory() as tmp, LivePhysicsServer(Path(tmp) / "handoff.sqlite3", seed=False) as server:
+                with closing(db.connect(server.db_path)) as c:
+                    self.c.backup(c)
+                    nav = self.consume["nav_id"]
+                    entry = (self.consume["target_path"].removeprefix("/physics")
+                             + f"&handoff_id={hid}&nav_id={nav}&return_to="
+                             + quote(self.consume["return_to"], safe=""))
+                    headers = {"Cookie": f"hsp_session={old.token}; {api.EPOCH}={epoch}",
+                               "X-Forwarded-Prefix": "/physics"}
+                    status, _, page = server.request("GET", entry, headers=headers)
+                    self.assertEqual(200, status)
+                    self.assertIn(b"data-campus-launch=", page)
+                    self.assertNotIn("合成题面".encode(), page)
+                    status, no_mint, _ = server.request("GET", api.API+"config", headers={
+                        **headers, "Cookie": f"hsp_session={legacy.token}",
+                    })
+                    self.assertEqual(200, status)
+                    self.assertNotIn("Set-Cookie", no_mint)
+
+                    url = api.API + f"handoffs/{hid}/consume"
+                    payload = wire.jcs(self.consume)
+                    headers.update(Origin=HOST, **{"Content-Type":"application/json", "X-Campus-Request":"1"})
+                    status, _, raw = server.request("POST", url, payload, headers)
+                    self.assertEqual(401, status)
+                    self.assertEqual("请从学校中控重新打开", wire.parse(raw)["message"])
+                    self.assertIsNone(wire.parse(raw)["resume"])
+                    self.assertIsNotNone(AuthService(c).user_from_token(old.token))
+                    headers["Cookie"] += f"; {api.PROOF}{nav}={proof}"
+                    self.time.return_value += 120000
+                    status, _, raw = server.request("POST", url, payload, headers)
+                    self.assertEqual((401, "campus_session_invalidated"), (status, wire.parse(raw)["error"]))
+                    self.time.return_value -= 120000
+                    with closing(http.client.HTTPConnection(*server.address, timeout=5)) as client:
+                        client.request("POST", url, payload, headers)
+                        response = client.getresponse()
+                        data = wire.parse(response.read())
+                        self.assertEqual(200, response.status)
+                        self.assertEqual("1", response.getheader("X-HSP-Nav-Switched"))
+                        cookies = response.headers.get_all("Set-Cookie")
+                    self.assertFalse(any(value.startswith(api.EPOCH+"=") for value in cookies))
+                    new_cookie = next(value.split(";", 1)[0] for value in cookies if value.startswith("hsp_session="))
+                    self.assertIsNone(AuthService(c).user_from_token(old.token))
+                    self.assertEqual(("stu-1001", wire.sha(epoch)), tuple(c.execute(
+                        "select user_id,campus_epoch_hash from auth_sessions where campus_epoch_hash is not null"
+                    ).fetchone()))
+                    self.assertTrue(data["path"].startswith("/physics/app?trial="))
+                    headers["Cookie"] = new_cookie + f"; {api.EPOCH}={epoch}"
+                    self.assertEqual(200, server.request("GET", api.API+"navigation/"+nav, headers=headers)[0])
+                    with c:
+                        c.execute("delete from campus_accounts where user_id='stu-1001'")
+                    status, _, raw = server.request("GET", api.API+"navigation/"+nav, headers=headers)
+                    self.assertEqual(403, status)
+                    self.assertEqual("identity_unbound", wire.parse(raw)["error"])
+                    self.assertEqual("请先从学校中控打开一次目标应用完成首次确认，之后即可免登互通",
+                                     wire.parse(raw)["message"])
+
     def test_rollback_all_and_recheck(self):
         token = self.create()
         before = self.count()
@@ -934,7 +1010,7 @@ class Handoff(unittest.TestCase):
             session_source="campus_sso",
             integration_binding=wire.sha(wire.jcs(["school1", "ext1"])),
         )
-        jar = {"hsp_session": session.token, api.EPOCH: self.jar[api.EPOCH]}
+        jar = {"hsp_session": session.token, api.EPOCH: "b" * 32 + identity.campus_epoch_tag(("school1", "ext1"))}
         args = dict(
             request_id=str(uuid.uuid4()),
             source=dict(kind="bank", question_id=self.q),
@@ -1069,11 +1145,19 @@ class Http(unittest.TestCase):
                 return "/sso/callback?code=ok&state=" + params["state"][0]
 
             def finish(url, public):
-                status, h, _ = server.request("GET", url, headers=headers)
-                self.assertEqual(303, status)
+                with closing(http.client.HTTPConnection(*server.address, timeout=5)) as client:
+                    client.request("GET", url, headers=dict(headers, Cookie=api.EPOCH+"="+"d"*48))
+                    response = client.getresponse()
+                    response.read()
+                    h = response.headers
+                self.assertEqual(303, response.status)
                 self.assertEqual("/app", h["Location"])
                 self.assertEqual(public + "/physics/sso/callback", exchange.call_args.args[4])
-                self.assertEqual(public.startswith("https://"), "Secure" in h["Set-Cookie"])
+                jar = SimpleCookie()
+                for cookie in h.get_all("Set-Cookie"):
+                    jar.load(cookie)
+                self.assertEqual(public.startswith("https://"), bool(jar["hsp_session"]["secure"]))
+                self.assertEqual("0", jar[api.EPOCH]["max-age"])
                 self.assertEqual(409, server.request("GET", url, headers=headers)[0])
 
             finish(start(fixed), fixed)

@@ -1,6 +1,7 @@
 import argparse
 from contextlib import closing
 import getpass
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -24,6 +25,7 @@ from .question_difficulty import badge
 from .auth import AuthService, validate_password
 from .auth_timing import auth_outcome, auth_request, auth_stage, sqlite_busy
 from .campus_sso import (
+    CAMPUS_REOPEN,
     CONFIRM_SECONDS as CAMPUS_CONFIRM_SECONDS,
     CampusLoginError,
     campus_sso_allow_http,
@@ -65,7 +67,7 @@ from .question_export import (
 from .question_content import visible_question_asset_ids
 
 
-ASSET_VERSION = "20261226-campus-nav"
+ASSET_VERSION = "20261227-campus-nav"
 QUESTION_ASSET_VERSION = "20261217-review"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
@@ -3112,6 +3114,12 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         return True
 
     def end_headers(self):
+        if getattr(self, "_clear_campus_session", False):
+            if not any(h.lower().startswith(b"set-cookie: hsp_session=") for h in self._headers_buffer):
+                self.send_header("Set-Cookie", self._format_cookie(
+                    "hsp_session", "", path="/", max_age=0, secure=self._request_scheme() == "https",
+                ))
+            self._clear_campus_session = False
         if getattr(self,"path","").split("?",1)[0] in ("/sso/login","/sso/callback","/sso/confirm","/sso","/logout"):
             for name,value in (("Cache-Control","no-store"),("Referrer-Policy","no-referrer")):
                 if not any(h.lower().startswith(name.lower().encode()+b":") for h in self._headers_buffer):
@@ -3132,11 +3140,85 @@ class PhysicsHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         if self._respond_while_starting():return
-        integration.handle(self)
+        if not self._reject_invalid_campus_session():
+            integration.handle(self)
+
+    def _reject_invalid_campus_session(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path != "/app" and not path.lower().startswith(("/api/", self._base_path() + "/api/")):
+            return False
+        query = parse_qs(parsed.query, keep_blank_values=True) if path == "/app" else {}
+        if "campus_reopen" in query:
+            self._send_campus_recovery()
+            return True
+        if not integration.trusted(self):
+            return False
+        epoch = self._cookie_value(integration.EPOCH)
+        tag = integration.identities.extract_campus_epoch_tag(epoch)
+        token = self._session_token()
+        incoming_app = (path == "/app" and self.headers.get("X-Campus-Request") != "1"
+                        and {"handoff_id", "nav_id"} <= query.keys())
+        if not token:
+            if path == "/app" and tag and not incoming_app:
+                self._send_campus_recovery()
+                return True
+            return False
+        from .security import hash_token
+        with closing(connect(self.db_path)) as conn:
+            session = conn.execute(
+                """select s.*, datetime(s.expires_at) > datetime('now') and u.status='active' as live
+                   from auth_sessions s join users u on u.id=s.user_id where s.token_hash=?""",
+                (hash_token(token),),
+            ).fetchone()
+            if session is None:
+                if path == "/app" and tag and not incoming_app:
+                    self._clear_campus_session = True
+                    self._send_campus_recovery()
+                    return True
+                return False
+            ceh = session["campus_epoch_hash"]
+            if ceh:
+                mismatch = not epoch or not hmac.compare_digest(integration.sha(epoch), ceh)
+            elif session["source"] != "campus_sso":
+                return False
+            elif tag:
+                binding = session["integration_binding"] if "integration_binding" in session.keys() else None
+                principal = integration.identities.legacy_campus_epoch_tag(conn, session["user_id"], binding)
+                mismatch = tag != principal
+            else:
+                mismatch = False
+            if session["live"] and not session["revoked_at"]:
+                if not mismatch:
+                    return False
+                AuthService(conn).logout(token, session["user_id"])
+        self._clear_campus_session = True
+        # A valid inbound proof may establish a different session.
+        if incoming_app or (self.command == "POST" and re.fullmatch(
+            integration.API + r"handoffs/[A-Za-z0-9_-]+/consume", self.path
+        )):
+            return False
+        if path == "/app":
+            self._send_campus_recovery()
+        else:
+            error = integration.Error("campus_session_invalidated")
+            self._send_json(error.data, error.status, no_store=True)
+        return True
+
+    def _send_campus_recovery(self):
+        self._send_html(
+            '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>校园登录恢复</title><body><main data-campus-recovery>'
+            f'<p role="status">{CAMPUS_REOPEN}</p>'
+            '<a href="/sso/login">使用统一平台登录</a></main>'
+            '<script src="/assets/campus-navigation.js?v=integration-v141-3"></script></body></html>',
+            HTTPStatus.UNAUTHORIZED, no_store=True,
+        )
 
     def do_GET(self):
         try:
-            if self._respond_while_starting():
+            if self._respond_while_starting() or self._reject_invalid_campus_session():
                 return
             from . import challenge
             challenge_path = challenge.path_for(self.path, self._base_path())
@@ -3404,7 +3486,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                             f'<div data-campus-parent="{escape(parent)}" data-codes="{escape(dumps(codes))}" '
                             f'data-campus-owner="{integration.identities.nav_owner(user)}" '
                             f'data-origin="{escape(integration.env("PUBLIC_ORIGIN"))}"></div>'
-                            + body + '<script src="/assets/campus-navigation.js?v=integration-v141-2" defer></script>'
+                            + body + '<script src="/assets/campus-navigation.js?v=integration-v141-3" defer></script>'
                         )
                         self._send_html(render_layout("我的学习", user, body, "app", question_math=True), no_store='original' in params)
                     else:
@@ -3581,7 +3663,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            if self._respond_while_starting():
+            if self._respond_while_starting() or self._reject_invalid_campus_session():
                 return
             from . import challenge
             challenge_path = challenge.path_for(self.path, self._base_path())
@@ -4412,7 +4494,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                         )
                         target = "%s/protocol/openid-connect/logout?%s" % (issuer, params)
                 auth.logout(token, user["id"] if user else None,commit=False)
-            updates=integration.clear_login(self.headers,conn,True)
+            updates=integration.clear_login(self.headers, conn, public=self._request_scheme() + "://")
             conn.commit()
             self.send_response(HTTPStatus.SEE_OTHER)
             self.send_header("Location", target)
@@ -4438,7 +4520,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                         max_age=0, secure=self._request_scheme() == "https",
                     )
                     self._send_campus_html(
-                        "<p>登录服务繁忙，请从校园中台重新打开高中物理闭环系统。</p>",
+                        f"<p>登录服务繁忙。{CAMPUS_REOPEN}</p>",
                         status=HTTPStatus.SERVICE_UNAVAILABLE, set_cookies=(stripped,),
                     )
                 else:
@@ -4532,7 +4614,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 auth=AuthService(conn)
                 old=auth.user_from_token(self._session_token())
                 if old:auth.logout(self._session_token(),old["id"],commit=False)
-                updates=integration.clear_login(self.headers,conn)
+                updates=integration.clear_login(self.headers, conn, public=redirect_uri)
                 session = auth.session_for_user(
                     result["user"]["id"], self.headers.get("User-Agent", ""),
                     commit=False,binding=(claims["iss"],claims["sub"]),
@@ -4702,7 +4784,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             conn.close()
         if not pending:
             self._send_campus_html(
-                "<p>身份未匹配或登录已失效，请从校园中台重新打开高中物理闭环系统。</p>",
+                f"<p>{CAMPUS_REOPEN}</p>",
                 status=HTTPStatus.UNAUTHORIZED,
             )
             return
@@ -4735,7 +4817,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             confirmation = ""
         if not ticket or not secrets.compare_digest(ticket.encode("utf-8"), confirmation.encode("utf-8")):
             self._send_campus_html(
-                "<p>请从校园中台重新打开高中物理闭环系统。</p>",
+                f"<p>{CAMPUS_REOPEN}</p>",
                 status=HTTPStatus.FORBIDDEN,
                 set_cookies=(clear_confirm,),
             )
@@ -4744,14 +4826,24 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         try:
             with auth_stage("campus_binding"):
                 user, binding = confirm_campus_login(conn, ticket, commit=False, with_binding=True)
-                old=self._current_user(conn)
-                if old:AuthService(conn).logout(self._session_token(),old["id"],commit=False)
-                updates=integration.clear_login(self.headers,conn)
+                tag = integration.identities.campus_epoch_tag(binding)
+                epoch = self._cookie_value(integration.EPOCH)
+                reuse = integration.identities.extract_campus_epoch_tag(epoch) == tag
+                if not reuse:
+                    epoch = secrets.token_hex(16) + tag
+                auth = AuthService(conn)
+                token = self._session_token()
+                old = auth.user_from_token(token)
+                if old and (not reuse or old["id"] != user["id"]):
+                    auth.logout(token, old["id"], commit=False)
+                updates = integration.clear_login(
+                    self.headers, conn, epoch=epoch, public=self._request_scheme() + "://",
+                )
             with auth_stage("session_write"):
                 session = AuthService(conn).session_for_user(
                     user["id"],
                     self.headers.get("User-Agent", ""),
-                    source="campus_sso", binding=binding,
+                    source="campus_sso", binding=binding, campus_epoch_hash=integration.sha(epoch),
                 )
         except CampusLoginError as exc:
             auth_outcome("idp_unavailable" if exc.status == 503 else "identity_rejected")

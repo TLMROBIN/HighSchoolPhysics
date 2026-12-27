@@ -29,9 +29,11 @@ const save = frames => sessionStorage.setItem(name,JSON.stringify({v:1,frames}))
 const read = () => JSON.parse(sessionStorage.getItem(name)).frames;
 const tick = () => new Promise(resolve=>setImmediate(resolve));
 
-async function open({incoming, login, account='alice', switched=false, route=trial, source, nav=uid(2)}={}) {
+async function open({incoming, login, campusOnly=false, recovery=false, account='alice', switched=false,
+                     route=trial, source, nav=uid(2)}={}) {
   const result = {links:[], buttons:[], events:{}, errors:[]};
-  const launch = incoming && {dataset:{campusLaunch:origin}, querySelector:()=>result, append:()=>{}};
+  const launch = incoming && {dataset:{campusLaunch:origin, campusOnly:campusOnly?'1':''},
+    querySelector:()=>result, append:link=>result.links.push(link)};
   const from = incoming && incoming.path;
   const start = '/physics/app?start_question=q1';
   const address = incoming ? start+'&handoff_id=ticket&nav_id='+incoming.nav_id+'&return_to='+encodeURIComponent(from) : route;
@@ -41,7 +43,7 @@ async function open({incoming, login, account='alice', switched=false, route=tri
   const document = {
     body:{dataset:{basePath:'/physics'},prepend:el=>result.links.push(el)},
     documentElement:{style:{}},addEventListener:()=>{},createElement:()=>({}),
-    querySelector:s=>s==='[data-campus-launch]'?launch:s==='[data-campus-parent]'?session:{},
+    querySelector:s=>s==='[data-campus-launch]'?launch:s==='[data-campus-parent]'?(recovery?null:session):{},
     querySelectorAll:()=>source?[element]:[],open:()=>{},write:()=>result.rendered=true,close:()=>{}
   };
   const fetch = async (endpoint,opts) => {
@@ -68,7 +70,7 @@ async function open({incoming, login, account='alice', switched=false, route=tri
   };
   script.runInNewContext(context);
   await tick();
-  assert.equal(result.textContent,undefined);
+  if (!campusOnly) assert.equal(result.textContent,undefined);
   return result;
 }
 
@@ -144,6 +146,21 @@ async function open({incoming, login, account='alice', switched=false, route=tri
   const exit=await open({});
   exit.events.click({target:{closest:()=>true},preventDefault:()=>{}});
   assert.equal(exit.replaced,'/physics/logout');
+  assert.deepEqual(read(),[]);
+  assert.equal(sessionStorage.getItem(owner),null);
+
+  save([animation,chat]);
+  sessionStorage.setItem(owner,'alice');
+  const expired=await open({incoming:animation,login:true,campusOnly:true});
+  assert.equal(expired.textContent,'请从学校中控重新打开');
+  assert.equal(expired.replaced,undefined);
+  assert.deepEqual(expired.links.map(link=>link.href),['/physics/sso/login']);
+  assert.deepEqual(read(),[]);
+  assert.equal(sessionStorage.getItem(owner),null);
+
+  save([oldTrial]);
+  sessionStorage.setItem(owner,'alice');
+  await open({recovery:true});
   assert.deepEqual(read(),[]);
   assert.equal(sessionStorage.getItem(owner),null);
 })().catch(err=>{console.error(err);process.exitCode=1;});

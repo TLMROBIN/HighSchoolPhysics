@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import stat
 import threading
 from pathlib import Path
@@ -153,6 +154,32 @@ def pairs(identity):
 
 def auto(school, channel, pair):
     return "auto:" + sha(jcs([school, channel, *pair]))
+
+
+def campus_epoch_tag(pair):
+    return sha("campus-epoch-tag-v1:" + auto(env("SCHOOL_ID"), "campus", pair))[:16]
+
+
+def extract_campus_epoch_tag(epoch):
+    if isinstance(epoch, str) and re.fullmatch(r"[0-9a-f]{48}", epoch):
+        return epoch[32:48]
+    return None
+
+
+def legacy_campus_epoch_tag(c, user_id, binding):
+    pairs = [tuple(row) for row in c.execute(
+        "select school_id,external_id from campus_accounts where user_id=? and external_id != ''",
+        (user_id,),
+    )]
+    if binding:
+        pairs = [pair for pair in pairs if sha(jcs(list(pair))) == binding]
+    elif len(pairs) > 1:
+        try:
+            authority = scid()
+        except Error:
+            return None
+        pairs = [pair for pair in pairs if pair[0] == authority]
+    return campus_epoch_tag(pairs[0]) if len(pairs) == 1 else None
 
 
 def look(c, channel, authority, uid=None, sub=None):

@@ -18,6 +18,7 @@ import uuid
 from .auth_timing import auth_stage
 
 CONFIRM_SECONDS = 120
+CAMPUS_REOPEN = "请从学校中控重新打开"
 DEFAULT_CONFIG_FILE = "/home/yub/.hsp-campus-sso/config.json"
 _GRADE_NUMBERS = {"高一": "1", "高二": "2", "高三": "3"}
 
@@ -61,7 +62,10 @@ def migrate(conn):
             on campus_login_attempts(expires_at);
         """
     )
-    conn.commit()
+    from .db import _ensure_column
+    with conn:
+        conn.execute("begin immediate")
+        _ensure_column(conn, "auth_sessions", "campus_epoch_hash text")
 
 
 def config_file_path():
@@ -265,7 +269,7 @@ def _infer_school_year(conn, local_school_id):
         from class_groups
         where school_id = ? and status = 'active' and trim(school_year) != ''
         group by school_year
-        order by count(*) desc, school_year desc
+        order by school_year desc
         limit 1
         """,
         (local_school_id,),
@@ -277,21 +281,23 @@ def _infer_school_year(conn, local_school_id):
     return f"{start_year}-{start_year + 1}"
 
 
-def _resolve_or_create_student_class(conn, local_school_id, grade_level, class_name):
+def _resolve_or_create_student_class(conn, local_school_id, grade_level, class_name, *, school_year=None,
+                                     changes=None):
     compact_name = _compact_text(class_name)
     if not compact_name:
         return None
     compact_grade = _compact_text(grade_level)
+    school_year = school_year or _infer_school_year(conn, local_school_id)
     rows = conn.execute(
         """
         select cg.id, cg.name, cg.grade,
                sum(case when u.id is not null and u.status = 'active' and u.role = 'student' then 1 else 0 end) as student_count
         from class_groups cg
         left join users u on u.class_id = cg.id
-        where cg.school_id = ? and cg.status = 'active'
+        where cg.school_id = ? and cg.status = 'active' and cg.school_year = ?
         group by cg.id, cg.name, cg.grade
         """,
-        (local_school_id,),
+        (local_school_id, school_year),
     ).fetchall()
     matches = [
         dict(row)
@@ -311,18 +317,23 @@ def _resolve_or_create_student_class(conn, local_school_id, grade_level, class_n
         return matches[0]["id"]
 
     grade_value = normalized_name(grade_level) or "未分班"
-    class_id = "campus-class-" + hashlib.sha256(
-        f"{local_school_id}:{grade_value}:{compact_name}".encode("utf-8")
+    base_id = "campus-class-" + hashlib.sha256(
+        f"{local_school_id}:{school_year}:{grade_value}:{compact_name}".encode("utf-8")
     ).hexdigest()[:12]
-    existing = conn.execute("select id from class_groups where id = ?", (class_id,)).fetchone()
-    if existing is None:
-        conn.execute(
-            """
-            insert into class_groups(id, school_id, name, grade, school_year, status)
-            values(?,?,?,?,?,'active')
-            """,
-            (class_id, local_school_id, compact_name, grade_value, _infer_school_year(conn, local_school_id)),
-        )
+    class_id = base_id
+    suffix = 1
+    while conn.execute("select 1 from class_groups where id = ?", (class_id,)).fetchone():
+        suffix += 1
+        class_id = f"{base_id}-{suffix}"
+    conn.execute(
+        """
+        insert into class_groups(id, school_id, name, grade, school_year, status)
+        values(?,?,?,?,?,'active')
+        """,
+        (class_id, local_school_id, compact_name, grade_value, school_year),
+    )
+    if changes is not None:
+        changes.append({"operation": "created_class", "id": class_id})
     return class_id
 
 
@@ -351,7 +362,7 @@ def _validated_user(row, identity, local_school_id):
     return user
 
 
-def _existing_account(conn, local_school_id, identity, entry):
+def _account_by_number(conn, local_school_id, identity, entry):
     identifiers = {identity["number"], _canonical_number(identity, entry)}
     if identity["role"] == "teacher" and entry.get("uses_staff_id"):
         identifiers.add(identity["external_id"])
@@ -375,11 +386,18 @@ def _existing_account(conn, local_school_id, identity, entry):
             if len(exact) == 1 and normalized_name(exact[0]["display_name"]) == identity["name"]:
                 return dict(exact[0])
             raise CampusLoginError("高中物理闭环系统原账号需要核对，请联系管理员", 403)
+    return None
 
+
+def _existing_account(conn, local_school_id, identity, entry, *, school_year=None):
+    exact = _account_by_number(conn, local_school_id, identity, entry)
+    if exact:
+        return exact
     conn.create_function("campus_normalized_name", 1, normalized_name, deterministic=True)
     same_name = conn.execute(
         """
-        select u.*, cg.name as class_name, cg.grade as class_grade
+        select u.*, cg.name as class_name, cg.grade as class_grade, cg.school_year as class_year,
+               cg.status as class_status, cg.school_id as class_school
         from users u
         left join class_groups cg on cg.id = u.class_id
         where u.school_id = ? and u.role = ? and campus_normalized_name(u.display_name) = ?
@@ -394,10 +412,13 @@ def _existing_account(conn, local_school_id, identity, entry):
             and entry.get("unique_name_in_class")
             and normalized_name(class_name or "")
         ):
+            school_year = school_year or _infer_school_year(conn, local_school_id)
             same_class = [
                 row
                 for row in same_name
-                if _class_matches(entry.get("grade_level"), class_name, row.get("class_grade"), row.get("class_name"))
+                if row["class_year"] == school_year and row["class_status"] == "active"
+                and row["class_school"] == local_school_id
+                and _class_matches(entry.get("grade_level"), class_name, row["class_grade"], row["class_name"])
             ]
             if len(same_class) == 1:
                 return same_class[0]
@@ -406,13 +427,14 @@ def _existing_account(conn, local_school_id, identity, entry):
 
 
 def _record_identity_audit(conn, school_id, action, user_id, detail):
+    audit_id = "identity-audit-" + uuid.uuid4().hex[:12]
     conn.execute(
         """
         insert into identity_audit_logs(id, school_id, actor_id, action, user_id, detail_json)
         values(?,?,?,?,?,?)
         """,
         (
-            "identity-audit-" + uuid.uuid4().hex[:12],
+            audit_id,
             school_id,
             None,
             action,
@@ -420,9 +442,37 @@ def _record_identity_audit(conn, school_id, action, user_id, detail):
             json.dumps(detail, ensure_ascii=False),
         ),
     )
+    return audit_id
 
 
-def _resolve_user(conn, identity, entry, config):
+def _align_student_class(conn, user, entry, school_year, changes):
+    if user["role"] != "student" or not entry.get("class_name"):
+        return user
+    school = user["school_id"]
+    year = school_year or _infer_school_year(conn, school)
+    current = conn.execute(
+        "select name,grade from class_groups where id=? and school_id=? and school_year=? and status='active'",
+        (user["class_id"], school, year),
+    ).fetchone()
+    if current:
+        if changes is not None and not _class_matches(
+            entry.get("grade_level"), entry["class_name"], current["grade"], current["name"],
+        ):
+            raise CampusLoginError("本学年班级与审核名册冲突")
+        return user
+    new_class = _resolve_or_create_student_class(
+        conn, school, entry.get("grade_level"), entry["class_name"], school_year=year, changes=changes,
+    )
+    if new_class:
+        conn.execute("update users set class_id=? where id=?", (new_class, user["id"]))
+        if changes is not None:
+            changes.append({"operation": "updated_user_class", "id": user["id"],
+                            "previous_class_id": user["class_id"], "class_id": new_class})
+        user["class_id"] = new_class
+    return user
+
+
+def _resolve_user(conn, identity, entry, config, *, school_year=None, changes=None):
     school_id = identity["school_id"]
     external_id = identity["external_id"]
     number = _canonical_number(identity, entry)
@@ -432,37 +482,43 @@ def _resolve_user(conn, identity, entry, config):
         "select * from campus_accounts where school_id = ? and external_id = ?",
         (school_id, external_id),
     ).fetchone()
-    if by_external_id is not None:
-        if by_external_id["number"] != number:
-            raise CampusLoginError("原绑定身份需要核对，请联系管理员", 403)
-        user_row = conn.execute("select * from users where id = ?", (by_external_id["user_id"],)).fetchone()
-        return _validated_user(user_row, identity, local_school_id)
-
-    by_number = conn.execute(
+    known = by_external_id or conn.execute(
         "select * from campus_accounts where school_id = ? and number = ?",
         (school_id, number),
     ).fetchone()
-    if by_number is not None:
-        if by_number["external_id"] is not None:
+    if known is not None:
+        if known["number"] != number or known["external_id"] not in (None, external_id):
             raise CampusLoginError("中台身份与已有绑定冲突，请联系管理员", 403)
-        user_row = conn.execute("select * from users where id = ?", (by_number["user_id"],)).fetchone()
+        user_row = conn.execute("select * from users where id = ?", (known["user_id"],)).fetchone()
         user = _validated_user(user_row, identity, local_school_id)
+        if changes is not None:
+            exact = _account_by_number(conn, local_school_id, identity, entry)
+            if (normalized_name(user["display_name"]) != identity["name"]
+                or user["student_no"] not in (None, "", number)
+                or (exact and exact["id"] != user["id"])):
+                raise CampusLoginError("原绑定身份需要核对")
+        _align_student_class(conn, user, entry, school_year, changes)
+        if by_external_id:
+            return user
         updated = conn.execute(
             "update campus_accounts set external_id = ? where id = ? and external_id is null",
-            (external_id, by_number["id"]),
+            (external_id, known["id"]),
         )
         if updated.rowcount != 1:
             raise CampusLoginError("中台身份已绑定，请重新从中台打开", 403)
-        _record_identity_audit(
+        audit_id = _record_identity_audit(
             conn,
             local_school_id,
             "campus_sso_identity_bound",
             user["id"],
             {"campus_school_id": school_id, "number": number, "prebound": True},
         )
+        if changes is not None:
+            changes.extend(({"operation": "upgraded_prebinding", "id": known["id"], "user_id": user["id"]},
+                            {"operation": "created_identity_audit", "id": audit_id}))
         return user
 
-    matched = _existing_account(conn, local_school_id, identity, entry)
+    matched = _existing_account(conn, local_school_id, identity, entry, school_year=school_year)
     if matched is not None:
         user = _validated_user(matched, identity, local_school_id)
         conflict = conn.execute(
@@ -471,6 +527,11 @@ def _resolve_user(conn, identity, entry, config):
         ).fetchone()
         if conflict is not None:
             raise CampusLoginError("该校园身份或高中物理闭环系统账号已绑定，请联系管理员", 403)
+        if changes is not None and user["student_no"] not in (None, "", number):
+            raise CampusLoginError("原账号学号与审核名册冲突")
+        _align_student_class(conn, user, entry, school_year, changes)
+        if changes is not None:
+            changes.append({"operation": "claimed_user", "id": user["id"]})
         audit_action = "campus_sso_identity_bound"
     else:
         if identity["role"] == "student" and number in _blocked_student_numbers(config):
@@ -486,7 +547,8 @@ def _resolve_user(conn, identity, entry, config):
         if identity["role"] == "student":
             grade_level = normalized_name(entry.get("grade_level") or "")
             class_id = _resolve_or_create_student_class(
-                conn, local_school_id, grade_level, entry.get("class_name") or ""
+                conn, local_school_id, grade_level, entry.get("class_name") or "",
+                school_year=school_year, changes=changes,
             )
             student_no = number
             enrollment_year = _GRADE_NUMBERS.get(grade_level, "")
@@ -517,19 +579,24 @@ def _resolve_user(conn, identity, entry, config):
         user_row = conn.execute("select * from users where id = ?", (user_id,)).fetchone()
         user = dict(user_row)
         user.pop("password_hash", None)
+        if changes is not None:
+            changes.append({"operation": "created_user", "id": user_id})
         audit_action = "campus_sso_user_created"
 
-    conn.execute(
+    inserted = conn.execute(
         "insert into campus_accounts(school_id, external_id, number, user_id) values(?,?,?,?)",
         (school_id, external_id, number, user["id"]),
     )
-    _record_identity_audit(
+    audit_id = _record_identity_audit(
         conn,
         local_school_id,
         audit_action,
         user["id"],
         {"campus_school_id": school_id, "number": number},
     )
+    if changes is not None:
+        changes.extend(({"operation": "created_binding", "id": inserted.lastrowid, "user_id": user["id"]},
+                        {"operation": "created_identity_audit", "id": audit_id}))
     return user
 
 
@@ -547,7 +614,7 @@ def bind_campus_account(conn, school_id, number, user_id):
 def confirm_campus_login(conn, ticket, *, commit=True, with_binding=False):
     """Consume a one-time confirmation ticket and return the resolved local user."""
     if not isinstance(ticket, str) or not ticket:
-        raise CampusLoginError("登录确认已失效，请从校园中台重新打开", 401)
+        raise CampusLoginError(CAMPUS_REOPEN, 401)
     ticket_hash = _ticket_hash(ticket)
     now = int(time())
     if conn.in_transaction:
@@ -559,14 +626,14 @@ def confirm_campus_login(conn, ticket, *, commit=True, with_binding=False):
     ).fetchone()
     if row is None:
         conn.rollback()
-        raise CampusLoginError("登录确认已失效，请从校园中台重新打开", 401)
+        raise CampusLoginError(CAMPUS_REOPEN, 401)
     deleted = conn.execute(
         "delete from campus_login_attempts where ticket_hash = ? and expires_at > ?",
         (ticket_hash, now),
     )
     if deleted.rowcount != 1:
         conn.rollback()
-        raise CampusLoginError("登录确认已失效，请从校园中台重新打开", 401)
+        raise CampusLoginError(CAMPUS_REOPEN, 401)
     conn.commit()
 
     identity = json.loads(row["identity_json"])

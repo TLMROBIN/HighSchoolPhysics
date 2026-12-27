@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from highschoolphysics import campus_sso, learning
+from highschoolphysics import campus_sso, integration, integration_identity, learning
 from highschoolphysics.auth import AuthService
 from highschoolphysics.db import bootstrap_admin, connect, initialize_database
 from highschoolphysics.security import hash_password, hash_token
@@ -385,6 +385,44 @@ class CampusSsoUnitTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 403)
         self.assertIsNone(self.conn.execute("select 1 from users where username = '2026999'").fetchone())
 
+    def test_current_class_resolution_ignores_historical_and_inactive_matches(self):
+        grade, name, year = "高一", "高一1班", "2026-2027"
+        school = self.school_id
+        retired = "campus-class-" + sha(f"{school}:{year}:{grade}:{name}")[:12]
+        self.conn.executemany(
+            "insert into class_groups(id,school_id,name,grade,school_year,status) values(?,?,?,?,?,?)",
+            [("historical", school, name, grade, "2025-2026", "active"),
+             ("older", school, name, grade, "2024-2025", "active"),
+             (retired, school, name, grade, year, "inactive"),
+             ("current-other", school, "高一2班", grade, year, "active")],
+        )
+        self.conn.commit()
+        with patch.object(campus_sso, "verify_campus_token", return_value=self._student_identity()):
+            ticket = campus_sso.prepare_campus_login(self.conn, "first")
+            user = campus_sso.confirm_campus_login(self.conn, ticket)
+            self.assertEqual(retired + "-2", user["class_id"])
+            self.conn.execute("update users set class_id='historical' where id=?", (user["id"],))
+            self.conn.commit()
+            ticket = campus_sso.prepare_campus_login(self.conn, "again")
+            user = campus_sso.confirm_campus_login(self.conn, ticket)
+            self.assertEqual(retired + "-2", user["class_id"])
+        self.assertEqual((year, "active"), tuple(self.conn.execute(
+            "select school_year,status from class_groups where id=?", (user["class_id"],)
+        ).fetchone()))
+
+    def test_epoch_column_is_nullable_idempotent_and_preserves_legacy_rows(self):
+        from contextlib import closing
+
+        with closing(connect(":memory:")) as legacy:
+            legacy.execute("create table auth_sessions(token_hash text primary key, source text)")
+            legacy.execute("insert into auth_sessions(token_hash,source) values('old','campus_sso')")
+            campus_sso.migrate(legacy)
+            campus_sso.migrate(legacy)
+            legacy.execute("insert into auth_sessions(token_hash,source) values('rollback','sso')")
+            self.assertEqual([("old","campus_sso",None), ("rollback","sso",None)], [tuple(row) for row in legacy.execute(
+                "select token_hash,source,campus_epoch_hash from auth_sessions order by token_hash"
+            )])
+
     def test_teacher_phone_and_staff_id_matching_and_auto_creation(self):
         # Pre-existing teacher matching by username == number
         self.conn.execute(
@@ -506,7 +544,8 @@ class CampusSsoHttpTests(unittest.TestCase):
         else:
             self.assertFalse(cookies["hsp_campus_confirmation"]["secure"])
 
-        confirm_headers = {**headers, "Cookie": f"hsp_campus_confirmation={ticket}"}
+        prior = headers.get("Cookie", "")
+        confirm_headers = {**headers, "Cookie": "; ".join(filter(None, (prior, f"hsp_campus_confirmation={ticket}")))}
         status, form_headers, form_body = self._request("GET", "/sso/confirm", headers=confirm_headers)
         self.assertEqual(status, 200)
         self.assertEqual(form_headers["X-Frame-Options"], "DENY")
@@ -540,6 +579,7 @@ class CampusSsoHttpTests(unittest.TestCase):
         )
         self.assertEqual(post_status, 303)
         post_cookies = _parse_set_cookies(post_headers.get_all("Set-Cookie") or [])
+        self.confirm_cookies = post_cookies
         session_cookie = f"hsp_session={post_cookies['hsp_session'].value}"
         self.assertEqual(post_cookies["hsp_id_token_hint"]["max-age"], "0")
         self.assertEqual(post_cookies["hsp_campus_confirmation"]["max-age"], "0")
@@ -553,6 +593,72 @@ class CampusSsoHttpTests(unittest.TestCase):
         )
         self.assertEqual(replay_status, 401)
         return post_headers["Location"], session_cookie
+
+    @patch.dict("os.environ", INTEGRATION_PUBLIC_ORIGIN="https://school.example.test",
+                INTEGRATION_SCHOOL_ID="school-demo", INTEGRATION_IDENTITY_FILE="/unused/identity.json")
+    def test_epoch_reuse_rotation_and_trusted_api_invalidation(self):
+        from contextlib import closing
+
+        route = "/sso?token=synthetic"
+        gateway = {"X-Forwarded-Prefix": "/physics", "X-Forwarded-Proto": "https"}
+        student = dict(school_id="school-campus-1", external_id="ext-101", number="2026101",
+                       role="student", name="陈新生")
+        _, first = self._complete_login(route, student, extra_headers=gateway)
+        epoch = self.confirm_cookies[integration.EPOCH]
+        previous = epoch.value
+        canonical = "auto:" + sha(jcs(["school-demo", "campus", "school-campus-1", "ext-101"]))
+        self.assertRegex(previous, r"^[0-9a-f]{48}$")
+        self.assertEqual(sha("campus-epoch-tag-v1:" + canonical)[:16], previous[32:])
+        self.assertEqual(("/", "Lax"), (epoch["path"], epoch["samesite"]))
+        self.assertTrue(epoch["secure"] and epoch["httponly"])
+        epoch_cookie = integration.EPOCH + "=" + previous
+        _, second = self._complete_login(
+            route, student, extra_headers=dict(gateway, Cookie=first + "; " + epoch_cookie)
+        )
+        self.assertEqual(previous, self.confirm_cookies[integration.EPOCH].value)
+        self.assertEqual(200, self._request("GET", "/app", headers=dict(gateway, Cookie=first+"; "+epoch_cookie))[0])
+
+        teacher = dict(student, external_id="ext-t", number="13900000001", role="teacher", name="周新师")
+        self._complete_login(route, teacher, extra_headers=dict(gateway, Cookie=second + "; " + epoch_cookie))
+        rotated = self.confirm_cookies[integration.EPOCH].value
+        self.assertNotEqual(previous, rotated)
+        self.assertNotEqual(previous[32:], rotated[32:])
+        with closing(connect(self.db_path)) as conn:
+            auth = AuthService(conn)
+            self.assertIsNone(auth.user_from_token(second.split("=", 1)[1]))
+            user = auth.user_from_token(first.split("=", 1)[1])
+            legacy = auth.session_for_user(user["id"], source="campus_sso")
+            self.assertIsNone(conn.execute("select campus_epoch_hash from auth_sessions where token_hash=?",
+                                           (hash_token(legacy.token),)).fetchone()[0])
+            legacy_cookie = "hsp_session=" + legacy.token
+            for value in (legacy_cookie, legacy_cookie + "; " + epoch_cookie):
+                self.assertEqual(200, self._request("GET", "/app", headers=dict(gateway, Cookie=value))[0])
+            prefixed = auth.session_for_user(user["id"], source="campus_sso", campus_epoch_hash=sha(previous))
+            for endpoint, cookie, use_epoch in (
+                ("/api/integration/v1/config", first, ""),
+                ("/api/student/wrongs", legacy_cookie, "; " + integration.EPOCH + "=" + rotated),
+                ("/physics/api/learning/challenge/options", f"hsp_session={prefixed.token}", ""),
+            ):
+                self.assertEqual(200, self._request("GET", "/app", headers={"Cookie": cookie + use_epoch})[0])
+                status, headers, raw = self._request("GET", endpoint, headers=dict(gateway, Cookie=cookie + use_epoch))
+                self.assertEqual(401, status)
+                self.assertEqual("campus_session_invalidated", json.loads(raw)["error"])
+                self.assertEqual("0", _parse_set_cookies(headers.get_all("Set-Cookie"))["hsp_session"]["max-age"])
+                self.assertIsNone(auth.user_from_token(cookie.split("=", 1)[1]))
+            stale = auth.session_for_user(user["id"], source="campus_sso", campus_epoch_hash=sha(previous))
+            headers = dict(gateway, Cookie=f"hsp_session={stale.token}; {integration.EPOCH}={rotated}")
+            status, response, body = self._request("GET", "/app", headers=headers)
+            self.assertEqual(401, status)
+            self.assertIn("请从学校中控重新打开", body.decode())
+            self.assertIn('href="/physics/sso/login"', body.decode())
+            self.assertNotIn("Location", response)
+            self.assertIsNone(auth.user_from_token(stale.token))
+            gone = dict(gateway, Cookie=f"hsp_session=gone; {integration.EPOCH}={rotated}")
+            status, _, body = self._request("GET", "/app", headers=gone)
+            self.assertEqual(401, status)
+            self.assertIn("请从学校中控重新打开", body.decode())
+        for malformed in (None, "0" * 47, "0" * 49, "F" * 48, "x" * 48, "0" * 48 + "\n"):
+            self.assertIsNone(integration_identity.extract_campus_epoch_tag(malformed))
 
     def test_confirmation_records_current_campus_binding_with_historical_school(self):
         identity = dict(school_id="school-campus-1", external_id="ext-101", number="2026101",

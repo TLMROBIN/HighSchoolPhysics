@@ -1,0 +1,155 @@
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from highschoolphysics import db
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "sync_campus_bindings.py"
+YEAR = "2026-2027"
+STUDENT = {
+    "campus_school_id": "test-campus",
+    "number": "9527811",
+    "external_id": "private-external-1",
+    "name": "合成隐私字段甲",
+    "grade_level": "高一",
+    "class_name": "高一7班",
+}
+
+
+class CampusBindingSyncTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.path = root / "test.sqlite3"
+        self.input = root / "audited.json"
+        self.rollback = root / "rollback.json"
+        self.env = dict(os.environ, HSP_CAMPUS_SSO_CONFIG_FILE=str(root / "absent.json"),
+                        HSP_CAMPUS_SSO_BLOCKED_STUDENT_NUMBERS="")
+        self.conn = db.connect(self.path)
+        self.addCleanup(self.conn.close)
+        db.initialize_database(self.conn)
+        db.seed_demo_data(self.conn)
+
+    def write(self, records):
+        self.input.write_text(json.dumps(records, ensure_ascii=False))
+
+    def sync(self, *args):
+        cmd = [sys.executable, str(SCRIPT), "--input", str(self.input), "--db", str(self.path),
+               "--school-year", YEAR, "--local-school-id", "school-demo", *args]
+        result = subprocess.run(cmd, check=False, capture_output=True, text=True, env=self.env, timeout=15)
+        for value in (STUDENT["number"], STUDENT["name"], STUDENT["external_id"], str(self.path)):
+            self.assertNotIn(value, result.stdout + result.stderr)
+        report = json.loads(result.stdout) if result.stdout else None
+        return result.returncode, report
+
+    def test_dry_run_apply_and_idempotence_write_only_opaque_ids(self):
+        old_count = self.conn.execute("select count(*) from class_groups").fetchone()[0]
+        self.write([STUDENT])
+        before = self.path.read_bytes()
+        code, dry = self.sync()
+        self.assertEqual(0, code)
+        self.assertEqual(1, dry["by_grade"]["高一"]["new_classes"])
+        self.assertEqual(1, dry["by_grade"]["高一"]["new_users"])
+        self.assertEqual(1, dry["by_grade"]["高一"]["new_bindings"])
+        self.assertEqual("高一7班", dry["INTEGRATION_ALLOWED_CLASSES"])
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertEqual(0, self.conn.execute("select count(*) from campus_accounts").fetchone()[0])
+        self.assertFalse(self.rollback.exists())
+        self.assertEqual((0, dry), self.sync("--apply", "--rollback-out", str(self.rollback)))
+        self.assertEqual(old_count + 1, self.conn.execute("select count(*) from class_groups").fetchone()[0])
+        self.assertEqual((STUDENT["external_id"], YEAR), tuple(self.conn.execute(
+            """select b.external_id,g.school_year from campus_accounts b join users u on b.user_id=u.id
+               join class_groups g on u.class_id=g.id"""
+        ).fetchone()))
+        artifact = self.rollback.read_text()
+        self.assertEqual(0o600, stat.S_IMODE(self.rollback.stat().st_mode))
+        for value in (STUDENT["number"], STUDENT["name"], STUDENT["external_id"]):
+            self.assertNotIn(value, artifact)
+        self.assertEqual(["created_class", "created_user", "created_binding", "created_identity_audit"],
+                         [entry["operation"] for entry in json.loads(artifact)["operations"]])
+        code, again = self.sync("--dry-run")
+        self.assertEqual(0, code)
+        self.assertEqual(1, again["by_grade"]["高一"]["skipped"])
+        self.assertEqual(0, again["by_grade"]["高一"]["new_bindings"])
+        self.assertEqual((0, again), self.sync("--apply", "--rollback-out", str(self.rollback)))
+        self.write([dict(STUDENT, name="合成隐私字段乙", number="9527812", external_id="private-external-2")])
+        self.assertEqual(2, self.sync("--apply", "--rollback-out", str(self.rollback))[0])
+        self.assertEqual(artifact, self.rollback.read_text())
+        self.assertEqual(1, self.conn.execute("select count(*) from campus_accounts").fetchone()[0])
+
+    def test_hsp_roster_merge_claims_student_and_upgrades_prebinding_in_current_year(self):
+        other = dict(STUDENT, name="合成隐私字段乙", number="9527812", external_id="private-external-2")
+        for key, row in (("claim-target", STUDENT), ("prebound-target", other)):
+            self.conn.execute(
+                """insert into users(id,school_id,username,display_name,role,student_no,class_id,password_hash)
+                   values(?,'school-demo',?,?,'student',?,'class-physics-1','fixture')""",
+                (key, key, row["name"], row["number"]),
+            )
+        self.conn.execute("insert into campus_accounts(school_id,number,user_id) values(?,?,'prebound-target')",
+                          (other["campus_school_id"], other["number"]))
+        self.conn.commit()
+        self.input.with_name("roster.json").write_text(json.dumps({
+            "school_id": STUDENT["campus_school_id"],
+            "roster": {"student": {row["number"]: {k: row[k] for k in ("name", "grade_level", "class_name")}
+                                   for row in (STUDENT, other)}},
+        }, ensure_ascii=False))
+        self.input.with_name("bindings.json").write_text(json.dumps([
+            {k: row[k] for k in ("number","external_id")} for row in (STUDENT, other)
+        ]))
+        self.write({"roster": "roster.json", "bindings": "bindings.json"})
+        code, result = self.sync("--apply", "--rollback-out", str(self.rollback))
+        self.assertEqual(0, code)
+        self.assertEqual({
+            "new_classes": 1, "new_users": 0, "claimed_users": 1, "upgraded_prebindings": 1,
+            "new_bindings": 1, "skipped": 0, "conflicts": 0,
+        }, result["by_grade"]["高一"])
+        self.assertEqual("高一7班", result["INTEGRATION_ALLOWED_CLASSES"])
+        self.assertEqual([("claim-target",YEAR), ("prebound-target",YEAR)], [tuple(row) for row in self.conn.execute(
+            """select b.user_id,g.school_year from campus_accounts b join users u on b.user_id=u.id
+               join class_groups g on u.class_id=g.id order by b.user_id"""
+        )])
+        ops = json.loads(self.rollback.read_text())["operations"]
+        self.assertEqual(2, sum(op["operation"] == "updated_user_class" for op in ops))
+        self.assertEqual(1, sum(op["operation"] == "upgraded_prebinding" for op in ops))
+
+    def test_conflicts_abort_entire_batch(self):
+        with self.conn:
+            self.conn.executemany(
+                """insert into users(id,school_id,username,display_name,role,student_no,password_hash)
+                   values(?,'school-demo',?,'合成隐私字段甲','student','9527815','fixture')""",
+                (("duplicate-1","duplicate-1"), ("duplicate-2","duplicate-2")),
+            )
+        valid = dict(STUDENT, name="可入库的合成记录")
+        for bad in (
+            dict(valid, external_id="conflicting-id"),
+            dict(valid, number="9527812"),
+            dict(valid, number="9527813", external_id="blocked-id", grade_level="高三", class_name="高三压测班"),
+            dict(valid, number="9527814", external_id="blocked-id"),
+            dict(valid, number="9527815", external_id="ambiguous-id", name=STUDENT["name"]),
+            dict(valid, external_id=""),
+        ):
+            with self.subTest(case=bad["external_id"]):
+                self.write({"students":[valid, bad], "blocked_student_numbers":["9527814"]})
+                code, report = self.sync("--apply", "--rollback-out", str(self.rollback))
+                self.assertEqual(1, code)
+                self.assertEqual(1, sum(row["conflicts"] for row in report["by_grade"].values()))
+                self.assertEqual("", report["INTEGRATION_ALLOWED_CLASSES"])
+                self.assertFalse(self.rollback.exists())
+                self.assertEqual(0, self.conn.execute("select count(*) from campus_accounts").fetchone()[0])
+                self.assertEqual(0, self.conn.execute("select count(*) from class_groups where school_year=?", (YEAR,)).fetchone()[0])
+
+    def test_existing_read_only_source_is_required(self):
+        self.write([STUDENT])
+        missing = self.path.with_name("missing.sqlite3")
+        result = subprocess.run([sys.executable, str(SCRIPT), "--db", str(missing), "--input", str(self.input)],
+                                capture_output=True, text=True, env=self.env, timeout=15)
+        self.assertEqual(2, result.returncode)
+        self.assertFalse(missing.exists())
+        self.assertNotIn(str(missing), result.stdout + result.stderr)

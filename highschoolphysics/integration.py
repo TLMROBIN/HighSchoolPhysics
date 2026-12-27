@@ -40,7 +40,16 @@ def cookies(h):
                 require(name not in out, "invalid_request")
                 if name.startswith(PROOF):
                     validate("Uuid", name[len(PROOF) :])
-                out[name] = validate("Opaque", value)
+                if name == EPOCH and identities.extract_campus_epoch_tag(value):
+                    out[name] = value
+                elif name == EPOCH:
+                    # Previously issued epochs remain usable in an already-issued proof.
+                    try:
+                        out[name] = validate("Opaque", value)
+                    except Error:
+                        out[name] = ""
+                else:
+                    out[name] = validate("Opaque", value)
     return out
 
 
@@ -53,20 +62,20 @@ def cookie(name, value, age=None, *, public=None):
     return s
 
 
-def clear_login(h, c, logout=False):
+def clear_login(h, c, *, epoch=None, public=None):
     items = []
     for raw in h.get_all("Cookie", []):
         for entry in raw.split(";"):
             name, _, value = entry.strip().partition("=")
             if re.fullmatch(PROOF + r"[a-f0-9-]{36}", name):
-                items.append(cookie(name, "", 0))
+                items.append(cookie(name, "", 0, public=public))
             if (
                 name == FLOW
                 and c.execute("select 1 from sqlite_master where name='integration_flow'").fetchone()
             ):
                 c.execute("delete from integration_flow where browser_hash=?", (sha(value),))
-    items.append(cookie(FLOW, "", 0))
-    items.append(cookie(EPOCH, "", 0) if logout else cookie(EPOCH, opaque()))
+    items.append(cookie(FLOW, "", 0, public=public))
+    items.append(cookie(EPOCH, epoch or "", None if epoch else 0, public=public))
     return items
 
 
@@ -215,8 +224,8 @@ def frame(c, nav, back=None):
     require(bool(a) != bool(b) and (back is None or bool(a) == back), "not_found")
     row = dict(a or b)
     expiry = row["expires_ms"] if a else row["nav_expires_ms"]
-    require(ms() < expiry, "flow_expired")
     row["identity"] = json.loads(row["identity_json"])
+    require(ms() < expiry, "campus_session_invalidated" if pure_campus(row["identity"]) else "flow_expired")
     identities.resolve(c, row["identity"], frozen=row["user_key"], allow_return=True)
     row["dest"] = row["path"] if a else json.loads(row["result_json"])["path"]
     row["return_to"] = row["path"] if a else row["return_path"]
@@ -340,10 +349,11 @@ def outbound(repo, user, p, jar, bridge, updates):
                 proof_expires_ms=None,
                 context=resources.context(c, user["school_id"], fresh) if setting == "ask" else None,
             )
+            epoch_tag = identities.extract_campus_epoch_tag(jar.get(EPOCH))
             if (
                 bridge
                 and identity["integration_auth"] == "campus"
-                and EPOCH in jar
+                and epoch_tag == identities.campus_epoch_tag(identities.pairs(identity)["campus"])
                 and sum(k.startswith(PROOF) for k in jar) < 5
             ):
                 epoch = sha(jar[EPOCH])
@@ -395,10 +405,13 @@ def recovery(c, user, jar, updates, dest, *, row=None, back=None, nav=None, by_t
     wire.origin(env("PUBLIC_ORIGIN"))
     require(dest.split("?")[0].split("#")[0] == "/physics/app")
     path(dest)
-    require(not user or (row and not same(c, user, row)), "invalid_transition")
     now = ms()
     browser = jar.get(FLOW) or opaque()
     identity = row["identity"] if row else None
+    require(not pure_campus(identity) and not (user and user.get("session_source") == "campus_sso")
+            and not (not identity and identities.extract_campus_epoch_tag(jar.get(EPOCH))),
+            "campus_session_invalidated")
+    require(not user or (row and not same(c, user, row)), "invalid_transition")
     if identity:
         require(identity["expected_subject"], "identity_unbound")
     th = row["ticket_hash"] if by_ticket else None
@@ -437,6 +450,10 @@ def recovery(c, user, jar, updates, dest, *, row=None, back=None, nav=None, by_t
     return resume
 
 
+def pure_campus(identity):
+    return identity and identity["integration_auth"] == "campus" and not identity["expected_subject"]
+
+
 def consume(repo, user, hid, p, jar, bridge, updates, *, nav_headers=None):
     c = repo.conn
     validate("Consume", p)
@@ -448,34 +465,33 @@ def consume(repo, user, hid, p, jar, bridge, updates, *, nav_headers=None):
     nav = row["nav_id"]
     digest = sha(jcs(p))
     done = row["consumed_ms"] is not None
+    row["identity"] = json.loads(row["identity_json"])
     if done:
         require(row["consume_hash"] == digest and now < row["consumed_ms"] + 300000, "handoff_used")
     else:
-        require(now < row["expires_ms"], "handoff_expired")
+        require(now < row["expires_ms"],
+                "campus_session_invalidated" if pure_campus(row["identity"]) else "handoff_expired")
     require(nav == p["nav_id"] and p["return_to"] == row["return_path"])
-    row["identity"] = json.loads(row["identity_json"])
-    owner = identities.resolve(c, row["identity"], frozen=row["user_key"], allow_return=done)
     mine = same(c, user, row)
-    if nav_headers is not None:
-        nav_headers["X-HSP-Nav-Owner"] = identities.nav_owner(owner)
-        if user and identities.user_key(user) != row["user_key"]:
-            nav_headers["X-HSP-Nav-Switched"] = "1"
     clear = cookie(PROOF + nav, "", 0)
     if done:
+        require(mine or not user, "handoff_used")
+        owner = identities.resolve(c, row["identity"], frozen=row["user_key"], allow_return=True)
         result = json.loads(row["result_json"])
         old = sp.trial(c, owner, path(result["path"])["trial"])
         sp.current(repo, owner["school_id"], old["question_id"], sp.version(old))
         if mine:
+            if nav_headers is not None:
+                nav_headers["X-HSP-Nav-Owner"] = identities.nav_owner(owner)
             updates.append(clear)
             return result
-        require(not user, "handoff_used")
         row["deadline"] = row["consumed_ms"] + 300000
         resume = recovery(c, None, jar, updates, result["path"], row=row, nav=nav)
         return Error("login_required", resume)
     require(identities.active() and flag("HANDOFF_ENABLED") and flag("RECOMMENDATIONS_ENABLED"), "disabled")
     d = json.loads(row["payload_json"])["target"]
     require(p["target_path"] == "/physics/app?start_question=" + d["question_id"])
-    target(repo, owner, d)
+    epoch_tag = identities.extract_campus_epoch_tag(jar.get(EPOCH))
     proven = (
         bridge
         and row["identity"]["integration_auth"] == "campus"
@@ -483,11 +499,18 @@ def consume(repo, user, hid, p, jar, bridge, updates, *, nav_headers=None):
         and row["proof_expires_ms"] > now
         and hmac.compare_digest(sha(jar.get(PROOF + nav, "")), row["proof_hash"])
         and hmac.compare_digest(sha(jar.get(EPOCH, "")), row["epoch_hash"])
+        and (not epoch_tag or epoch_tag == identities.campus_epoch_tag(identities.pairs(row["identity"])["campus"]))
     )
     if not mine and not proven:
         row["deadline"] = row["expires_ms"]
         resume = recovery(c, user, jar, updates, p["target_path"], row=row, nav=nav, by_ticket=True)
         return Error("identity_mismatch" if user else "login_required", resume)
+    owner = identities.resolve(c, row["identity"], frozen=row["user_key"])
+    target(repo, owner, d)
+    if nav_headers is not None:
+        nav_headers["X-HSP-Nav-Owner"] = identities.nav_owner(owner)
+        if user and identities.user_key(user) != row["user_key"]:
+            nav_headers["X-HSP-Nav-Switched"] = "1"
     next_result = sp.execute(
         repo,
         owner,
@@ -518,6 +541,7 @@ def consume(repo, user, hid, p, jar, bridge, updates, *, nav_headers=None):
             source="campus_sso",
             commit=False,
             binding=identities.pairs(row["identity"])["campus"],
+            campus_epoch_hash=sha(jar[EPOCH]),
         )
         updates.extend([cookie("hsp_session", session.token, 2592000), cookie("hsp_id_token_hint", "", 0)])
         if FLOW in jar:
@@ -536,11 +560,18 @@ def browser(handler, repo, route, p, updates, *, nav_headers=None):
         if method != "GET" and route not in (API + "open", API + "recommendations"):
             c.execute("begin immediate")
         user = handler._current_user(c)
-        if user and user["role"] == "student" and route.startswith(API):
-            require(identities.class_allowed(c, user), "forbidden")
         match = re.fullmatch(API + r"handoffs/([A-Za-z0-9_-]+)/consume", route)
         if method == "POST" and match:
+            if nav_headers is not None and getattr(handler, "_clear_campus_session", False):
+                nav_headers["X-HSP-Nav-Switched"] = "1"
             return consume(repo, user, match[1], p, jar, bridge, updates, nav_headers=nav_headers)
+        if method == "GET" and route.startswith(API + "navigation/"):
+            row = frame(c, route[len(API + "navigation/") :])
+            if not same(c, user, row):
+                raise Error("campus_session_invalidated" if pure_campus(row["identity"]) else "identity_mismatch")
+            return dict(return_to=row["return_to"], expires_at=row["deadline"])
+        if user and user["role"] == "student" and route.startswith(API):
+            require(identities.class_allowed(c, user), "forbidden")
         if method == "POST" and route == API + "resume":
             validate("Resume", p)
             back, nav = p["back_id"], p["nav_id"]
@@ -559,8 +590,6 @@ def browser(handler, repo, route, p, updates, *, nav_headers=None):
             require(match and method == ("POST" if match[2] else "GET"), "not_found")
             return sp.execute(repo, user, match[2] or "get", p, match[1], base=base)
         if method == "GET" and route == API + "config":
-            if bridge and EPOCH not in jar:
-                updates.append(cookie(EPOCH, opaque()))
             return identities.config(c, user)
         if method == "PUT" and route == API + "preference":
             require(identities.active(), "disabled")
@@ -570,10 +599,6 @@ def browser(handler, repo, route, p, updates, *, nav_headers=None):
                 (identities.user_key(user), int(p["auto_expand"])),
             )
             return p
-        if method == "GET" and route.startswith(API + "navigation/"):
-            row = frame(c, route[len(API + "navigation/") :])
-            require(same(c, user, row), "identity_mismatch")
-            return dict(return_to=row["return_to"], expires_at=row["deadline"])
         if method == "POST" and route == API + "recommendations":
             validate("Recommend", p)
             require(identities.config(c, user)["recommendations"], "disabled")
@@ -697,6 +722,7 @@ def handle(handler):
         if error.code in (
             "handoff_expired",
             "handoff_used",
+            "campus_session_invalidated",
             "resource_withdrawn",
             "version_changed",
         ) and route.endswith("/consume"):
@@ -707,6 +733,9 @@ def handle(handler):
                 updates.append(cookie(PROOF + row[0], "", 0))
     finally:
         c.close()
+    if status != 200 and getattr(handler, "_clear_campus_session", False) and route.endswith("/consume"):
+        error = Error("campus_session_invalidated")
+        status, data = error.status, error.data
     body = jcs(data).encode()
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json")
@@ -748,7 +777,8 @@ def launch(handler, c, user, parsed):
     from urllib.parse import parse_qs
 
     query = parse_qs(parsed.query, keep_blank_values=True)
-    if user and user["role"] == "student" and not identities.class_allowed(c, user):
+    incoming = bool(set(query).intersection(("handoff_id", "nav_id", "back_id", "return_to")))
+    if not incoming and user and user["role"] == "student" and not identities.class_allowed(c, user):
         guarded = "drill" in query.get("module", []) or set(query).intersection(
             ("handoff_id", "nav_id", "back_id", "return_to", "start_question")
         )
@@ -767,13 +797,20 @@ def launch(handler, c, user, parsed):
     ):
         return False
     if handler.headers.get("X-Campus-Request") != "1":
+        switched = getattr(handler, "_clear_campus_session", False)
+        campus_only = bool(
+            switched or (user and user.get("session_source") == "campus_sso")
+            or (not user and trusted(handler) and identities.extract_campus_epoch_tag(handler._cookie_value(EPOCH)))
+        )
         handler._send_html(
             '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<link rel="stylesheet" href="/assets/student-learning.css"><title>正在打开练习</title>'
-            '<body><main class="drill" data-campus-launch="' + escape(env("PUBLIC_ORIGIN"), quote=True) + '">'
-            '<p role="status">正在核对练习…</p><a href="/app">返回首页</a></main>'
-            '<script src="/assets/campus-navigation.js?v=integration-v141-2"></script></body></html>',
+            '<body><main class="drill" data-campus-launch="' + escape(env("PUBLIC_ORIGIN"), quote=True) + '"'
+            + (' data-campus-only="1"' if campus_only else '')
+            + (' data-campus-switched="1"' if switched else '') +
+            '><p role="status">正在核对练习…</p><a href="/app">返回首页</a></main>'
+            '<script src="/assets/campus-navigation.js?v=integration-v141-3"></script></body></html>',
             no_store=True,
         )
         return True
@@ -785,7 +822,8 @@ def launch(handler, c, user, parsed):
         if k in query:
             nav = query[k][0]
             row = frame(c, nav, k == "back_id")
-            require(same(c, user, row), "identity_mismatch")
+            require(same(c, user, row),
+                    "campus_session_invalidated" if pure_campus(row["identity"]) else "identity_mismatch")
             clean = parsed.query.split("&" + k + "=")[0] if not parsed.query.startswith(k + "=") else ""
             require(parsed.query == (clean + "&" if clean else "") + k + "=" + nav)
             dest = "/physics/app" + ("?" + clean if clean else "")

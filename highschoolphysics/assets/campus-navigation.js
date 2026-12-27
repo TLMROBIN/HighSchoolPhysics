@@ -3,9 +3,11 @@
   const launch = document.querySelector('[data-campus-launch]');
   const session = document.querySelector('[data-campus-parent]');
   const base = document.body.dataset.basePath || '';
-  const gateway = launch ? launch.dataset.campusLaunch : session.dataset.origin;
   const stackName = 'campus_learning_nav_stack';
   const ownerName = 'hsp-nav-owner';
+  const gateway = launch ? launch.dataset.campusLaunch : session && session.dataset.origin;
+  const campusOnly = launch && launch.dataset.campusOnly === '1';
+  const reopen = '请从学校中控重新打开';
   const api = base + '/api/integration/v1/';
   const uri = new URL(location.href);
   const started = Date.now();
@@ -31,6 +33,11 @@
     return [];
   };
   const save = frames => {try {sessionStorage.setItem(stackName,JSON.stringify({v:1,frames:frames.slice(-5)}));} catch(e) {}};
+  if (!launch && !session) {
+    if (document.querySelector('[data-campus-recovery]')) clearSession();
+    return;
+  }
+  if (launch && launch.dataset.campusSwitched === '1') clearSession();
   function account(owner, switched) {
     if (!owner) return;
     try {
@@ -77,7 +84,14 @@
     const result=await r.json();
     guard();
     if (!r.ok) {
-      if (launch && result.resume && ['identity_mismatch','login_required'].includes(result.error)) {
+      if (result.error === 'campus_session_invalidated') {
+        clearSession();
+        if (!launch) {
+          lock();
+          location.replace(base+'/app?campus_reopen=1');
+        }
+      }
+      if (launch && !campusOnly && result.resume && ['identity_mismatch','login_required'].includes(result.error)) {
         location.replace(base+'/sso/login?resume='+result.resume);
         return new Promise(()=>{});
       }
@@ -127,7 +141,7 @@
         if (nav && (e.status===404 || e.code==='flow_expired') && clean.indexOf('/physics/app?trial=')===0) {
           save(stack().filter(f=>f.nav_id!==nav));location.replace(clean);return;
         }
-        if (e.status!==401 && e.code!=='identity_mismatch') throw e;
+        if (e.code==='campus_session_invalidated' || campusOnly || (e.status!==401 && e.code!=='identity_mismatch')) throw e;
         const data=await fetchData(api+'resume',{target_path:clean,back_id:back,nav_id:nav});
         location.replace(base+'/sso/login?resume='+data.resume);
         return;
@@ -143,6 +157,9 @@
       }
     }
     const page=await fetch(target,{signal:controller.signal,headers:{'X-Campus-Request':'1'},cache:'no-store',redirect:'error'});
+    if (page.status===401 && (await page.text()).includes('data-campus-recovery')) {
+      throw Object.assign(Error(reopen),{status:401,code:'campus_session_invalidated'});
+    }
     check(page.ok && page.headers.get('Content-Type').startsWith('text/html'));
     const html=await page.text();
     guard();
@@ -153,13 +170,17 @@
   }
   if (launch) {
     begin().catch(e=>{
-      launch.querySelector('p').textContent=e.message||'连接失败，请重试。';
-      if (e.code==='identity_unbound') {
+      const needsCampus = e.code==='campus_session_invalidated' ||
+        (campusOnly && ['login_required','identity_mismatch','flow_expired','handoff_expired','not_found'].includes(e.code));
+      launch.querySelector('p').textContent=needsCampus?reopen:(e.message||'连接失败，请重试。');
+      if (needsCampus) {
+        clearSession();
         const login=document.createElement('a');
-        login.href=base+'/login';login.textContent='确认本人身份继续';launch.append(login);
+        login.href=base+'/sso/login';login.textContent='使用统一平台登录';launch.append(login);
+      } else {
+        const nav=query.get('nav_id');
+        save(stack().filter(f=>f.nav_id!==nav));
       }
-      const nav=query.get('nav_id');
-      save(stack().filter(f=>f.nav_id!==nav));
       if (!e.status || e.status===429 || e.status>=500) {
         const retry=document.createElement('button');
         retry.textContent='重试';retry.onclick=()=>location.reload();launch.append(retry);
