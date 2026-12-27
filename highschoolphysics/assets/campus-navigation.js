@@ -228,15 +228,42 @@
     }
     history.replaceState(null,'',parent?decorate(clean,'nav_id',parent):clean);
   }
+  const campusTrialText = '新功能刚上线，可能还不稳定，如遇异常可返回原入口或反馈。';
+  function createTrialNotice() {
+    const note = document.createElement('p');
+    note.className = 'trial-notice trial-notice-campus';
+    if (note.setAttribute) note.setAttribute('data-trial-notice', 'campus');
+    const badge = document.createElement('span');
+    badge.className = 'trial-badge';
+    badge.textContent = '试行版';
+    const sep = document.createElement('span');
+    sep.className = 'trial-notice-sep';
+    sep.textContent = '：';
+    const text = document.createElement('span');
+    text.className = 'trial-notice-text';
+    text.textContent = campusTrialText;
+    if (note.append) note.append(badge, sep, text);
+    else note.textContent = '试行版：' + campusTrialText;
+    return note;
+  }
   if (parent) fetchData(api+'navigation/'+parent).then(info=>{
     if (!safe(info.return_to) || location.origin!==gateway) return;
+    const bar=document.createElement('div');
+    bar.className='campus-return-bar';
     const link=document.createElement('a');
     link.className='campus-return';
     link.textContent=info.return_to.startsWith('/studyagent/')?titles.studyagent:titles.edusimu;
     link.href=decorate(info.return_to,'back_id',parent);
     link.onclick=e=>{e.preventDefault();if(active)location.replace(link.href);};
-    document.body.prepend(link);
-    document.addEventListener('fullscreenchange',()=>link.hidden=!!document.fullscreenElement);
+    const note=createTrialNotice();
+    if (bar.append) {
+      bar.append(link,note);
+      document.body.prepend(bar);
+      document.addEventListener('fullscreenchange',()=>bar.hidden=!!document.fullscreenElement);
+    } else {
+      document.body.prepend(link);
+      document.addEventListener('fullscreenchange',()=>link.hidden=!!document.fullscreenElement);
+    }
   }).catch(()=>{});
   function clearSession() {
     save([]);
@@ -324,19 +351,28 @@
           }
         });
       };
+      const ensureTrialNote=()=>{
+        if (el.dataset.campusTrialNote) return;
+        el.dataset.campusTrialNote='1';
+        el.append(createTrialNotice());
+      };
       const label=el.dataset.label;
       const suffix=label && label!=='本题'?' · '+label:'';
-      if(cfg.ask)jump({app:'studyagent'},'问这道题'+suffix,el);
+      if(cfg.ask){jump({app:'studyagent'},'问这道题'+suffix,el);ensureTrialNote();}
       if(cfg.recommendations)fetchData(api+'recommendations',{source}).then(data=>{
         if(!data.animations.length)return;
         const details=document.createElement('details'), summary=document.createElement('summary');
         details.open=cfg.auto_expand;summary.textContent='相关动画（'+data.animations.length+'）'+suffix;
-        details.append(summary);el.append(details);
+        details.append(summary);
+        const existingNote=el.querySelector && el.querySelector('[data-trial-notice="campus"]');
+        if (existingNote && el.insertBefore) el.insertBefore(details,existingNote);
+        else el.append(details);
         data.animations.forEach(a=>jump({app:'edusimu',animation_id:a.animation_id,version:a.version},a.title,details));
         const pref=button(details,cfg.auto_expand?'取消自动展开':'自动展开',async()=>{
           const data=await fetchData(api+'preference',{auto_expand:!cfg.auto_expand},'PUT');
           cfg.auto_expand=data.auto_expand;pref.textContent=cfg.auto_expand?'取消自动展开':'自动展开';
         });
+        ensureTrialNote();
       }).catch(()=>{});
     };
     const observer=new IntersectionObserver(entries=>entries.forEach(entry=>{

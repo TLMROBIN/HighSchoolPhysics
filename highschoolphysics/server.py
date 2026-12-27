@@ -3239,7 +3239,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             '<title>校园登录恢复</title><body><main data-campus-recovery>'
             f'<p role="status">{CAMPUS_REOPEN}</p>'
             '<a href="/sso/login">使用统一平台登录</a></main>'
-            '<script src="/assets/campus-navigation.js?v=integration-v141-6"></script></body></html>',
+            '<script src="/assets/campus-navigation.js?v=integration-v141-7"></script></body></html>',
             HTTPStatus.UNAUTHORIZED, no_store=True,
         )
 
@@ -3513,7 +3513,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                             f'<div data-campus-parent="{escape(parent)}" data-codes="{escape(dumps(codes))}" '
                             f'data-campus-owner="{integration.identities.nav_owner(user)}" '
                             f'data-origin="{escape(integration.env("PUBLIC_ORIGIN"))}"></div>'
-                            + body + '<script src="/assets/campus-navigation.js?v=integration-v141-6" defer></script>'
+                            + body + '<script src="/assets/campus-navigation.js?v=integration-v141-7" defer></script>'
                         )
                         self._send_html(render_layout("我的学习", user, body, "app", question_math=True), no_store='original' in params)
                     else:

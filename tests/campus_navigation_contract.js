@@ -417,4 +417,108 @@ async function open({incoming, login, campusOnly=false, recovery=false, account=
   assert.equal(healWrites, 4);
   bounded.events.storage({key: ownerKey, newValue: JSON.stringify({owner: a, ts: 100}), storageArea: noisyStorage});
   assert.equal(healWrites, 4);
+
+  // Verify trial-edition notice rendering in return bar & recommendation/jump zones.
+  const campusCopy = '试行版：新功能刚上线，可能还不稳定，如遇异常可返回原入口或反馈。';
+  function makeNode(tag) {
+    return {
+      tagName: String(tag || 'div').toUpperCase(),
+      className: '',
+      children: [],
+      attributes: {},
+      dataset: {},
+      _text: '',
+      get textContent() {
+        return this.children.length ? this.children.map(c => c.textContent).join('') : this._text;
+      },
+      set textContent(v) {
+        this.children = [];
+        this._text = String(v == null ? '' : v);
+      },
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+        if (k.startsWith('data-')) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+          this.dataset[camel] = String(v);
+        }
+      },
+      getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; },
+      append(...items) { this.children.push(...items); },
+      insertBefore(item, ref) {
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, item);
+        else this.children.push(item);
+      },
+      querySelector(sel) {
+        if (sel === '[data-trial-notice="campus"]') {
+          return this.children.find(c => c.getAttribute && c.getAttribute('data-trial-notice') === 'campus') || null;
+        }
+        return null;
+      },
+    };
+  }
+  async function openRich({route=trial, parentNav='', cfg={ask:true, recommendations:true, auto_expand:false},
+                           animations=[{animation_id:9, version:1, title:'牛顿定律动画'}], source={ref:'trial', question:'q1', record:'new-trial'}}={}) {
+    const prepended = [];
+    const actionEl = makeNode('div');
+    actionEl.className = 'campus-actions';
+    Object.assign(actionEl.dataset, source || {});
+    const location = {href: origin + route, origin, assign(){}, replace(){}, reload(){}};
+    const session = {dataset:{campusOwner:'alice', campusParent:parentNav, origin}};
+    const document = {
+      body: {dataset:{basePath:'/physics'}, prepend: el => prepended.push(el)},
+      documentElement: {style:{}},
+      addEventListener() {},
+      createElement: tag => makeNode(tag),
+      querySelector: s => s === '[data-campus-launch]' ? null : s === '[data-campus-parent]' ? session : makeNode('main'),
+      querySelectorAll: () => source ? [actionEl] : [],
+    };
+    const fetch = async endpoint => {
+      if (endpoint.endsWith('/config')) return {ok:true, headers:{get(){}}, json:async()=>cfg};
+      if (endpoint.endsWith('/recommendations')) return {ok:true, headers:{get(){}}, json:async()=>({animations})};
+      if (endpoint.includes('/navigation/')) return {ok:true, headers:{get(){}}, json:async()=>({return_to:es})};
+      throw Error('unhandled endpoint ' + endpoint);
+    };
+    const context = {
+      URL, AbortController, Event, sessionStorage:storage(), localStorage:storage(), document, location, fetch, scrollY:0,
+      navigator:{onLine:true}, history:{replaceState(){}},
+      window:{addEventListener(){}, dispatchEvent(){}, HSPUUID:()=>uid(9)},
+      IntersectionObserver: class { constructor(cb){this.cb=cb;} observe(target){this.cb([{isIntersecting:true, target}]);} unobserve(){} },
+      MutationObserver: class { observe(){} },
+    };
+    vm.createContext(context);
+    ownerScript.runInContext(context);
+    script.runInContext(context);
+    await tick();
+    await tick();
+    return {prepended, actionEl};
+  }
+
+  // 1) Return bar + ask + recommendations: notice in return bar, and exactly one notice at end of campus-actions.
+  const richBoth = await openRich({route: trial + '&nav_id=' + uid(1), parentNav: uid(1)});
+  assert.equal(richBoth.prepended.length, 1);
+  assert.equal(richBoth.prepended[0].className, 'campus-return-bar');
+  assert.equal(richBoth.prepended[0].children[0].className, 'campus-return');
+  assert.equal(richBoth.prepended[0].children[0].href, es + '?back_id=' + uid(1));
+  assert.equal(richBoth.prepended[0].children[1].getAttribute('data-trial-notice'), 'campus');
+  assert.equal(richBoth.prepended[0].children[1].textContent, campusCopy);
+  const actionChildren = richBoth.actionEl.children;
+  assert.equal(actionChildren.map(c => c.tagName).join(','), 'BUTTON,DETAILS,P');
+  assert.equal(actionChildren[2].getAttribute('data-trial-notice'), 'campus');
+  assert.equal(actionChildren[2].textContent, campusCopy);
+
+  // 2) Recommendations-only (non-empty): shows details + one trial notice.
+  const richRecOnly = await openRich({cfg:{ask:false, recommendations:true, auto_expand:false}});
+  assert.equal(richRecOnly.prepended.length, 0);
+  assert.equal(richRecOnly.actionEl.children.map(c => c.tagName).join(','), 'DETAILS,P');
+  assert.equal(richRecOnly.actionEl.children[1].textContent, campusCopy);
+
+  // 3) Recommendations-only with empty animations: no trial notice rendered (keeps empty zone clean).
+  const richEmptyRec = await openRich({cfg:{ask:false, recommendations:true, auto_expand:false}, animations:[]});
+  assert.equal(richEmptyRec.actionEl.children.length, 0);
+
+  // 4) Both ask and recommendations disabled: no return bar, no trial notice.
+  const richOff = await openRich({cfg:{ask:false, recommendations:false}});
+  assert.equal(richOff.prepended.length, 0);
+  assert.equal(richOff.actionEl.children.length, 0);
 })().catch(err=>{console.error(err);process.exitCode=1;});

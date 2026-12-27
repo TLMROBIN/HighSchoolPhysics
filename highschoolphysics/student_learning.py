@@ -1238,8 +1238,8 @@ def _original_page(c, user, params, base_path):
         body += '<details><summary>查看参考答案与解析</summary>%s</details>' % solution
     return ('<section class="panel learning student-workspace"><article class="student-practice">'
             '<a class="daily-go" href="%s">← 返回列表</a><h2>%s</h2><p>原题回看 · 只读</p>%s%s%s'
-            '</article></section><link rel="stylesheet" href="assets/student-learning.css?v=challenge-v1">'
-            '<script src="assets/student-learning.js?v=challenge-v2" defer></script>'
+            '</article></section><link rel="stylesheet" href="assets/student-learning.css?v=challenge-v2">'
+            '<script src="assets/student-learning.js?v=challenge-v3" defer></script>'
             % (esc(back), esc(title), result, body, related))
 
 
@@ -1291,6 +1291,15 @@ def _bank_page_numbers(current, total):
         pages.append(None)
     pages.append(total)
     return pages
+
+
+DRILL_TRIAL_NOTICE = (
+    '<p class="trial-notice trial-notice-drill" data-trial-notice="drill">'
+    '<span class="trial-badge">试行版</span>'
+    '<span class="trial-notice-sep">：</span>'
+    '<span class="trial-notice-text">新功能刚上线，可能还不稳定，如遇异常欢迎反馈。</span>'
+    '</p>'
+)
 
 
 def integration_buttons(kind,qid,record='',label=''):
@@ -1991,7 +2000,7 @@ def page(repo,user,params,base_path=''):
         else:
             guidance='还想多练一道？' if module=='home' else ''
         if guidance:
-            out.append('<aside class="drill drill-guide"><p>'+guidance+'</p><a href="/app?module=drill">按知识点和难度练习</a></aside>')
+            out.append('<aside class="drill drill-guide"><p>'+guidance+'</p><a href="/app?module=drill">按知识点和难度练习</a>'+DRILL_TRIAL_NOTICE+'</aside>')
     wk_catalog = None
     if wid or module == 'wrong':
         from .weak_knowledge import catalog as weak_catalog, catalog_script as weak_catalog_script
@@ -2001,7 +2010,7 @@ def page(repo,user,params,base_path=''):
         back = 'today' if back_today else 'bank'
         out.append(_practice_navigation(params, 'trial', t['id'], back) + _similar_origin(c, user, t['id'], back))
         if t['source'] in ('self','studyagent','edusimu'):
-            out.append('<section class="drill" data-drill="'+esc(t['id'])+'"><p role="status">正在打开练习…</p></section>')
+            out.append('<section class="drill" data-drill="'+esc(t['id'])+'">'+DRILL_TRIAL_NOTICE+'<p role="status">正在打开练习…</p></section>')
         else:
             out.append(practice(repo,user,t,base_path,'app?module=today' if back_today else 'app?module=bank'))
             out.append(integration_buttons('trial',t['question_id'],t['id']))
@@ -2019,7 +2028,7 @@ def page(repo,user,params,base_path=''):
         out.append(group_practice(repo,user,w,base_path,next_url,catalog_items=wk_catalog))
         out.extend(integration_buttons('wrong',m['question_id'],m['id'],m['part_label']) for m in w['members'])
     elif module=='drill' and allow_drill:
-        out.append('<section class="drill" data-drill=""><h2>按知识点和难度练习</h2><p role="status">正在读取知识点…</p></section>')
+        out.append('<section class="drill" data-drill=""><h2>按知识点和难度练习</h2>'+DRILL_TRIAL_NOTICE+'<p role="status">正在读取知识点…</p></section>')
     elif module=='today':
         from .daily import render as daily_render
         out.append(daily_render(repo,user,all_wrongs,due_all,params))
@@ -2040,6 +2049,6 @@ def page(repo,user,params,base_path=''):
     if wk_catalog is not None:
         out.append(weak_catalog_script(wk_catalog))
     out.append('<link rel="stylesheet" href="assets/diagnosis.css?v=20261210-feedback-v1"><script src="assets/diagnosis.js?v=20261215-question-reports-v2" defer></script>')
-    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=challenge-v1"><script src="assets/student-learning.js?v=challenge-v2" defer></script>')
+    out.append('</section><link rel="stylesheet" href="assets/student-learning.css?v=challenge-v2"><script src="assets/student-learning.js?v=challenge-v3" defer></script>')
     from .learning_views import footer
     return ''.join(out)+footer()

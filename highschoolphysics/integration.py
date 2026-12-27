@@ -809,13 +809,13 @@ def launch(handler, c, user, parsed):
         handler._send_html(
             '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<link rel="stylesheet" href="/assets/student-learning.css"><title>正在打开练习</title>'
+            '<link rel="stylesheet" href="/assets/student-learning.css?v=challenge-v2"><title>正在打开练习</title>'
             '<body><main class="drill" data-campus-launch="' + escape(env("PUBLIC_ORIGIN"), quote=True) + '"'
             + (' data-campus-only="1"' if campus_only else '')
             + (' data-campus-switched="1"' if switched else '') +
             '><p role="status">正在核对练习…</p><a href="/app">返回首页</a></main>'
             '<script src="/assets/campus-owner.js?v=2"></script>'
-            '<script src="/assets/campus-navigation.js?v=integration-v141-6"></script></body></html>',
+            '<script src="/assets/campus-navigation.js?v=integration-v141-7"></script></body></html>',
             no_store=True,
         )
         return True

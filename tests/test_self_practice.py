@@ -699,3 +699,38 @@ class Practice(unittest.TestCase):
             self.assertEqual("learn", c.execute("select purpose from student_personal_redos").fetchone()[0])
         after = snapshot()
         self.assertEqual([], [k for k in before if before[k] != after[k]])
+
+    def test_drill_trial_notice_and_asset_versions(self):
+        notice_text = "新功能刚上线，可能还不稳定，如遇异常欢迎反馈。"
+        drill_html = sl.page(self.repo, self.user, {"module": ["drill"]})
+        self.assertIn('data-trial-notice="drill"', drill_html)
+        self.assertIn("试行版", drill_html)
+        self.assertIn(notice_text, drill_html)
+        self.assertIn("assets/student-learning.css?v=challenge-v2", drill_html)
+        self.assertIn("assets/student-learning.js?v=challenge-v3", drill_html)
+
+        tid = self.start()
+        trial_html = sl.page(self.repo, self.user, {"trial": [tid]})
+        self.assertIn('data-trial-notice="drill"', trial_html)
+        self.assertIn(notice_text, trial_html)
+
+        home_html = sl.page(self.repo, self.user, {"module": ["home"]})
+        self.assertIn("drill-guide", home_html)
+        self.assertIn('data-trial-notice="drill"', home_html)
+
+        # Conventional pages & historical pages must not display the drill trial notice.
+        for mod in ("history", "bank"):
+            html = sl.page(self.repo, self.user, {"module": [mod]})
+            self.assertNotIn("data-trial-notice", html)
+
+        # Legacy bank trial must not display the self-practice drill trial notice.
+        bank_trial = sl.api(self.repo, self.user, "bank-start", dict(question_id=self.q, request_key="legacy-bank"))
+        bank_tid = bank_trial["url"].split("trial=", 1)[1]
+        legacy_html = sl.page(self.repo, self.user, {"trial": [bank_tid]})
+        self.assertNotIn('data-trial-notice="drill"', legacy_html)
+
+        # Disabled self-practice must not render drill entry or trial notice on home/today.
+        with patch.dict(os.environ, HSP_SELF_PRACTICE_ENABLED="0"):
+            disabled_home = sl.page(self.repo, self.user, {"module": ["home"]})
+            self.assertNotIn("drill-guide", disabled_home)
+            self.assertNotIn("data-trial-notice", disabled_home)

@@ -733,6 +733,18 @@ window.HSPUUID = function () {
     (parent || drill).append(node);
     return node;
   };
+  const trialNotice = () => {
+    const note = make('p');
+    note.className = 'trial-notice trial-notice-drill';
+    note.setAttribute('data-trial-notice', 'drill');
+    const badge = make('span', '试行版', note);
+    badge.className = 'trial-badge';
+    const sep = make('span', '：', note);
+    sep.className = 'trial-notice-sep';
+    const text = make('span', '新功能刚上线，可能还不稳定，如遇异常欢迎反馈。', note);
+    text.className = 'trial-notice-text';
+    return note;
+  };
   const button = (label, action, secondary) => {
     const b = make('button',label);
     b.type = 'button';
@@ -784,6 +796,7 @@ window.HSPUUID = function () {
     send('filters',null,data=>{
       drill.textContent='';
       make('h2','按知识点和难度练习');
+      trialNotice();
       const code=make('select',null,make('label','知识点'));
       code.add(new Option('请选择知识范围',''));
       data.nodes.forEach(n=>code.add(new Option('　'.repeat(n.level-1)+n.name,n.code)));
@@ -825,6 +838,7 @@ window.HSPUUID = function () {
     drill.textContent='';
     if (!d.trial) {
       history.replaceState(null,'',base+'/app?module=drill');
+      trialNotice();
       message('这组题已练完，换个难度或扩大知识范围');
       button('重新选择',choose);
       return;
@@ -837,6 +851,7 @@ window.HSPUUID = function () {
       ? session.dataset.campusParent : null;
     history.replaceState(null,'',base+'/app?trial='+t.trial_id+(nav?'&nav_id='+nav:''));
     make('h2',bands[t.band]+(t.estimated?'（预估）':''));
+    trialNotice();
     formula(t.stem_html);
     if (d.state==='skipped') {message('本题已跳过。');button('选择知识点',choose);return;}
     const links=make('div');
@@ -2198,6 +2213,13 @@ window.HSPUUID = function () {
     </div>`;
   }
 
+  const CHALLENGE_TRIAL_NOTICE_HTML =
+    '<p class="trial-notice trial-notice-challenge" data-trial-notice="challenge">' +
+    '<span class="trial-badge">试行版</span>' +
+    '<span class="trial-notice-sep">：</span>' +
+    '<span class="trial-notice-text">新功能刚上线，可能还不稳定，如遇异常欢迎反馈。</span>' +
+    '</p>';
+
   function renderChallenge(focusTarget) {
     if (!state.active || !state.hostEl) return;
     const host = state.hostEl;
@@ -2224,6 +2246,7 @@ window.HSPUUID = function () {
           ${tabs.map(t => `<button type="button" role="tab" aria-selected="${state.tab === t.id ? 'true' : 'false'}" data-ch-tab="${esc(t.id)}">${esc(t.label)}</button>`).join('')}
         </div>
       </header>
+      ${state.enabled ? CHALLENGE_TRIAL_NOTICE_HTML : ''}
       ${renderErrorBanner()}
       <p class="challenge-status-line" role="status" aria-live="polite">${esc(state.statusText)}</p>
       ${body}`;
@@ -2519,7 +2542,7 @@ window.HSPUUID = function () {
       const aside = document.createElement('div');
       aside.className = 'challenge-today-empty';
       aside.dataset.challengeEntry = 'today-empty';
-      aside.innerHTML = `<p>今天没有到期错题？可以选一个知识点，直接挑战一道已入库新题（不改变原有复习计划）。</p><button type="button" data-ch-open-today>选个知识点，练一道</button>`;
+      aside.innerHTML = `<p>今天没有到期错题？可以选一个知识点，直接挑战一道已入库新题（不改变原有复习计划）。</p><button type="button" data-ch-open-today>选个知识点，练一道</button>${CHALLENGE_TRIAL_NOTICE_HTML}`;
       aside.querySelector('[data-ch-open-today]').addEventListener('click', () => {
         openAutonomous({ returnUrl: location.href, returnLabel: '返回今日任务' });
       });
@@ -2582,17 +2605,17 @@ window.HSPUUID = function () {
 
     if (!refs.length) {
       // Unsaved / pending / withdrawn source: only allow autonomous node selection (A02)
-      box.innerHTML = `<p>想再练一道巩固吗？这道题的订正记录暂时无法直接匹配新题，可以自己选一个知识点来练。</p><button type="button" class="secondary" data-ch-corr-auto>自己选知识点练一道</button>`;
+      box.innerHTML = `<p>想再练一道巩固吗？这道题的订正记录暂时无法直接匹配新题，可以自己选一个知识点来练。</p><button type="button" class="secondary" data-ch-corr-auto>自己选知识点练一道</button>${CHALLENGE_TRIAL_NOTICE_HTML}`;
       box.querySelector('[data-ch-corr-auto]').addEventListener('click', () => {
         openAutonomous({ returnUrl: nextHref, returnLabel: '继续刚才的复习' });
       });
     } else if (refs.length === 1) {
-      box.innerHTML = `<p>原题订正已保存，要不要换一道同知识点的新题检验一下？</p><button type="button" class="secondary" data-ch-corr-start>换道新题试试</button>`;
+      box.innerHTML = `<p>原题订正已保存，要不要换一道同知识点的新题检验一下？</p><button type="button" class="secondary" data-ch-corr-start>换道新题试试</button>${CHALLENGE_TRIAL_NOTICE_HTML}`;
       box.querySelector('[data-ch-corr-start]').addEventListener('click', () => {
         openFromCorrection(refs[0], { returnUrl: nextHref, returnLabel: '继续刚才的复习' });
       });
     } else {
-      box.innerHTML = `<p>原题订正已保存，选择要检验的小问换道新题试试：</p><div class="challenge-corr-parts">${refs.map((r, idx) => `<button type="button" class="secondary" data-ch-corr-idx="${idx}">换道新题 · ${esc(r.label || ('小问 ' + (idx + 1)))}</button>`).join('')}</div>`;
+      box.innerHTML = `<p>原题订正已保存，选择要检验的小问换道新题试试：</p><div class="challenge-corr-parts">${refs.map((r, idx) => `<button type="button" class="secondary" data-ch-corr-idx="${idx}">换道新题 · ${esc(r.label || ('小问 ' + (idx + 1)))}</button>`).join('')}</div>${CHALLENGE_TRIAL_NOTICE_HTML}`;
       box.querySelectorAll('[data-ch-corr-idx]').forEach(btn => {
         btn.addEventListener('click', () => {
           const ref = refs[Number(btn.dataset.chCorrIdx)];

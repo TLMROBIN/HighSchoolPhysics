@@ -993,6 +993,122 @@ async function testApiAlignmentDetails() {
   console.log('PASS 10: hsp-api.md alignment details (difficulty_band, source_difficulty_unrated, existing_wrong_id, withdrawn history, actions-driven)');
 }
 
+async function testTrialNoticesForChallengeAndDrill() {
+  const trialText = '新功能刚上线，可能还不稳定，如遇异常欢迎反馈。';
+
+  // 1) Disabled challenge hides trial notice everywhere (including #challenge fallback view)
+  const hOff = createHarness({
+    includeBank: true,
+    includeTodayEmpty: true,
+    hash: '#challenge',
+    fetchHandler: async () => ({ status: 403, json: { ok: false, error: { code: 'disabled', message: '新题挑战未启用', retryable: false } } }),
+  });
+  await hOff.waitReady();
+  assert.equal(hOff.ws.querySelector('[data-trial-notice="challenge"]'), null);
+  const offHost = hOff.ws.querySelector('[data-challenge-host]');
+  if (offHost) assert.doesNotMatch(offHost.innerHTML, /data-trial-notice="challenge"/);
+
+  // 2) Enabled challenge displays trial notice in today-empty entry, correction entry, and main panel
+  const hOn = createHarness({
+    includeBank: true,
+    includeTodayEmpty: true,
+    fetchHandler: async ({ url }) => {
+      if (url === '/api/learning/challenge/options') {
+        return { result: { enabled: true, nodes: [{ code: 'K.1', name: '牛顿第二定律' }] } };
+      }
+      throw new Error('Unexpected ' + url);
+    },
+  });
+  await hOn.waitReady();
+  const todayEntry = hOn.ws.querySelector('[data-challenge-entry="today-empty"]');
+  assert.ok(todayEntry);
+  assert.match(todayEntry.innerHTML, /data-trial-notice="challenge"/);
+  assert.match(todayEntry.innerHTML, /试行版/);
+  assert.match(todayEntry.innerHTML, new RegExp(trialText));
+
+  const article = new MiniEl('article');
+  const nextLink = new MiniEl('a');
+  nextLink.href = 'app?practice=w2&back=today';
+  article.append(nextLink);
+  hOn.win.HSPChallenge.attachCorrectionEntry(article, {}, { outcome: 'correct', correction: { kind: 'exam_redo', id: 'r1' } }, nextLink);
+  const corrBox = article.querySelector('.challenge-correction-box');
+  assert.ok(corrBox);
+  assert.match(corrBox.innerHTML, /data-trial-notice="challenge"/);
+  assert.match(corrBox.innerHTML, new RegExp(trialText));
+
+  await hOn.win.HSPChallenge.openNode('K.1');
+  const host = hOn.ws.querySelector('[data-challenge-host]');
+  assert.match(host.innerHTML, /data-trial-notice="challenge"/);
+  assert.match(host.innerHTML, /试行版/);
+  assert.match(host.innerHTML, new RegExp(trialText));
+
+  // 3) Self-practice drill panel renders trial notice in both choose() and show() views
+  function makeDrillEl(tag) {
+    const el = new MiniEl(tag);
+    el.add = opt => el.children.push(opt);
+    return el;
+  }
+  async function runDrillCase(drillId, handler) {
+    const drill = makeDrillEl('section');
+    drill.dataset.drill = drillId;
+    const body = makeDrillEl('body');
+    body.dataset.basePath = '/physics';
+    const doc = {
+      body,
+      documentElement: { style: { setProperty() {} } },
+      querySelector: sel => sel === '[data-drill]' ? drill : null,
+      querySelectorAll: () => [],
+      createElement: tag => makeDrillEl(tag),
+      addEventListener() {},
+    };
+    const loc = { href: 'http://test.local/physics/app?module=drill', pathname: '/physics/app', search: '?module=drill', hash: '' };
+    const win = {
+      location: loc,
+      history: { replaceState() {}, pushState() {} },
+      document: doc,
+      innerHeight: 800,
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      addEventListener() {},
+      dispatchEvent() {},
+      HSPUUID: () => 'req-drill-1',
+    };
+    const ctx = {
+      window: win, document: doc, location: loc, history: win.history,
+      matchMedia: win.matchMedia, addEventListener() {}, innerHeight: 800,
+      crypto: { getRandomValues(arr) { for (let i = 0; i < arr.length; i++) arr[i] = i + 1; return arr; } },
+      URL, URLSearchParams, CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+      Option: class { constructor(t, v) { this.text = t; this.value = v; } },
+      sessionStorage: createStorage(), localStorage: createStorage(),
+      fetch: async url => ({ ok: true, status: 200, json: async () => handler(url) }),
+      console, setTimeout, clearTimeout,
+    };
+    vm.createContext(ctx);
+    vm.runInContext(studentJs, ctx);
+    await new Promise(r => setImmediate(r));
+    await new Promise(r => setImmediate(r));
+    const readText = node => node.children.length ? node.children.map(readText).join('') : (node.textContent || '');
+    return { drill, readText };
+  }
+
+  const drillChoose = await runDrillCase('', () => ({ nodes: [{ code: 'K.1', level: 1, name: '力学' }], bands: ['basic'] }));
+  const chooseNote = drillChoose.drill.children.find(c => c.getAttribute('data-trial-notice') === 'drill');
+  assert.ok(chooseNote, 'choose() renders drill trial notice');
+  assert.equal(drillChoose.readText(chooseNote), '试行版：' + trialText);
+
+  const drillShow = await runDrillCase('t-1', () => ({
+    state: 'open',
+    trial: {
+      trial_id: 't-1', question_id: 'q-1', version: 1, band: 'basic', estimated: false,
+      question_type: 'single_choice', stem_html: '<p>题干</p>', options: [{ key: 'A' }],
+    },
+  }));
+  const showNote = drillShow.drill.children.find(c => c.getAttribute('data-trial-notice') === 'drill');
+  assert.ok(showNote, 'show() renders drill trial notice');
+  assert.equal(drillShow.readText(showNote), '试行版：' + trialText);
+
+  console.log('PASS 11: trial-edition notice shown in challenge panel, entry cards, and drill panel without leaking when disabled');
+}
+
 (async () => {
   await testDisabledHidesAllEntriesAndNoFallback();
   await testPhysicsPrefixAndAssetNormalization();
@@ -1004,7 +1120,8 @@ async function testApiAlignmentDetails() {
   await testWrongBookCollectedAndAlreadyPresent();
   testStarmapChallengeEntryRules();
   await testApiAlignmentDetails();
-  console.log('ALL CHALLENGE UI NODE TESTS PASSED (10/10)');
+  await testTrialNoticesForChallengeAndDrill();
+  console.log('ALL CHALLENGE UI NODE TESTS PASSED (11/11)');
 })().catch(err => {
   console.error(err);
   process.exit(1);
