@@ -4,7 +4,7 @@ import base64
 from contextlib import contextmanager
 import json
 
-from . import learning_graph_storage as storage
+from . import learning_graph_storage as storage, response_media
 from .security import hash_password
 
 
@@ -157,7 +157,8 @@ def _rows(conn, table):
     for item in conn.execute(sql):
         row = dict(item)
         if table == "exam_assets":
-            row["png"] = base64.b64encode(row["png"]).decode("ascii")
+            raw = response_media.read_image(response_media.root_for_connection(conn), row["png"])
+            row["png"] = base64.b64encode(raw).decode("ascii")
         if table == "users":
             row["password_hash"] = "<redacted>"
         yield row

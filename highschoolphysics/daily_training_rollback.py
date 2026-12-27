@@ -5,6 +5,7 @@ import hashlib
 import json
 import sqlite3
 
+from . import response_media
 from .errors import StateConflict
 from .response_workflow import digest, identifier
 
@@ -45,6 +46,15 @@ def decoded(text):
     return tuple(base64.b64decode(value["blob"]) if isinstance(value, dict) else value for value in json.loads(text))
 
 
+def row_hash(values):
+    return hashlib.sha256(encoded(values, True).encode()).hexdigest()
+
+
+def original_asset(root, columns, values):
+    image = columns.index("png")
+    return (*values[:image], response_media.read_image(root, values[image]), *values[image + 1:])
+
+
 def shape(conn, table):
     info = conn.execute(f"pragma table_info({quoted(table)})").fetchall()
     cols = [row["name"] for row in info]
@@ -60,18 +70,28 @@ def _fields(ref, columns):
 def journal(conn, user, batch):
     """Keep row deltas in the same transactions as existing domain mutations."""
     conn.create_function("daily_pack", -1, lambda *args: encoded(args))
-    conn.create_function("daily_hash", -1, lambda *args: hashlib.sha256(encoded(args, True).encode()).hexdigest())
+    conn.create_function("daily_hash", -1, lambda *args: row_hash(args))
+    media_root = response_media.root_for_connection(conn)
     active = []
     try:
         for table in sorted(TRACKED):
             cols, pk = shape(conn, table)
             if not cols:
                 raise StateConflict(f"日常训练需要当前数据库结构 ({table})")
+            pack, hash_row = "daily_pack", "daily_hash"
+            if table == "exam_assets":
+                # Keep prior row hashes and archived before-images independent of storage format.
+                asset_cols = tuple(cols)
+                conn.create_function("daily_pack_asset", -1,
+                                     lambda *args: encoded(original_asset(media_root, asset_cols, args)))
+                conn.create_function("daily_hash_asset", -1,
+                                     lambda *args: row_hash(original_asset(media_root, asset_cols, args)))
+                pack, hash_row = "daily_pack_asset", "daily_hash_asset"
             for action in ACTIONS:
                 name = f"daily_log_{table}_{action}"
                 row = "old" if action == "delete" else "new"
-                before = "null" if action == "insert" else f"daily_pack({_fields('old', cols)})"
-                after = "null" if action == "delete" else f"daily_hash({_fields('new', cols)})"
+                before = "null" if action == "insert" else f"{pack}({_fields('old', cols)})"
+                after = "null" if action == "delete" else f"{hash_row}({_fields('new', cols)})"
                 archive = f"daily_pack({_fields('new', cols)})" if action == "insert" and table in IMMUTABLE_HISTORY else "null"
                 columns = literal(json.dumps(cols, ensure_ascii=False))
                 conn.execute(f"""create temp trigger {quoted(name)} after {action} on main.{quoted(table)}
@@ -134,7 +154,10 @@ def _undo(conn, delta, allowed):
         raise StateConflict(f"数据库结构已变化 ({table})")
     values = decoded(delta["key"])
     current = _row(conn, table, pk, values)
-    observed = hashlib.sha256(encoded(tuple(current), True).encode()).hexdigest() if current else None
+    fields = tuple(current) if current else None
+    if fields is not None and table == "exam_assets":
+        fields = original_asset(response_media.root_for_connection(conn), cols, fields)
+    observed = row_hash(fields) if fields is not None else None
     if observed != delta["after"]:
         raise StateConflict(f"检测到后续修改 ({table})")
     before = decoded(delta["old"]) if delta["old"] else None

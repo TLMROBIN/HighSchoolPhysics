@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager, ExitStack
 from datetime import date
+from itertools import zip_longest
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 
+from . import response_media
 from .batch_files import Halt, atomic_json, check_lock, digest_file, locked, sync_directory
 
 
@@ -28,7 +30,8 @@ COPY_PAGES = 128
 SIDECARS = ("-wal", "-shm", "-journal")
 DEFAULTS = dict(rate_mib_s=12, copy_seconds=2100, stall_seconds=240,
                 open_seconds=15, finalize_journal_seconds=180,
-                integrity_check_seconds=900, graph_check_seconds=1800, sha256_seconds=600, manifest_seconds=30)
+                integrity_check_seconds=900, graph_check_seconds=1800, sha256_seconds=600,
+                media_seconds=1800, compact_seconds=1800, manifest_seconds=30)
 
 
 class BackupRun:
@@ -253,20 +256,85 @@ def create_copy(source, destination, *, run, prepare=None):
         if prepare:
             prepare(temp)
         else:
-            with run.phase("manifest") as check:
-                os.link(temp, destination)
-                try:
-                    sync_directory(destination.parent)
+            publish_copy(temp, destination, run=run)
+
+
+def publish_copy(temp, destination, *, run):
+    with run.phase("manifest") as check:
+        os.link(temp, destination)
+        try:
+            sync_directory(destination.parent)
+            check()
+        except BaseException:
+            destination.unlink()
+            raise
+
+
+def compact_copy(source, destination, *, run):
+    """Reclaim free pages in a separate restore while retaining SQLite row IDs."""
+    with tempfile.TemporaryDirectory(prefix=".compact-", dir=destination.parent) as directory:
+        temp = Path(directory) / "snapshot.sqlite3"
+        temp.touch(mode=0o600)
+        with run.phase("compact") as check, database(source) as incoming, sqlite_deadline(incoming, check):
+            # mode=ro protects the archived source. VACUUM INTO needs an output writer.
+            incoming.execute("pragma query_only=off")
+            incoming.execute("vacuum into ?", (str(temp),))
+            incoming.execute("pragma query_only=on")
+            with database(temp) as outgoing, sqlite_deadline(outgoing, check):
+                for name, sql in incoming.execute("""select name,sql from sqlite_master
+                    where type='table' and name not like 'sqlite_%'"""):
+                    if re.search(r"\bWITHOUT\s+ROWID\b", sql, re.IGNORECASE):
+                        continue
+                    quoted = '"' + name.replace('"', '""') + '"'
+                    query = f"select rowid from {quoted} order by rowid"
+                    if any(left != right for left, right in zip_longest(
+                        incoming.execute(query), outgoing.execute(query)
+                    )):
+                        raise Halt("压缩恢复改变了 SQLite 行编号")
                     check()
-                except BaseException:
-                    destination.unlink()
-                    raise
+                if response_media.snapshot_references(incoming) != response_media.snapshot_references(outgoing):
+                    raise Halt("压缩恢复改变了答卷图片引用")
+            with temp.open("rb") as stream:
+                os.fsync(stream.fileno())
+        verify_copy(temp, run=run)
+        publish_copy(temp, destination, run=run)
+
+
+def copy_media(snapshot, destination, *, run, source=None):
+    added = 0
+    with run.phase("media") as check:
+        with database(snapshot) as conn, sqlite_deadline(conn, check):
+            references = response_media.snapshot_references(conn)
+        for ref in sorted(references):
+            check()
+            started = time.monotonic()
+            try:
+                response_media.load_object(destination, ref, durable=source is not None)
+            except FileNotFoundError:
+                if source is None:
+                    raise Halt("恢复点的答卷图片缺失") from None
+                try:
+                    stored, _ = response_media.load_object(source, ref)
+                except FileNotFoundError:
+                    raise Halt("答卷图片源文件缺失") from None
+                added += response_media.publish_object(destination, ref, stored)
+                finish = started + len(stored) / MIB / run.settings["rate_mib_s"]
+                while time.monotonic() < finish:
+                    check()
+                    time.sleep(min(1, max(0, finish - time.monotonic())))
+    return len(references), added
+
+
+def manifest_kind(kind, media_objects):
+    # Older standalone restore programs must reject points that require media.
+    return kind + "+response-media-v1" if media_objects else kind
 
 
 class Maintenance:
-    def __init__(self, source, root):
+    def __init__(self, source, root, *, expect_source=None):
         source = source.resolve() if source is not None else None
         self.source, self.root = source, root.resolve()
+        self.media = self.root / response_media.BACKUP_DIR
         state = self.root / "maintenance.json"
         if source is None:
             if not state.is_file() or state.is_symlink():
@@ -279,7 +347,9 @@ class Maintenance:
             return
         stat = source.stat()
         self.owner = [str(source), stat.st_dev, stat.st_ino]
-        if state.exists():
+        if expect_source is not None and expect_source != f"{stat.st_dev}:{stat.st_ino}":
+            raise Halt("主库身份与切换记录不符")
+        if os.path.lexists(state):
             if state.is_symlink() or json.loads(state.read_text()) != self.owner:
                 raise Halt("维护目录已绑定其他主库")
         else:
@@ -290,7 +360,8 @@ class Maintenance:
         if path.is_symlink() or meta.is_symlink() or not path.is_file() or not meta.is_file():
             return False
         record = json.loads(meta.read_text())
-        return (isinstance(record, dict) and record.get("kind") == kind and record.get("owner") == self.owner
+        kinds = (kind, manifest_kind(kind, 1)) if kind in ("daily", "migration") else (kind,)
+        return (isinstance(record, dict) and record.get("kind") in kinds and record.get("owner") == self.owner
                 and record.get("file") == path.name and record.get("sha256") == (run.digest(path) if run else digest_file(path)))
 
     def eligible(self, *, run=None):
@@ -305,11 +376,14 @@ class Maintenance:
         return result
 
     def verified(self, path, kind, *, run=None):
+        run = run or BackupRun()
         if any(path.with_name(path.name + suffix).exists() for suffix in SIDECARS) or not self.exists(
                 path, kind, run=run):
             return False
         verify_copy(path, run=run)
-        return True
+        count, _ = copy_media(path, self.media, run=run)
+        record = json.loads(path.with_suffix(".json").read_text())
+        return record.get("kind") == manifest_kind(kind, count) and record.get("media_objects", 0) == count
 
     @staticmethod
     def removable(path):
@@ -339,6 +413,21 @@ class Maintenance:
         path = self.root / name
         meta = path.with_suffix(".json")
         pending = self.root / f".pending-{name}.json"
+        count = added = 0
+
+        def point_record(copy, media_objects):
+            record = dict(kind=manifest_kind(kind, media_objects), owner=self.owner,
+                          file=name, sha256=run.digest(copy))
+            if media_objects:
+                record["media_objects"] = media_objects
+            return record
+
+        def check_source():
+            stat = self.source.stat()
+            if [stat.st_dev, stat.st_ino] != self.owner[1:] or os.path.lexists(str(self.source) + ".graph-pending"):
+                raise Halt("主库已更换或切换尚未完成")
+
+        check_source()
 
         def publish(record, temp=None):
             # A crash between the data link and final manifest leaves a recoverable
@@ -352,6 +441,7 @@ class Maintenance:
                         sync_directory(path.parent)
                     check()
                     check_lock(self.root)
+                    check_source()
                     os.link(pending, meta)
                     linked_manifest = True
                     sync_directory(path.parent)
@@ -366,20 +456,25 @@ class Maintenance:
         has_pending = pending.is_file() and not pending.is_symlink()
         if path.is_file() and not path.is_symlink() and not os.path.lexists(meta) and has_pending:
             record = json.loads(pending.read_text())
-            expected = dict(kind=kind, owner=self.owner, file=name, sha256=run.digest(path))
-            if record != expected or any(path.with_name(path.name + suffix).exists() for suffix in SIDECARS):
+            if any(path.with_name(path.name + suffix).exists() for suffix in SIDECARS):
                 raise Halt("中断副本与待发布凭据不匹配，已保留")
             verify_copy(path, run=run)
+            count, _ = copy_media(path, self.media, run=run)
+            if record != point_record(path, count):
+                raise Halt("中断副本与待发布凭据不匹配，已保留")
             publish(record)
         elif os.path.lexists(path) or os.path.lexists(meta):
             if not self.verified(path, kind, run=run):
                 raise Halt("同名文件缺少有效受管凭据，已保留")
+            count = json.loads(meta.read_text()).get("media_objects", 0)
         else:
             if pending.is_symlink():
                 raise Halt("待发布凭据不是受管文件")
 
             def prepare(temp):
-                publish(dict(kind=kind, owner=self.owner, file=name, sha256=run.digest(temp)), temp)
+                nonlocal count, added
+                count, added = copy_media(temp, self.media, run=run, source=response_media.root_for_db(self.source))
+                publish(point_record(temp, count), temp)
 
             create_copy(self.source, path, run=run, prepare=prepare)
         pending.unlink(missing_ok=True)
@@ -388,14 +483,17 @@ class Maintenance:
             eligible = self.eligible(run=run)
             if path not in eligible[:2]:
                 raise Halt("本次备份不是最新两个已验证点之一，保留既有备份")
-            if len(eligible) > 2:
-                with tempfile.TemporaryDirectory(prefix=".restore-check-", dir=self.root.parent) as directory:
-                    self.restore(name, Path(directory) / "school.sqlite3", run=run)
-                for old in eligible[2:]:
-                    (removed if self.remove(old, "daily", run=run) else protected).append(old.name)
-        return dict(backup=str(path), verified=True, retained=path.exists(), removed=removed, protected=protected)
+            # Exercise the new store on its first day, before it has anything to retire.
+            with tempfile.TemporaryDirectory(prefix=".restore-check-", dir=self.root.parent) as directory:
+                self.restore(name, Path(directory) / "school.sqlite3", run=run)
+            check_source()
+            for old in eligible[2:]:
+                (removed if self.remove(old, "daily", run=run) else protected).append(old.name)
+        check_source()
+        return dict(backup=str(path), verified=True, retained=path.exists(), removed=removed,
+                    protected=protected, media_objects=count, media_new_bytes=added)
 
-    def restore(self, name, output, *, run=None):
+    def restore(self, name, output, *, run=None, compact=False):
         run = run or BackupRun()
         if DAY_NAME.fullmatch(name):
             kind = "daily"
@@ -412,8 +510,13 @@ class Maintenance:
             raise Halt("恢复目标须位于备份目录之外的 0700 私有目录")
         if any(os.path.lexists(str(output) + suffix) for suffix in ("", *SIDECARS)):
             raise Halt("恢复目标或同名 SQLite 旁文件已存在")
-        create_copy(point, output, run=run)
-        return dict(restored=str(output), backup=name, verified=True)
+        # Publish no SQLite filename until all of its media are independently present.
+        count, _ = copy_media(point, response_media.root_for_db(output), run=run, source=self.media)
+        if compact:
+            compact_copy(point, output, run=run)
+        else:
+            create_copy(point, output, run=run)
+        return dict(restored=str(output), backup=name, verified=True, media_objects=count)
 
     def scratch(self, label):
         copies = self.eligible()
@@ -431,6 +534,7 @@ class Maintenance:
                 stream.flush()
                 os.fsync(stream.fileno())
             verify_copy(Path(temp_name))
+            copy_media(Path(temp_name), response_media.root_for_db(path), run=BackupRun(), source=self.media)
             os.link(temp_name, path)
             atomic_json(meta, dict(kind="scratch", owner=self.owner, file=path.name, status="active",
                                    sha256=digest_file(path), recovery=copies[0].name, references=[]))
@@ -486,6 +590,7 @@ def main(argv=None):
     parser.add_argument("--store", type=Path, required=True)
     sub = parser.add_subparsers(dest="command", required=True)
     job = sub.add_parser("backup")
+    job.add_argument("--expect-source", metavar="DEVICE:INODE", help="核对本次切换后登记的主库身份")
     job.add_argument("--date", type=date.fromisoformat, default=date.today())
     job.add_argument("--before-migration", metavar="LABEL")
     job.add_argument("--rotate", action="store_true", help="隔离恢复成功后，保留最近两个已验证日备份")
@@ -495,6 +600,7 @@ def main(argv=None):
     restore = sub.add_parser("restore", help="从已验证恢复点生成全新的本机数据库文件")
     restore.add_argument("--from", dest="restore_from", required=True, metavar="BACKUP_FILENAME")
     restore.add_argument("--output", type=Path, required=True, metavar="NEW_SQLITE_FILE")
+    restore.add_argument("--compact", action="store_true", help="从已验证副本生成独立、紧凑的恢复库")
     args = parser.parse_args(argv)
     db, root = args.db.resolve() if args.db else None, args.store.resolve()
     label = getattr(args, "label", None) or getattr(args, "before_migration", None)
@@ -510,7 +616,7 @@ def main(argv=None):
         with locked(root):
             if root.stat().st_mode & 0o077:
                 raise Halt("备份目录权限过宽，请使用 0700")
-            maintenance = Maintenance(db, root)
+            maintenance = Maintenance(db, root, expect_source=getattr(args, "expect_source", None))
             if args.command == "backup":
                 result = maintenance.backup(args.date.isoformat(), args.before_migration, rotate=args.rotate)
             elif args.command == "scratch":
@@ -518,7 +624,7 @@ def main(argv=None):
             elif args.command == "finish-scratch":
                 result = maintenance.finish(args.label)
             elif args.command == "restore":
-                result = maintenance.restore(args.restore_from, args.output)
+                result = maintenance.restore(args.restore_from, args.output, compact=args.compact)
             else:
                 result = maintenance.cleanup(args.apply)
     except (Halt, OSError, sqlite3.Error, ValueError, KeyboardInterrupt) as exc:

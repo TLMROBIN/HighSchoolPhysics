@@ -55,13 +55,14 @@ class OnlineBackupTest(unittest.TestCase):
         self.assertFalse(list(self.store.glob(".pending-*")))
         self.assertFalse(list(self.store.glob(f"daily-{day}.*")))
 
-    def test_three_file_cli_real_rate_manifest_and_read_only_restore(self):
+    def test_standalone_cli_real_rate_manifest_and_read_only_restore(self):
         package = self.root / "package" / "highschoolphysics"
         package.mkdir(parents=True)
-        for file in ("__init__.py", "batch_files.py", "daily_training_maintenance.py"):
+        for file in ("__init__.py", "batch_files.py", "daily_training_maintenance.py",
+                     "learning_graph_storage.py", "response_media.py"):
             shutil.copyfile(Path(backup.__file__).parent / file, package / file)
         command = [sys.executable, "-B", "-S", "-m", "highschoolphysics.daily_training_maintenance"]
-        env = dict(os.environ, HSP_BACKUP_RATE_MIB_S="4")
+        env = dict(os.environ, HSP_BACKUP_RATE_MIB_S="4", PYTHONPATH="")
 
         def cli(*args):
             result = subprocess.run(command + list(args), cwd=package.parent, env=env,
@@ -77,7 +78,7 @@ class OnlineBackupTest(unittest.TestCase):
         point = Path(result["backup"])
         self.assertTrue(result["verified"] and result["retained"])
         self.assertEqual({row["stage"] for row in rows if row["event"] == "done"},
-                         {"open", "copy", "finalize_journal", "integrity_check", "sha256", "manifest"})
+                         {"open", "copy", "finalize_journal", "integrity_check", "sha256", "media", "manifest"})
         copy = next(row for row in rows if row["stage"] == "copy" and row["event"] == "done")
         # A final step is allowed to complete immediately, leaving a one-step burst.
         self.assertGreaterEqual(copy["stage_elapsed_s"], (point.stat().st_size / backup.MIB - .5) / 4 - .005)

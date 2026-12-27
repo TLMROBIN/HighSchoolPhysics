@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
-from highschoolphysics import learning_graph_storage as storage
+from highschoolphysics import learning_graph_storage as storage, response_media
 from highschoolphysics.batch_files import Halt, atomic_json, digest_file, sync_directory
 
 GRAPH = "learning_graph_releases"
@@ -562,6 +562,9 @@ def run(args):
         return verify_target(source, args.pending)
     stamp = fingerprint(source)
     with readonly(source) as src:
+        # Graph conversion copies SQLite alone. Inline any external media first.
+        if args.command in ("build", "resume", "reverse"):
+            require(not response_media.snapshot_references(src), "inline_response_media_before_conversion")
         data = inventory(src)
         if args.command == "inspect" or (args.command == "verify" and not args.target):
             require(args.version in (None, storage.schema_version(src)), "version_mismatch")

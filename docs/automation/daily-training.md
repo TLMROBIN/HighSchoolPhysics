@@ -34,6 +34,8 @@ python3 -m highschoolphysics.ingestion_pipeline daily-training /path/to/sources 
 
 ### Orca 调度命令
 
+**图谱换库或答卷外置**请先按[联合恢复说明](response-media-storage.md)更换独立维护包、受管目录和主库身份配置。下列旧包路径仅供查阅旧点，不能用于新库。
+
 将以下环境变量作为 Orca 任务配置项。路径须位于能够直接读取 SQLite 的同一台机器和本地文件系统。示例布局假定只读代码副本在 `/opt/hsp-backup-code`，真实 SQLite 在 `/srv/highschoolphysics/data/school.sqlite3`，任务用户拥有独立的 `/srv/hsp-private/backups`。这些是部署路径示例，调度前要用实际已核准的绝对路径替换，不能让任务自行寻找生产库。校内服务器已经以三文件代码包验证的实际路径是 `/home/yub/.local/share/hsp-recovery/code/2bd6dd4ee973f3ae`，私有日备份目录是 `/home/yub/.local/share/hsp-recovery/daily`，解释器是 `/usr/bin/python3`。源库路径由操作者显式指定。
 
 ```bash
@@ -49,7 +51,7 @@ exec "$HSP_BACKUP_PYTHON" -B -S -m highschoolphysics.daily_training_maintenance 
 
 可由 Orca 每日执行上面的 Bash 命令一次，以退出码 0 和 JSON 中的 `verified:true, retained:true` 为当日成功。失败退出码为 2，保留前次备份和任务日志再排查。任务使用已审查提交对应的代码副本和 Python 3.9+（带 sqlite3 及 POSIX 文件锁）；备份/恢复只依赖标准库，`-S` 可用于无应用依赖的环境，不需要应用部署、服务进程、管理员密码、模型或网络访问。任务账户需要源库和父目录的读取/遍历权限，以及备份目录的独占写权限和足够磁盘空间。备份目录须独立、权限为 `0700`。SQLite 以 `mode=ro`、`query_only=ON` 在线读取源库，应用在 WAL 模式运行时还需要 SQLite 对该库旁的 `-wal`、`-shm` 文件的访问条件。只读挂载上应保留并允许读取现有 WAL/SHM 文件，SQLite 版本须支持只读 WAL；文件缺失且 SQLite 无法创建时任务会失败。不得单独复制活跃源库文件或使用跳过 WAL 的 immutable 模式。
 
-每天复用同一天的合格副本。默认保留既有恢复点。经授权启用轮换时，将命令末尾改为 `backup --rotate`。当存在超过两份有效日备份时，入口先在备份目录的同级私有目录实际恢复本次备份并校验，通过后才保留最近两份有效受管日备份。调度账户须能在上级目录创建临时恢复目录，且磁盘须容纳新增备份与一份完整恢复副本。旧副本仍有 SQLite 会话时或旁边存在 `<数据库文件>.keep`、`<数据库文件>.lock` 时会受保护，可暂时超过两份。同名人工文件、额外的迁移前恢复点及核验失败对象均保留。日备份覆盖 SQLite 本身及库内的答题卡图片，外部文档存储和密钥目录需要与库单独管理恢复点。
+每天复用同一天的合格副本。默认保留既有恢复点。经授权启用轮换时，将命令末尾改为 `backup --rotate`。此版本从首份开始都在备份目录的同级私有目录实际恢复本次备份并校验，通过后才淘汰超过两份的较早有效受管日备份。调度账户须能在上级目录创建临时恢复目录，且磁盘须容纳新增备份与一份完整恢复副本。旧副本仍有 SQLite 会话时或旁边存在 `<数据库文件>.keep`、`<数据库文件>.lock` 时会受保护，可暂时超过两份。同名人工文件、额外的迁移前恢复点及核验失败对象均保留。启用答卷图片外置之前，先按[答卷图片迁移与恢复](response-media-storage.md)升级日备代码包并核验。日备份覆盖 SQLite、其中内嵌的图片，以及该快照所引用的外置答卷图片。外部文档存储和密钥目录需要与库单独管理恢复点。
 
 备份的标准输出仍是结果 JSON，阶段与真实 SQLite 状态 JSON 行写入标准错误。复制默认每步 128 页，以 12 MiB/s 为目标，另设 2100 秒复制预算与 240 秒无净推进预算。可用 `HSP_BACKUP_RATE_MIB_S`、`HSP_BACKUP_COPY_SECONDS`、`HSP_BACKUP_STALL_SECONDS` 调整。独立阶段可用 `HSP_BACKUP_OPEN_SECONDS`（15）、`HSP_BACKUP_FINALIZE_JOURNAL_SECONDS`（180）、`HSP_BACKUP_INTEGRITY_CHECK_SECONDS`（900）、`HSP_BACKUP_SHA256_SECONDS`（600）、`HSP_BACKUP_MANIFEST_SECONDS`（30）调整，单位均为秒。SQLite 检查点和逐块读可协作超时，调度还需进程级总时限，覆盖单次底层 I/O 不返回的情况。强制终止后，隐藏 `.copy-*` 目录和未配正式清单的中断副本不具备恢复点资格。
 

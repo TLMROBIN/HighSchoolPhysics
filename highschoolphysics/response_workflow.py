@@ -14,6 +14,7 @@ from pathlib import Path
 import uuid
 from datetime import datetime, timezone
 
+from . import response_media
 from .db import _execute_sqlite_script, _ensure_column
 from .errors import InvalidRequest, PermissionDenied, StateConflict
 from .outcomes import VERSION, decide
@@ -556,8 +557,11 @@ def delete_unmatched_card(repo, user, p):
         detail = {key: card[key] for key in ("assessment_id", "detected_name", "source_file",
                   "front_page", "back_page", "class_name", "payload_hash")}
         detail["record_count"] = len(loads(card["records_json"], []))
-        detail["image_sha256"] = {side: hashlib.sha256(card[side + "_image"]).hexdigest()
-                                  for side in ("front", "back")}
+        media_root = response_media.root_for_connection(conn)
+        detail["image_sha256"] = {
+            side: hashlib.sha256(response_media.read_image(media_root, card[side + "_image"])).hexdigest()
+            for side in ("front", "back")
+        }
         _audit(conn, user, "unmatched_answer_card_deleted", card["id"], detail)
         conn.execute("delete from unmatched_answer_cards where id=?", (card["id"],))
         conn.commit()
@@ -592,6 +596,7 @@ def unmatched_cards(repo, user, p):
         conn.commit()
         conn.execute("begin immediate")
         try:
+            media_root = response_media.write_root(conn)
             ids = []
             for index, card in enumerate(cards, 1):
                 if not isinstance(card, dict):
@@ -683,8 +688,9 @@ def unmatched_cards(repo, user, p):
                     ) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (card_id, user["school_id"], a["id"], user["id"], stable_key,
                      card_hash, class_name, source_file, front_page, back_page, detected_name,
-                     identity_note, dumps(normalized_records), front_image, front_mime,
-                     back_image, back_mime, timestamp()))
+                     identity_note, dumps(normalized_records),
+                     response_media.write_image(media_root, front_image), front_mime,
+                     response_media.write_image(media_root, back_image), back_mime, timestamp()))
                 linked_student = card.get("student_id")
                 if linked_student:
                     student = conn.execute("""select u.id,g.name class_name from users u
@@ -850,7 +856,8 @@ def unmatched_card_image(repo, user, card_id, side):
     if not card:
         raise InvalidRequest("待匹配答题卡不存在")
     assessment(repo, user, card["assessment_id"])
-    return card[side + "_image"], card[side + "_mime"]
+    return (response_media.read_image(response_media.root_for_connection(repo.conn), card[side + "_image"]),
+            card[side + "_mime"])
 
 
 def history(repo,user,p):

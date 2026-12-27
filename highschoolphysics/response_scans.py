@@ -15,6 +15,7 @@ from .repository import PhysicsRepository, dumps, loads
 from .response_workflow import assessment, digest, identifier, timestamp, import_answers
 from .question_content import snapshot_content
 from .providers import model_provider
+from . import response_media
 
 
 def api(repo, user, action, payload):
@@ -59,9 +60,14 @@ def api(repo, user, action, payload):
     if model_provider(conn, user['school_id'], 'answer_card_vision') is None:
         raise InvalidRequest('当前大模型配置未授权答题卡识别，请使用外部识别结果导入')
     job_id = identifier('scan')
+    stored = dumps(files)
+    media_root = response_media.write_root(conn)
+    if media_root is not None:
+        stored = response_media.scan_files(stored, lambda value: response_media.encode_scan_file(
+            value, lambda raw: response_media.write_image(media_root, raw)))
     conn.execute("""insert into response_scan_jobs(id,school_id,assessment_id,created_by,request_key,
                     payload_hash,status,files_json,created_at) values(?,?,?,?,?,?,'queued',?,?)""",
-                 (job_id, user['school_id'], exam['id'], user['id'], key, fingerprint, dumps(files), timestamp()))
+                 (job_id, user['school_id'], exam['id'], user['id'], key, fingerprint, stored, timestamp()))
     conn.commit()
     return dict(job_id=job_id, status='queued', progress=dict(phase='queued', label='等待后台识别', processed_pages=0, total_pages=None, percent=None), message='扫描任务已提交，正在等待识别')
 
@@ -123,12 +129,12 @@ def _vision(provider, secret, image, context, system):
         raise InvalidRequest('视觉模型调用失败，请检查模型的图像能力和服务状态后重试') from exc
 
 
-def _pages(files, root, on_file=None):
+def _pages(files, root, on_file=None, media_root=None):
     from PIL import Image
     pages = []
     for index, file in enumerate(files):
         if on_file: on_file(index + 1)
-        raw = base64.b64decode(file['data'])
+        raw = response_media.read_scan_file(media_root, file['data'])
         if raw.startswith(b'%PDF-'):
             pdf = root / ('source-%s.pdf' % index)
             pdf.write_bytes(raw)
@@ -205,9 +211,13 @@ def run_once(db_path):
                 detail={'scan_job_id':job['id'],'usage_estimated':True})
             return result
         records = []
+        media_root = response_media.root_for_connection(conn)
+        write_root = response_media.write_root(conn)
+        stored_files = job['files_json']
         with tempfile.TemporaryDirectory(prefix='hsp-cards-') as directory:
-            pages = _pages(loads(job['files_json'], []), Path(directory),
-                           on_file=lambda _: _progress(conn, job['id'], 'converting'))
+            pages = _pages(loads(stored_files, []), Path(directory),
+                           on_file=lambda _: _progress(conn, job['id'], 'converting'),
+                           media_root=media_root if isinstance(stored_files, bytes) else None)
             total = len(pages)
             if not total: raise InvalidRequest('扫描件没有可识别的页面')
             for page_number, page in enumerate(pages, 1):
@@ -231,6 +241,7 @@ def run_once(db_path):
                     raise InvalidRequest('视觉模型没有返回有效的作答列表')
                 _progress(conn, job['id'], 'matching', page_number - 1, total, page_number)
                 assets = {}
+                stored_image = None
                 for record in page_records:
                     if not isinstance(record, dict): raise InvalidRequest('扫描记录格式无效')
                     label = str(record.get('student') or '')
@@ -241,8 +252,10 @@ def run_once(db_path):
                     student = matches[0]
                     if student['id'] not in assets:
                         asset = identifier('card')
+                        if stored_image is None:
+                            stored_image = response_media.write_image(write_root, image)
                         conn.execute('insert into exam_assets(id,school_id,assessment_id,student_id,png) values(?,?,?,?,?)',
-                                     (asset, job['school_id'], job['assessment_id'], student['id'], image))
+                                     (asset, job['school_id'], job['assessment_id'], student['id'], stored_image))
                         assets[student['id']] = asset
                     confidence = record.get('confidence')
                     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:

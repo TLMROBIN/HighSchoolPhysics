@@ -9,6 +9,7 @@ import uuid
 
 from .errors import InvalidRequest, PermissionDenied, StateConflict
 from .repository import PhysicsRepository, dumps
+from . import response_media
 
 
 class _TransactionConnection:
@@ -147,10 +148,13 @@ def import_bundle(repo, actor_id, bundle, preview=True):
                         (actor['school_id'],bundle['batch_key'])).fetchone():
             raise StateConflict('该批次正在或已经导入，请重新预览')
         question_ids = {}
+        media_root = response_media.write_root(conn)
         def asset(image, question_id=None, assessment_id=None, student_id=None):
             aid = 'media-' + uuid.uuid4().hex
+            raw = _image(image)
+            stored = response_media.write_image(media_root, raw) if student_id else raw
             conn.execute('insert into exam_assets(id,school_id,question_id,assessment_id,student_id,png) values(?,?,?,?,?,?)',
-                         (aid,actor['school_id'],question_id,assessment_id,student_id,_image(image)))
+                         (aid,actor['school_id'],question_id,assessment_id,student_id,stored))
             return aid
         for item in bundle['questions']:
             q = tx.create_question(actor_id=actor_id, stem=item['stem'],options=item.get('options',{}),
@@ -233,7 +237,7 @@ def get_asset(repo, actor_id, asset_id):
             repo.assessment_detail(actor_id,row['assessment_id'])
     elif user['role']=='student' and row['question_id'] not in repo.student_published_question_ids(actor_id):
         raise PermissionDenied('题目尚未向你发布')
-    return bytes(row['png'])
+    return response_media.read_image(response_media.root_for_connection(repo.conn), row['png'])
 
 
 def stage_chunk(repo, actor_id, payload):

@@ -10,7 +10,7 @@ import sqlite3
 import sys
 import uuid
 
-from . import document_ingestion as documents, document_worker, response_workflow as responses
+from . import document_ingestion as documents, document_worker, response_media, response_workflow as responses
 from .choice_answers import prepare_answers
 from .db import connect
 from .daily_training_rollback import journal, rollback, was_rolled_back
@@ -352,6 +352,7 @@ def _plan_responses(batch, aid, directory, sources, card_receipt, issues):
             issues.append(dict(student_id=pair[0], snapshot_id=pair[1], code="saved_record_no_longer_supported_by_inputs"))
     if not changed:
         return None, unchanged
+    media_root = response_media.write_root(conn)
     for asset_id in {record["source_asset_id"] for record in changed}:
         student, page = assets[asset_id]
         if not conn.execute("select 1 from exam_assets where id=?", (asset_id,)).fetchone():
@@ -360,7 +361,7 @@ def _plan_responses(batch, aid, directory, sources, card_receipt, issues):
                 raise StateConflict("保存的页图已变化")
             conn.execute(
                 "insert or ignore into exam_assets(id,school_id,assessment_id,student_id,png) values(?,?,?,?,?)",
-                (asset_id, actor["school_id"], aid, student, raw))
+                (asset_id, actor["school_id"], aid, student, response_media.write_image(media_root, raw)))
     conn.commit()
     payload = dict(assessment_id=aid, source_type="external", source_name="日常训练",
                    source_reason="核对原图、考试快照及班级名册，按题集中批改", records=changed,
@@ -488,6 +489,7 @@ def apply_plan(batch, token):
             checkpoints = read_json(directory / "saved.json", {})
             by_pair = {(row["student_id"], row["snapshot_id"]): row for row in payload["records"]}
             verified_assets = set()
+            media_root = response_media.root_for_connection(batch.conn)
             for row in preview["records"]:
                 pair = row["student_id"], row["snapshot_id"]
                 actual = persisted.get(pair)
@@ -502,7 +504,10 @@ def apply_plan(batch, token):
                     asset = batch.conn.execute(
                         "select png from exam_assets where id=? and assessment_id=? and student_id=? and school_id=?",
                         (*asset_key, batch.actor["school_id"])).fetchone()
-                    if not asset or batch_key("card-daily", aid, pair[0], hashlib.sha256(asset[0]).hexdigest()) != asset_key[0]:
+                    if not asset or batch_key(
+                        "card-daily", aid, pair[0],
+                        hashlib.sha256(response_media.read_image(media_root, asset[0])).hexdigest(),
+                    ) != asset_key[0]:
                         raise StateConflict("原图回读不一致")
                     verified_assets.add(asset_key)
                 checkpoints[key("record", *pair)] = dict(decision=actual["effective_decision_id"],

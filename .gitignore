@@ -4,6 +4,8 @@ __pycache__/
 .coverage
 
 data/
+*.response-media/
+response-media-v1/
 
 .DS_Store
 
