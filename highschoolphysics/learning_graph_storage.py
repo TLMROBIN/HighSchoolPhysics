@@ -210,7 +210,12 @@ def _blocks(raw):
         start = end
 
 
-def _patch(base, raw):
+def _spans(base, raw):
+    # For a small edit near the end, avoid indexing every block of both graphs.
+    start = min(len(base), len(raw)) - 2048
+    if start >= 16384 and abs(len(base) - len(raw)) <= 2048 and base.startswith(memoryview(raw)[:start]):
+        return [(True, 0, start), (False, start, len(raw) - start)]
+
     # Hashes locate candidates, equality is always checked on original bytes.
     offsets = {hash(block): start for start, block in _blocks(base)}
     spans = []
@@ -223,6 +228,11 @@ def _patch(base, raw):
             spans[-1][2] += len(block)
         else:
             spans.append([copy, start, len(block)])
+    return spans
+
+
+def _patch(base, raw):
+    spans = _spans(base, raw)
     if len(spans) > MAX_OPS:
         return None
     wire = bytearray(HEADER.pack(b'HSGP', 1, hashlib.sha256(base).digest(), len(raw), len(spans)))
@@ -332,11 +342,18 @@ def _check_watermark(c, school, latest):
            'Graph head is ahead of publication history')
 
 
-def _head(c, row, chain_hash=None):
+def _head(c, row, chain_hash=None, expected=None):
     head = c.execute("""select rowid,typeof(raw_bytes),length(raw_bytes),
                         case when length(chain_sha256)=32 then chain_sha256 end from learning_graph_heads
                         where school_id=? and version=?""", (row['school_id'], row['version'])).fetchone()
     if head and head[1] == 'blob' and head[2] == row['raw_size'] and head[3] == (chain_hash if chain_hash is not None else _chain_hash(c, row)):
+        # Treat the caller's previous JSON only as a hint. The current chain and
+        # digest must agree even when a caller retained it across transactions.
+        if (isinstance(expected, dict) and expected.get('school_id') == row['school_id'] and expected.get('id') == row['id']
+                and expected.get('version') == row['version'] and isinstance(expected.get('graph_json'), str)):
+            raw = expected['graph_json'].encode('utf-8')
+            if len(raw) == row['raw_size'] and hashlib.sha256(raw).digest() == row['digest']:
+                return raw
         raw = b''.join(_chunks(c, 'learning_graph_heads', 'raw_bytes', head[0], head[2]))
         if hashlib.sha256(raw).digest() == row['digest']:
             return raw
@@ -432,21 +449,45 @@ def insert_graph(c, graph, **metadata):
     write_prepared(c, prepare_graph(c, graph, **metadata))
 
 
-def prepare_graph(c, graph, **metadata):
+def prepare_graph(c, graph, *, expected=None, **metadata):
     """Only live publications start as objects. Imports keep their exact JSON."""
     _check(isinstance(graph, dict))
     try:
         text = json.dumps(graph, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
     except (ValueError, TypeError, RecursionError) as exc:
         raise GraphStorageError('Invalid graph JSON') from exc
-    return _prepare(c, dict(metadata, graph_json=text), None, None, generated=True)
+    return _prepare(c, dict(metadata, graph_json=text), None, None, generated=True, expected=expected)
 
 
 def insert_release(c, row, *, rowid=None, policy=None):
     write_prepared(c, _prepare(c, row, rowid, policy, generated=False))
 
 
-def _prepare(c, row, rowid, policy, *, generated):
+def _full_payload(raw, delta):
+    """Return None if the patch is at most 80% of both raw and compressed size."""
+    probe = 128 * 1024
+    if delta and len(raw) > probe:
+        # Bytes already emitted by this stream are a lower bound on its final size.
+        encoder = zlib.compressobj(3)
+        data = memoryview(raw)
+        parts = []
+        emitted = 0
+        for offset in range(0, len(raw), probe):
+            part = encoder.compress(data[offset:offset + probe])
+            emitted += len(part)
+            if len(delta) * 5 <= min(emitted, len(raw)) * 4:
+                return None
+            parts.append(part)
+        parts.append(encoder.flush())
+        payload = b''.join(parts)
+    else:
+        payload = zlib.compress(raw, 3)
+    if delta and len(payload) < len(raw) and len(delta) * 5 <= len(payload) * 4:
+        return None
+    return payload
+
+
+def _prepare(c, row, rowid, policy, *, generated, expected=None):
     version = schema_version(c)
     values = {k: row[k] for k in COLUMNS}
     text = values['graph_json']
@@ -461,11 +502,7 @@ def _prepare(c, row, rowid, policy, *, generated):
         policy = policy or os.environ.get('HSP_GRAPH_WRITE_POLICY') or ('b8' if version == 20 else 'zlib')
         _check(policy in ('raw', 'zlib') or (version == 20 and policy in ('b8', 'b4')), 'Unsupported graph write policy')
         values.update(codec='raw-v1', payload=None, raw_size=len(raw), raw_sha256=hashlib.sha256(raw).digest())
-        if policy != 'raw':
-            payload = zlib.compress(raw, 3)
-            if len(payload) < len(raw):
-                _check(len(payload) <= MAX_PAYLOAD and _inflate([payload], len(raw)) == raw)
-                values.update(codec='zlib-v1', payload=payload, graph_json=None)
+    delta = None
     guard = None
     if version == 20:
         values.update(base_version=None, depth=0)
@@ -476,19 +513,23 @@ def _prepare(c, row, rowid, policy, *, generated):
             _validate(previous, version)
             _check(previous['version'] < row['version'], 'Graph versions must be appended')
             guard = _chain_hash(c, previous)
-            base = _head(c, previous, guard)
+            base = _head(c, previous, guard, expected)
             if base is None:
                 base = _rebuild(c, previous)
             same_policy = c.execute('select 1 from learning_graph_heads where school_id=? and version=? '
                                     'and write_policy=?', (row['school_id'], previous['version'], policy)).fetchone()
             if (same_policy and policy in ('b4', 'b8') and previous['version'] + 1 == row['version']
-                    and previous['codec'] != 'raw-v1' and previous['depth'] < int(policy[1]) - 1
-                    and values['payload'] is not None):
+                    and previous['codec'] != 'raw-v1' and previous['depth'] < int(policy[1]) - 1):
                 delta = _patch(base, raw)
-                if delta and len(delta) * 5 <= len(values['payload']) * 4:
-                    _check(apply_patch(base, _inflate([delta], MAX_PATCH)) == raw)
-                    values.update(codec='delta-v1', payload=delta,
-                                  base_version=previous['version'], depth=previous['depth'] + 1)
+    if version >= 19 and policy != 'raw':
+        payload = _full_payload(raw, delta)
+        if payload is None:
+            _check(apply_patch(base, _inflate([delta], MAX_PATCH)) == raw)
+            values.update(codec='delta-v1', graph_json=None, payload=delta,
+                          base_version=previous['version'], depth=previous['depth'] + 1)
+        elif len(payload) < len(raw):
+            _check(len(payload) <= MAX_PAYLOAD and _inflate([payload], len(raw)) == raw)
+            values.update(codec='zlib-v1', payload=payload, graph_json=None)
     return version, values, raw, policy, guard
 
 

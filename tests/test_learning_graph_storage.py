@@ -284,6 +284,59 @@ class StorageTests(unittest.TestCase):
             "select depth from learning_graph_releases order by version")])
         self.assertEqual(8, storage.verify(c))
 
+    def test_partial_compression_respects_full_stream_cutoff(self):
+        raw = b''.join(hashlib.sha256(str(i).encode()).hexdigest().encode() for i in range(5000))
+        full = zlib.compress(raw, 3)
+        cutoff = len(full)*4//5
+        self.assertIsNone(storage._full_payload(raw, b'x'*cutoff))
+        self.assertEqual(full, storage._full_payload(raw, b'x'*(cutoff+1)))
+        # A highly repetitive prefix emits too little to decide. Finish the stream.
+        repeated = b'a' * 300000
+        self.assertEqual(zlib.compress(repeated, 3), storage._full_payload(repeated, b'x'*2000))
+        c = self.database()
+        text = diagnosis.dumps(dict(EMPTY, data=raw.decode()))
+        storage.insert_release(c, release(1, body=text))
+        with patch.object(storage, '_inflate', wraps=storage._inflate) as inflate:
+            storage.insert_release(c, release(2, body=text))
+            self.assertEqual([storage.MAX_PATCH], [x.args[1] for x in inflate.call_args_list])
+        self.assertEqual(2, storage.verify(c))
+
+    def test_probe_continues_after_highly_repetitive_first_block(self):
+        raw = b'a' * (128*1024) + b''.join(
+            hashlib.sha256(str(i).encode()).digest() for i in range(12000))
+        stream = zlib.compressobj(3)
+        self.assertLess(len(stream.compress(raw[:128*1024])), 5000)
+        with patch.object(zlib, 'compressobj', return_value=unittest.mock.Mock(wraps=zlib.compressobj(3))) as make:
+            self.assertIsNone(storage._full_payload(raw, b'x'*4000))
+            self.assertGreater(make.return_value.compress.call_count, 1)
+            make.return_value.flush.assert_not_called()
+
+    def test_live_hint_is_checked_against_current_history(self):
+        c = self.database()
+        storage.insert_release(c, release(1, body=history(1)))
+        meta, data = graph.latest(c, "a")
+        data["revision"] = 2
+        with patch.object(storage, "_chunks", wraps=storage._chunks) as chunks:
+            graph.publish(c, "a", data, expected=meta)
+            self.assertNotIn("learning_graph_heads", [call.args[1] for call in chunks.call_args_list])
+        meta, data = graph.latest(c, "a")
+        data["revision"] = 3
+        with patch.object(storage, "_chunks", wraps=storage._chunks) as chunks:
+            graph.publish(c, "a", data, expected=dict(meta, graph_json=history(9)))
+            self.assertIn("learning_graph_heads", [call.args[1] for call in chunks.call_args_list])
+        self.assertEqual(3, storage.verify(c))
+        meta, data = graph.latest(c, "a")
+        c.execute("drop trigger graph_release_no_update")
+        c.execute("update learning_graph_releases set payload=x'01' where version=1")
+        with self.assertRaises(ERROR):
+            graph.publish(c, "a", data, expected=meta)
+
+    def test_fast_tail_spans_roundtrip_different_lengths(self):
+        base = history(1).encode()
+        for change in (b'', b'x', b'y'*2048, b'z'*2049):
+            raw = base[:-1] + change
+            self.assertEqual(raw, storage.apply_patch(base, zlib.decompress(storage._patch(base, raw))))
+
     def test_delta_cutoff_uses_compressed_size_including_wire_header(self):
         # Two valid patches for identical bytes, just below and above the 80% cutoff.
         c = self.database()

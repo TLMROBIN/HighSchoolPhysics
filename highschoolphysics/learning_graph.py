@@ -54,7 +54,7 @@ def publish(c, school, graph, author=None, source='system-curated', *, expected)
     with storage.write_transaction(c):
         _check_expected(c, school, expected)
         rid = 'gr-' + uuid.uuid4().hex
-        storage.insert_graph(c, graph, id=rid, school_id=school, version=expected['version'] + 1 if expected else 1,
+        storage.insert_graph(c, graph, expected=expected, id=rid, school_id=school, version=expected['version'] + 1 if expected else 1,
                              author_id=author, source=source, created_at=now())
         return rid
 
@@ -62,7 +62,7 @@ def publish(c, school, graph, author=None, source='system-curated', *, expected)
 def prepare_publication(c, school, graph, author=None, source='system-curated', *, expected):
     rid = 'gr-' + uuid.uuid4().hex
     version = expected['version'] + 1 if expected else 1
-    plan = storage.prepare_graph(c, graph, id=rid, school_id=school, version=version,
+    plan = storage.prepare_graph(c, graph, expected=expected, id=rid, school_id=school, version=version,
                                  author_id=author, source=source, created_at=now())
     return rid, version, plan
 
