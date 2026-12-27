@@ -132,7 +132,7 @@ def store_generated_card(repo, qid, data, card, source, *, lease=None):
             catalog = graph.catalog(c, school)
             tags = repo.get_question_tags(qid)
             plan = (graph.prepare_publication(c, school, draft, source='model-candidate', expected=release)
-                    if graph._add_candidate(repo, candidate, draft) else None)
+                    if graph._add_candidate(repo, candidate, draft, nodes=catalog, tags=tags) else None)
         try:
             with storage.write_transaction(c):
                 if lease and not c.execute("""select 1 from diagnostic_jobs

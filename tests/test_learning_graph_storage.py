@@ -807,6 +807,32 @@ class GraphBusinessTests(unittest.TestCase):
         self.assertEqual(1, storage.verify(c))
         self.assertIn(first, graph.latest(c, self.school)[1]['cards'])
 
+    def test_candidate_reuses_snapshot_even_with_empty_tags_and_rechecks_before_write(self):
+        with patch.object(graph, 'catalog', wraps=graph.catalog) as catalog, \
+                patch.object(self.repo, 'get_question_tags', return_value=[]) as tags:
+            card_id = diagnosis.store_generated_card(
+                self.repo, self.w['question_id'], {'empty': 1}, test_diagnosis.card(), 'model:fixture')
+        self.assertEqual((2, 2), (catalog.call_count, tags.call_count))
+        self.assertIn(card_id, graph.latest(self.c, self.school)[1]['cards'])
+
+    def test_candidate_reloads_changed_catalog_before_publishing(self):
+        c = self.file_database()
+        prepare = graph.prepare_publication
+
+        def rename_after_read(*args, **kwargs):
+            plan = prepare(*args, **kwargs)
+            with closing(connect(self.path)) as writer, writer:
+                writer.execute("update ability_tags set name=name||' changed' where id='ab-model-construction'")
+            return plan
+
+        with patch.object(graph, 'prepare_publication', side_effect=rename_after_read) as calls:
+            with self.assertRaises(graph.PublicationAdvanced):
+                diagnosis.store_generated_card(PhysicsRepository(c), self.w['question_id'],
+                                               {'changed': 1}, test_diagnosis.card(), 'model:fixture')
+        self.assertEqual(3, calls.call_count)
+        self.assertEqual(0, storage.verify(c))
+        self.assertEqual(1, c.execute('select count(*) from diagnostic_cards').fetchone()[0])
+
     def test_worker_rechecks_lease_after_preparing_publication(self):
         c = self.worker_database()
         prepare = graph.prepare_publication

@@ -156,12 +156,16 @@ def _prepare_candidate(repo,card_id):
         publish(c,card['school_id'],graph,source='model-candidate',expected=release)
 
 
-def _add_candidate(repo, card, graph):
+def _add_candidate(repo, card, graph, *, nodes=None, tags=None):
     card_id = card['id']
     if card_id in graph['cards']:
         return False
-    nodes=catalog(repo.conn,card['school_id']);ids={n['id'] for n in nodes}
-    knowledge=next((t['tag_id'] for t in repo.get_question_tags(card['question_id']) if t['tag_type']=='knowledge' and t['tag_id'] in ids),'')
+    if nodes is None:
+        nodes = catalog(repo.conn, card['school_id'])
+    if tags is None:
+        tags = repo.get_question_tags(card['question_id'])
+    ids = {n['id'] for n in nodes}
+    knowledge = next((t['tag_id'] for t in tags if t['tag_type'] == 'knowledge' and t['tag_id'] in ids), '')
     if not knowledge:knowledge=next((n['id'] for n in nodes if n['kind']=='knowledge' and n['level']==3),'')
     if not knowledge:return
     content=json.loads(card['card_json']);mappings=[]
