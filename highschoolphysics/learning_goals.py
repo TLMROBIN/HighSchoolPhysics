@@ -30,14 +30,13 @@ def install(c):
     manifest = json.loads(Path(__file__).with_name('diagnostic_data').joinpath(
         'shared-goals-20261011.json').read_text())
     definitions = {g['id']: g for g in manifest['goals']}
-    c.commit()
-    c.execute('begin immediate')
-    try:
+    from .learning_graph_storage import write_transaction
+    with write_transaction(c):
         version = c.execute("select version from app_schema_migrations where feature='shared_learning_goals'").fetchone()
         if version and version[0] != 22:
             raise RuntimeError('Unsupported shared learning goals schema')
         for school in c.execute('select id from schools').fetchall():
-            _, graph = latest(c, school[0])
+            release, graph = latest(c, school[0])
             goals = graph.setdefault('shared_goals', {})
             cards = graph.setdefault('adaptive_bindings', {})
             changed = False
@@ -59,19 +58,15 @@ def install(c):
                     changed = True
             if changed:
                 graph['goal_catalogue_version'] = manifest['version']
-                publish(c, school[0], graph, source=manifest['version'])
+                publish(c, school[0], graph, source=manifest['version'], expected=release)
         c.execute("insert or ignore into app_schema_migrations(feature,version) "
                   "values('shared_learning_goals',22)")
-        c.commit()
-    except Exception:
-        c.rollback()
-        raise
 
 
-def session_mapping(c, card, content):
+def session_mapping(c, card, content, *, snapshot=None):
     """Pin only mappings for this exact branch content, including review status."""
     from .learning_graph import latest
-    release, graph = latest(c, card['school_id'])
+    release, graph = snapshot if snapshot is not None else latest(c, card['school_id'])
     entry = graph.get('adaptive_bindings', {}).get(card['id'])
     if not entry or entry['content_hash'] != content_hash(content):
         return [], release['id'] if release else None
@@ -101,7 +96,8 @@ def save_binding(c, user, graph, p):
                      (p.get('card_id'), user['school_id'])).fetchone()
     if not card:
         raise InvalidRequest('诊断题目不存在或不属于本校')
-    content = content_for(c, card)
+    from .learning_graph import _effective
+    content = content_for(c, card, reviewed=_effective(card, None, graph)[0])
     index = p.get('action_index')
     phase = p.get('phase', 'check')
     if phase not in ('check', 'verify'):
@@ -152,12 +148,10 @@ def save_binding(c, user, graph, p):
         entry['bindings'][index] = binding
 
 
-def review_html(c, user, card):
-    from .learning_graph import latest
+def review_html(c, user, card, release, graph, reviewed):
     from .diagnosis_adaptive import content_for
     from html import escape as esc
-    release, graph = latest(c, user['school_id'])
-    content = content_for(c, card)
+    content = content_for(c, card, reviewed=reviewed)
     if not content:
         return '<p>本题尚无可用的分支诊断；原诊断卡继续按原版本使用。</p>'
     entry = graph.get('adaptive_bindings', {}).get(card['id'], {})

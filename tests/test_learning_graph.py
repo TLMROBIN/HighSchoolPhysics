@@ -84,13 +84,13 @@ class LearningGraphTests(unittest.TestCase):
         self.assertEqual(before,[tuple(r) for r in self.c.execute('select * from diagnostic_sessions')])
 
     def test_explorer_omits_rejected_objectives_and_binding_edges(self):
-        self.save();_,data=graph.latest(self.c,self.user['school_id'])
+        self.save();base,data=graph.latest(self.c,self.user['school_id'])
         rejected=data['nodes'][0]['id'];data['nodes'][0]['status']='rejected'
         kid=self.targets['knowledge']
         data['shared_goals']={'shared-test':dict(name='共同目标',definition='定义',conditions='条件',status='approved')}
         data['adaptive_bindings']={'card':{'bindings':[
             dict(goal_id='shared-test',knowledge_id=kid,node_id=kid,source='测试来源',status='rejected')]}}
-        graph.publish(self.c,self.user['school_id'],data);self.c.commit()
+        graph.publish(self.c,self.user['school_id'],data,expected=base);self.c.commit()
         for viewer in (self.teacher,self.user):
             visible=graph.curriculum_data(self.repo,viewer)
             ids={n['id'] for n in visible['nodes']}

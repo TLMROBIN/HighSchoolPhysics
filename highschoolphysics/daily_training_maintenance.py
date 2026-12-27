@@ -28,7 +28,7 @@ COPY_PAGES = 128
 SIDECARS = ("-wal", "-shm", "-journal")
 DEFAULTS = dict(rate_mib_s=12, copy_seconds=2100, stall_seconds=240,
                 open_seconds=15, finalize_journal_seconds=180,
-                integrity_check_seconds=900, sha256_seconds=600, manifest_seconds=30)
+                integrity_check_seconds=900, graph_check_seconds=1800, sha256_seconds=600, manifest_seconds=30)
 
 
 class BackupRun:
@@ -193,6 +193,22 @@ def verify_copy(path, *, run=None):
         if not conn.execute("select 1 from sqlite_master where type='table' and name='assessment_sessions'").fetchone():
             raise Halt("恢复点不是已初始化的 HighSchoolPhysics 数据库")
         conn.execute("select count(*) from assessment_sessions").fetchone()
+
+        has_graph = conn.execute("""select 1 from sqlite_master where name in
+            ('learning_graph_releases','learning_graph_heads','hsp_graph_migration')""").fetchone()
+        if not has_graph and conn.execute("select 1 from sqlite_master where name='app_schema_migrations'").fetchone():
+            has_graph = conn.execute("""select 1 from app_schema_migrations
+                where feature='connected_learning_graph'""").fetchone()
+    if has_graph:
+        with run.phase("graph_check") as check, database(path) as conn, sqlite_deadline(conn, check):
+            conn.row_factory = sqlite3.Row
+            conn.execute("begin")
+            try:
+                from . import learning_graph_storage as storage
+                storage.preflight(conn)
+                storage.verify(conn)
+            except (ImportError, RuntimeError, ValueError) as exc:
+                raise Halt("恢复点图谱校验失败") from exc
 
 
 def source_page_size(path):

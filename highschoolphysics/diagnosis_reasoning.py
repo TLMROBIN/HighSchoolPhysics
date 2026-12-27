@@ -19,7 +19,7 @@ CATEGORIES={
  'calculation':('计算、符号或单位处理出错','保留符号推导，逐步检查方向、量纲、单位换算和数值。'),
  'result_check':('结果检查没有发现问题','最后核对单位、数量级、方向与题目边界条件。'),
  'answer_context':('时间安排或作答遗漏','先区分没做到、时间不够和漏答；这类情况不能直接归为知识或能力不足。'),
- 'insufficient':('暂未定位到明确卡点','可以改为精细诊断继续排查，或先完成一次独立重做。')}
+ 'insufficient':('暂未定位到明确卡点','先试着重做原题。写出第一步，再检查每一步用到了哪些条件。')}
 # Codes are categorical records; students never type an explanation.
 REASONS={
  'forgot':('这一步的知识当时不记得了','knowledge_forgotten'),
@@ -59,6 +59,12 @@ def migrate(c):
 def events(c,s):return [dict(r) for r in c.execute('select * from diagnostic_events where session_id=? order by created_at,id',(s['id'],))]
 def result(e):return json.loads(e['result_json'])
 def payload(e):return json.loads(e['payload_json'])
+
+def diagnosis_advice(category, mode, advice):
+    if category == 'insufficient' and mode == 'quick':
+        return '可以继续精细诊断，逐步查找卡点，也可以先试着重做原题。'
+    return advice
+
 
 def summarize(s,card,evs):
     indices=json.loads(s['steps_json']);maps=json.loads(s['graph_mapping_json'] or '[]');trace=[]
@@ -103,7 +109,7 @@ def summarize(s,card,evs):
     if reflections and reflections[-1]['action']=='revise' and next((i for i in range(len(evs)-1,-1,-1) if evs[i]['action']=='revise'),-1)>next((i for i in range(len(evs)-1,-1,-1) if evs[i]['action']=='finish'),-1):confirmation=''
     if confirmation=='different':strength='学生认为不符合';cautions.insert(0,'你认为这项定位不符合实际，暂不采用，可点选更符合的情况。')
     title,action=CATEGORIES[category]
-    return dict(location=earliest['stage'] if earliest else '',category=category,label=title,strength=strength,evidence=basis,cautions=cautions,next_action=action,trace=trace,confirmation=confirmation,classification_version='reasoning-v2',message='这是根据你的回顾、当前选择和提示反应得到的本题卡点线索。')
+    return dict(location=earliest['stage'] if earliest else '',category=category,label=title,strength=strength,evidence=basis,cautions=cautions,next_action=diagnosis_advice(category, s['mode'], action),trace=trace,confirmation=confirmation,classification_version='reasoning-v2',message='这是根据你的回顾、当前选择和提示反应得到的本题卡点线索。')
 
 def state(c,s):
     from .learning_graph import session_card
@@ -131,9 +137,9 @@ def state(c,s):
         out['feedback']=dict(passed=passed,assisted=bool(hints),explanation=st['explanation'] if passed is True and not need_recall else '',message='这一步目前还没定位清楚。' if passed is None else '这一步已通过。' if passed else '这一步未通过。先辨清卡点，再选择是否需要提醒。')
     return out
 
-def api(repo,user,action,p,g,w,data,card,s):
+def api(repo,user,action,p,g,w,data,card,s,*,effective):
     from .diagnosis import fingerprint
-    from .learning_graph import effective,session_card
+    from .learning_graph import session_card
     c=repo.conn;fp=fingerprint(data)
     if action=='diagnosis-state':return {'available':True,'state':state(c,s) if s else None,'protocol_version':PROTOCOL,'reports':REPORTS}
     if action=='diagnosis-start':
@@ -141,7 +147,7 @@ def api(repo,user,action,p,g,w,data,card,s):
         mode=p.get('mode');report=p.get('self_report','unsure')
         if mode not in ('quick','deep') or report not in REPORTS:raise InvalidRequest('请选择诊断方式与最初的情况')
         if p.get('note'):raise InvalidRequest('诊断只需点选，不接收手写说明')
-        content,maps,rid=effective(c,card);maps=[m for m in maps if m.get('status')!='draft'];indices=list(range(len(content['steps'])))
+        content,maps,rid=effective;maps=[m for m in maps if m.get('status')!='draft'];indices=list(range(len(content['steps'])))
         if mode=='quick':
             start=next((i for i,t in enumerate(content['steps']) if t['stage']==REPORT_STAGE[report]),0);indices=indices[start:start+2] or [start]
         c.execute('insert or ignore into diagnostic_sessions(id,school_id,student_id,wrong_id,question_id,fingerprint,card_id,mode,self_report,steps_json,created_at,updated_at,effective_card_json,graph_mapping_json,graph_release_id,protocol_version) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',('ds-'+uuid.uuid4().hex,user['school_id'],user['id'],g['id'],w['question_id'],fp,card['id'],mode,report,dumps(indices),now(),now(),dumps(content),dumps(maps),rid,PROTOCOL));c.commit()

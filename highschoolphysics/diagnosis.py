@@ -2,6 +2,7 @@
 import hashlib
 import errno
 import socket
+import sqlite3
 import json
 import re
 import uuid
@@ -112,6 +113,51 @@ def store_card(repo,qid,data,card,source):
         from .learning_graph import prepare_candidate
         prepare_candidate(repo,card_id)
     return card_id
+
+def store_generated_card(repo, qid, data, card, source, *, lease=None):
+    """Prepare a generated publication before taking the writer lock for its card and job."""
+    from . import learning_graph as graph, learning_graph_storage as storage
+    c = repo.conn
+    school = repo.get_question(qid)['school_id']
+    content = validate_card(card)
+    fp = fingerprint(data)
+    new_id = 'dc-' + uuid.uuid4().hex
+    for attempt in range(3):
+        with storage._snapshot(c):
+            old = c.execute('select * from diagnostic_cards where school_id=? and question_id=? and fingerprint=?',
+                            (school, qid, fp)).fetchone()
+            candidate = dict(old) if old else dict(id=new_id, school_id=school, question_id=qid,
+                                                    fingerprint=fp, card_json=dumps(content))
+            release, draft = graph.latest(c, school)
+            catalog = graph.catalog(c, school)
+            tags = repo.get_question_tags(qid)
+            plan = (graph.prepare_publication(c, school, draft, source='model-candidate', expected=release)
+                    if graph._add_candidate(repo, candidate, draft, nodes=catalog, tags=tags) else None)
+        try:
+            with storage.write_transaction(c):
+                if lease and not c.execute("""select 1 from diagnostic_jobs
+                    where id=? and school_id=? and question_id=? and fingerprint=?
+                      and status='running' and lease_token=? and lease_until>?""",
+                    (lease[0], school, qid, fp, lease[1], now())).fetchone():
+                    return None
+                current = c.execute('select * from diagnostic_cards where school_id=? and question_id=? and fingerprint=?',
+                                    (school, qid, fp)).fetchone()
+                if current != old or catalog != graph.catalog(c, school) or tags != repo.get_question_tags(qid):
+                    raise graph.PublicationAdvanced('诊断卡或课程目标已变化')
+                if not current:
+                    c.execute('insert into diagnostic_cards values(?,?,?,?,?,?,?,?)',
+                              (new_id,school,qid,fp,dumps(data),candidate['card_json'],source,now()))
+                if plan:
+                    graph.commit_publication(c, school, release, plan)
+                c.execute("""update diagnostic_jobs set status='completed',error_code='',
+                    lease_token=null,lease_until=null,updated_at=?
+                    where school_id=? and question_id=? and fingerprint=?""",(now(),school,qid,fp))
+        except graph.PublicationAdvanced:
+            if attempt == 2:
+                raise
+            continue
+        return candidate['id']
+
 
 def enqueue(repo,qid,data):
     q=repo.get_question(qid);fp=fingerprint(data);c=repo.conn
@@ -337,15 +383,25 @@ def _api(repo, user, action, p, g, w, data, fp):
         return {'available':False,'job_status':job_status,'message':'本题诊断正在准备，页面会自动刷新。你也可以先重做或查看解析。'}
     s=c.execute('select * from diagnostic_sessions where student_id=? and wrong_id=? and question_id=? and fingerprint=?',(user['id'],g['id'],w['question_id'],fp)).fetchone()
     from .diagnosis_adaptive import content_for, api as adaptive_api
-    adaptive=content_for(c,card)
-    requested=p.get('protocol_version',3)
-    # Upgrade only after an explicit choice; the adaptive API holds the write lock.
-    upgrade=s and s['protocol_version']!=3 and requested==3 and adaptive and action in ('diagnosis-start','diagnosis-event') and (action=='diagnosis-start' or p.get('event')=='select-mode') and s['status']=='active' and s['cursor']==0 and not s['assisted_at'] and not c.execute('select 1 from diagnostic_events where session_id=?',(s['id'],)).fetchone()
-    if (s and s['protocol_version']==3) or (not s and requested==3 and adaptive) or upgrade:
+    from .learning_graph import _effective
+    from .learning_graph_storage import diagnostic_view
+    requested = p.get('protocol_version', 3)
+    if s and s['protocol_version'] == 3:
         return adaptive_api(repo,user,action,p,g,w,data,card,s)
+    upgrade = (s and requested == 3 and
+               (action == 'diagnosis-start' or action == 'diagnosis-event' and p.get('event') == 'select-mode') and
+               s['status'] == 'active' and s['cursor'] == 0 and not s['assisted_at'] and
+               not c.execute('select 1 from diagnostic_events where session_id=?', (s['id'],)).fetchone())
+    effective = None
+    if upgrade or (not s and (requested == 3 or action == 'diagnosis-start')):
+        snapshot = diagnostic_view(c, card['school_id'], card['id'])
+        effective = _effective(card, *snapshot)
+        adaptive = content_for(c, card, reviewed=effective[0]) if requested == 3 else None
+        if adaptive:
+            return adaptive_api(repo,user,action,p,g,w,data,card,s,content=adaptive,snapshot=snapshot)
     if (s and s['protocol_version']==2) or (not s and p.get('protocol_version',2) in (2,3)):
         from .diagnosis_reasoning import api as reasoning_api
-        return reasoning_api(repo,user,action,p,g,w,data,card,s)
+        return reasoning_api(repo,user,action,p,g,w,data,card,s,effective=effective)
     if action=='diagnosis-state': return {'available':True,'state':state(c,s) if s else None}
     if action=='diagnosis-start':
         mode=p.get('mode');report=p.get('self_report','unsure')
@@ -353,15 +409,14 @@ def _api(repo, user, action, p, g, w, data, fp):
         if s: return {'available':True,'state':state(c,s)}
         note=p.get('note','')
         if not isinstance(note,str) or len(note)>300:raise InvalidRequest('思路记录请控制在 300 字内')
-        from .learning_graph import effective
-        effective_card,mappings,release_id=effective(c,card)
+        effective_card,mappings,release_id=effective
         mappings=[m for m in mappings if m.get('status')!='draft']
         steps=effective_card['steps'];indices=list(range(len(steps)))
         if mode=='quick':
             start=next((i for i,x in enumerate(steps) if x['stage']==report),0)
             indices=indices[start:start+2] or [start]
         try:
-            c.execute('insert into diagnostic_sessions(id,school_id,student_id,wrong_id,question_id,fingerprint,card_id,mode,self_report,steps_json,created_at,updated_at,effective_card_json,graph_mapping_json,graph_release_id) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            c.execute('insert or ignore into diagnostic_sessions(id,school_id,student_id,wrong_id,question_id,fingerprint,card_id,mode,self_report,steps_json,created_at,updated_at,effective_card_json,graph_mapping_json,graph_release_id) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                 ('ds-'+uuid.uuid4().hex,user['school_id'],user['id'],g['id'],w['question_id'],fp,card['id'],mode,report,dumps(indices),now(),now(),dumps(effective_card),dumps(mappings),release_id))
             c.commit()
         except Exception:
@@ -574,6 +629,7 @@ def test_config(repo,user):
 def run_once(db_path):
     from .db import connect,initialize_database
     from .repository import PhysicsRepository
+    from .learning_graph_storage import GraphStorageError
     c=connect(db_path)
     try:
         if c.execute("""select count(*) from sqlite_master where type='table'
@@ -632,16 +688,17 @@ def run_once(db_path):
             c.rollback()
             return None
         c.commit()
+        generated = False
         try:
             card=generate(repo,cfg,job)
-            c.execute('begin immediate')
-            claimed=c.execute("select 1 from diagnostic_jobs where id=? and status='running' and lease_token=?",(job['id'],token)).fetchone()
-            if claimed:
-                store_card(repo,job['question_id'],data,card,'model:'+cfg['model_name'])
-            c.commit()
+            generated = True
+            store_generated_card(repo,job['question_id'],data,card,'model:'+cfg['model_name'],
+                                 lease=(job['id'],token))
         except Exception as exc:
             c.rollback()
             code=getattr(exc,'code','generation_failed')
+            if generated or isinstance(exc, (sqlite3.Error, GraphStorageError)):
+                code='diagnosis_storage_failed'
             if code == 'diagnosis_config_changed':
                 c.execute("""update diagnostic_jobs set status='waiting_config',attempts=attempts-1,
                     error_code=?,updated_at=?,lease_until=null,lease_token=null where id=? and lease_token=?""",
