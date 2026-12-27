@@ -265,6 +265,28 @@ def _class_matches(entry_grade, entry_class, group_grade, group_name):
     return _canonical_class_key(eg or gg, ec) == _canonical_class_key(gg or eg, gn)
 
 
+def _normalized_grade(value):
+    if not isinstance(value, str):
+        return None
+    compact = _compact_text(value)
+    return compact if compact in _GRADE_NUMBERS else None
+
+
+def _class_grade(grade, class_name):
+    if (grade is not None and not isinstance(grade, str)) or (
+        class_name is not None and not isinstance(class_name, str)
+    ):
+        return None
+    raw_grade = _compact_text(grade) if grade else ""
+    raw_class = _compact_text(class_name) if class_name else ""
+    class_prefix = raw_class[:2] if raw_class[:2] in _GRADE_NUMBERS else None
+    if raw_grade:
+        if raw_grade not in _GRADE_NUMBERS or (class_prefix and class_prefix != raw_grade):
+            return None
+        return raw_grade
+    return class_prefix
+
+
 def _infer_school_year(conn, local_school_id):
     row = conn.execute(
         """
@@ -412,8 +434,9 @@ def _existing_account(conn, local_school_id, identity, entry, *, school_year=Non
         class_name = entry.get("class_name")
         if (
             identity["role"] == "student"
-            and entry.get("unique_name_in_class")
-            and normalized_name(class_name or "")
+            and entry.get("unique_name_in_class") is True
+            and isinstance(class_name, str)
+            and normalized_name(class_name)
         ):
             school_year = school_year or _infer_school_year(conn, local_school_id)
             same_class = [
@@ -425,6 +448,22 @@ def _existing_account(conn, local_school_id, identity, entry, *, school_year=Non
             ]
             if len(same_class) == 1:
                 return same_class[0]
+            if not same_class:
+                entry_grade = (
+                    _class_grade(entry.get("grade_level"), class_name)
+                    if _normalized_grade(entry.get("grade_level"))
+                    else None
+                )
+                if entry_grade and all(
+                    row["status"] == "active"
+                    and row["class_year"] == school_year
+                    and row["class_status"] == "active"
+                    and row["class_school"] == local_school_id
+                    and (row_grade := _class_grade(row["class_grade"], row["class_name"])) is not None
+                    and row_grade != entry_grade
+                    for row in same_name
+                ):
+                    return None
         raise CampusLoginError("发现同名的高中物理闭环系统账号，请联系管理员核对", 403)
     return None
 

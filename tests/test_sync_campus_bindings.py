@@ -218,6 +218,59 @@ class CampusBindingSyncTests(unittest.TestCase):
                 self.assertEqual(0, status)
                 self.assertEqual(valid, report["INTEGRATION_ALLOWED_CLASSES"])
 
+    def test_cross_grade_homonym_syncs_cleanly_and_blocks_ambiguous_variants(self):
+        self.conn.executemany(
+            "insert into class_groups(id,school_id,name,grade,school_year,status) values(?,?,?,?,?,?)",
+            [
+                ("class-g3-active", "school-demo", "高三1班", "高三", YEAR, "active"),
+                ("class-g1-other", "school-demo", "高一2班", "高一", YEAR, "active"),
+                ("class-unknown", "school-demo", "实验班", "", YEAR, "active"),
+            ],
+        )
+        self.conn.execute(
+            """insert into users(id,school_id,username,display_name,role,student_no,class_id,status,password_hash)
+               values('existing-g3','school-demo','existing_g3',?,'student','2023001','class-g3-active','active','keep')""",
+            (STUDENT["name"],),
+        )
+        self.conn.commit()
+
+        # Without unique_name_in_class=True, cross-grade homonym still fails closed
+        self.write([dict(STUDENT, unique_name_in_class=False)])
+        code, report = self.sync("--apply", "--rollback-out", str(self.rollback))
+        self.assertEqual(1, code)
+        self.assertEqual(1, report["by_grade"]["高一"]["conflicts"])
+        self.assertFalse(self.rollback.exists())
+
+        # With unique_name_in_class=True and only explicit cross-grade existing student, sync creates independent account
+        self.write([dict(STUDENT, unique_name_in_class=True)])
+        code, dry = self.sync()
+        self.assertEqual(0, code)
+        self.assertEqual(1, dry["by_grade"]["高一"]["new_users"])
+        self.assertEqual(0, dry["by_grade"]["高一"]["conflicts"])
+        code, applied = self.sync("--apply", "--rollback-out", str(self.rollback))
+        self.assertEqual((0, dry), (code, applied))
+        g3 = self.conn.execute("select username, class_id, student_no from users where id='existing-g3'").fetchone()
+        self.assertEqual(("existing_g3", "class-g3-active", "2023001"), tuple(g3))
+        bound = self.conn.execute(
+            "select user_id from campus_accounts where external_id=?", (STUDENT["external_id"],)
+        ).fetchone()
+        self.assertIsNotNone(bound)
+        self.assertNotEqual("existing-g3", bound[0])
+
+        # Adding an unknown-grade or same-grade same-name active student fails closed for a new homonym
+        other = dict(STUDENT, number="9527812", external_id="private-external-2",
+                     grade_level="高二", class_name="高二3班", unique_name_in_class=True)
+        self.conn.execute(
+            """insert into users(id,school_id,username,display_name,role,class_id,status,password_hash)
+               values('existing-unknown','school-demo','existing_unknown',?,'student','class-unknown','active','keep')""",
+            (STUDENT["name"],),
+        )
+        self.conn.commit()
+        self.write([other])
+        code, report = self.sync("--dry-run")
+        self.assertEqual(1, code)
+        self.assertEqual(1, report["by_grade"]["高二"]["conflicts"])
+
     def test_existing_read_only_source_is_required(self):
         self.write([STUDENT])
         missing = self.path.with_name("missing.sqlite3")

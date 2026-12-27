@@ -287,16 +287,16 @@ class CampusSsoUnitTests(unittest.TestCase):
     def test_ambiguous_or_cross_class_or_inactive_existing_accounts_are_rejected(self):
         self.conn.execute(
             "insert into class_groups(id, school_id, name, grade, school_year, status) values(?,?,?,?,?,?)",
-            ("class-g2-10", self.school_id, "高二10班", "高二", "2025-2026", "active"),
+            ("class-g1-2", self.school_id, "高一2班", "高一", "2025-2026", "active"),
         )
         self.conn.execute(
             "insert into class_groups(id, school_id, name, grade, school_year, status) values(?,?,?,?,?,?)",
-            ("class-g2-11", self.school_id, "高二11班", "高二", "2025-2026", "active"),
+            ("class-g2-10", self.school_id, "高二10班", "高二", "2025-2026", "active"),
         )
-        # Same name in different class ("张同学" in 高二11班 instead of 高一1班)
+        # Same name in different class of the same grade ("张同学" in 高一2班 instead of 高一1班)
         self.conn.execute(
             "insert into users(id, school_id, username, display_name, role, class_id, status, password_hash) values(?,?,?,?,?,?,?,?)",
-            ("stu-diff-class", self.school_id, "zhangtongxue", "张同学", "student", "class-g2-11", "active", "sso-managed"),
+            ("stu-diff-class", self.school_id, "zhangtongxue", "张同学", "student", "class-g1-2", "active", "sso-managed"),
         )
         # Same name with unique_name_in_class=False
         self.conn.execute(
@@ -321,6 +321,211 @@ class CampusSsoUnitTests(unittest.TestCase):
                 campus_sso.confirm_campus_login(self.conn, ticket)
             self.assertEqual(ctx.exception.status, 403)
         self.assertEqual(self.conn.execute("select count(*) from users where role = 'student'").fetchone()[0], 3)
+
+    def test_cross_grade_real_homonym_creates_independent_account_without_polluting_existing(self):
+        self.conn.executemany(
+            "insert into class_groups(id, school_id, name, grade, school_year, status) values(?,?,?,?,?,?)",
+            [
+                ("class-g3-1", self.school_id, "高三1班", "高三", "2025-2026", "active"),
+                ("class-g3-18-prefix", self.school_id, "高三18班", "", "2025-2026", "active"),
+            ],
+        )
+        self.conn.executemany(
+            """
+            insert into users(id, school_id, username, display_name, role, class_id, student_no, enrollment_year, status, password_hash)
+            values(?,?,?,?,?,?,?,?,?,?)
+            """,
+            [
+                ("stu-g3-1", self.school_id, "zhang_g3", "张同学", "student", "class-g3-1", "2023001", "3", "active", "keep-g3-hash"),
+                ("stu-g3-2", self.school_id, "li_g3", "李同学", "student", "class-g3-18-prefix", "2023002", "3", "active", "keep-g3-li"),
+            ],
+        )
+        self.conn.commit()
+        g3_before = dict(self.conn.execute("select * from users where id = 'stu-g3-1'").fetchone())
+
+        # 高一 student with unique_name_in_class=True and explicit cross-grade existing 高三 student
+        with patch("highschoolphysics.campus_sso.verify_campus_token", return_value=self._student_identity()):
+            ticket1 = campus_sso.prepare_campus_login(self.conn, "tok-g1")
+        user1 = campus_sso.confirm_campus_login(self.conn, ticket1)
+        self.assertNotEqual(user1["id"], "stu-g3-1")
+        self.assertEqual(user1["username"], "2026001")
+        self.assertEqual(user1["student_no"], "2026001")
+        self.assertEqual(user1["enrollment_year"], "1")
+        cg1 = self.conn.execute("select grade, name from class_groups where id = ?", (user1["class_id"],)).fetchone()
+        self.assertEqual((cg1["grade"], cg1["name"]), ("高一", "高一1班"))
+
+        # Existing 高三 student record and campus bindings remain completely untouched
+        g3_after = dict(self.conn.execute("select * from users where id = 'stu-g3-1'").fetchone())
+        self.assertEqual(g3_before, g3_after)
+        self.assertIsNone(self.conn.execute("select 1 from campus_accounts where user_id = 'stu-g3-1'").fetchone())
+
+        # 高二 student vs existing 高三 student whose class has empty grade but explicit "高三" prefix
+        li_ident = self._student_identity(external_id="ext-li-g2", number="2026002", name="李同学")
+        with patch("highschoolphysics.campus_sso.verify_campus_token", return_value=li_ident):
+            ticket2 = campus_sso.prepare_campus_login(self.conn, "tok-g2")
+        user2 = campus_sso.confirm_campus_login(self.conn, ticket2)
+        self.assertNotEqual(user2["id"], "stu-g3-2")
+        self.assertEqual(user2["username"], "2026002")
+        self.assertEqual(user2["enrollment_year"], "2")
+        self.assertEqual(self.conn.execute("select count(*) from users where role = 'student'").fetchone()[0], 4)
+
+    def test_cross_grade_homonym_boundaries_fail_closed(self):
+        base_entry = {
+            "number": "2026001",
+            "name": "张同学",
+            "grade_level": "高一",
+            "class_name": "高一1班",
+            "unique_name_in_class": True,
+        }
+        cases = [
+            (
+                "same_grade_different_class",
+                [("c1", "高一2班", "高一", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                dict(base_entry),
+            ),
+            (
+                "existing_empty_grade_no_prefix_numeric",
+                [("c1", "2班", "", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                dict(base_entry),
+            ),
+            (
+                "existing_empty_grade_no_prefix_named",
+                [("c1", "实验班", "", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                dict(base_entry),
+            ),
+            (
+                "existing_unknown_grade_label",
+                [("c1", "高三1班", "未分班", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                dict(base_entry),
+            ),
+            (
+                "existing_conflicting_grade_and_prefix",
+                [("c1", "高一2班", "高三", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                dict(base_entry),
+            ),
+            (
+                "existing_without_class",
+                [("c1", "高三1班", "高三", "2025-2026", "active")],
+                [("u1", None, "active")],
+                dict(base_entry),
+            ),
+            (
+                "entry_missing_grade_key",
+                [("c1", "高三1班", "高三", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                {k: v for k, v in base_entry.items() if k != "grade_level"},
+            ),
+            (
+                "entry_empty_grade_even_with_class_prefix",
+                [("c1", "高三1班", "高三", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                dict(base_entry, grade_level=""),
+            ),
+            (
+                "entry_unknown_grade",
+                [("c1", "高三1班", "高三", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                dict(base_entry, grade_level="初三"),
+            ),
+            (
+                "entry_conflicting_class_prefix",
+                [("c1", "高三1班", "高三", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                dict(base_entry, grade_level="高一", class_name="高二1班"),
+            ),
+            (
+                "unique_name_in_class_false",
+                [("c1", "高三1班", "高三", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                dict(base_entry, unique_name_in_class=False),
+            ),
+            (
+                "unique_name_in_class_missing",
+                [("c1", "高三1班", "高三", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                {k: v for k, v in base_entry.items() if k != "unique_name_in_class"},
+            ),
+            (
+                "unique_name_in_class_truthy_non_bool",
+                [("c1", "高三1班", "高三", "2025-2026", "active")],
+                [("u1", "c1", "active")],
+                dict(base_entry, unique_name_in_class=1),
+            ),
+            (
+                "multi_match_one_cross_grade_one_unknown_grade",
+                [
+                    ("c1", "高三1班", "高三", "2025-2026", "active"),
+                    ("c2", "实验班", "", "2025-2026", "active"),
+                ],
+                [("u1", "c1", "active"), ("u2", "c2", "active")],
+                dict(base_entry),
+            ),
+            (
+                "multi_match_one_cross_grade_one_same_grade",
+                [
+                    ("c1", "高三1班", "高三", "2025-2026", "active"),
+                    ("c2", "高一2班", "高一", "2025-2026", "active"),
+                ],
+                [("u1", "c1", "active"), ("u2", "c2", "active")],
+                dict(base_entry),
+            ),
+            (
+                "multi_match_one_cross_grade_one_historical_year",
+                [
+                    ("c1", "高三1班", "高三", "2025-2026", "active"),
+                    ("c2", "高三2班", "高三", "2024-2025", "active"),
+                ],
+                [("u1", "c1", "active"), ("u2", "c2", "active")],
+                dict(base_entry),
+            ),
+            (
+                "multi_match_one_cross_grade_one_inactive_user",
+                [("c1", "高三1班", "高三", "2025-2026", "active")],
+                [("u1", "c1", "active"), ("u2", "c1", "inactive")],
+                dict(base_entry),
+            ),
+        ]
+
+        for label, classes, users, entry in cases:
+            with self.subTest(case=label):
+                self.conn.execute("delete from campus_accounts")
+                self.conn.execute("delete from users where role = 'student'")
+                self.conn.execute("delete from class_groups")
+                self.conn.executemany(
+                    "insert into class_groups(id, school_id, name, grade, school_year, status) values(?,?,?,?,?,?)",
+                    [(cid, self.school_id, cname, cgrade, cyear, cstatus) for cid, cname, cgrade, cyear, cstatus in classes],
+                )
+                self.conn.executemany(
+                    "insert into users(id, school_id, username, display_name, role, class_id, status, password_hash) values(?,?,?,?,?,?,?,?)",
+                    [(uid, self.school_id, f"old_{uid}", "张同学", "student", cid, ustatus, "keep") for uid, cid, ustatus in users],
+                )
+                self.conn.commit()
+                with self.assertRaises(campus_sso.CampusLoginError) as ctx:
+                    campus_sso._existing_account(
+                        self.conn, self.school_id, self._student_identity(), entry, school_year="2025-2026",
+                    )
+                self.assertEqual(ctx.exception.status, 403)
+
+        # Non-student role (teacher) with same name is always rejected even with student-like fields
+        self.conn.execute(
+            "insert into users(id, school_id, username, display_name, role, status, password_hash) values(?,?,?,?,?,?,?)",
+            ("tch-same-name", self.school_id, "other_zhao", "赵老师", "teacher", "active", "keep"),
+        )
+        self.conn.commit()
+        with self.assertRaises(campus_sso.CampusLoginError) as ctx:
+            campus_sso._existing_account(
+                self.conn,
+                self.school_id,
+                self._teacher_identity(),
+                {"name": "赵老师", "grade_level": "高一", "class_name": "高一1班", "unique_name_in_class": True},
+                school_year="2025-2026",
+            )
+        self.assertEqual(ctx.exception.status, 403)
 
     def test_prebound_account_claims_existing_user_atomically(self):
         self.conn.execute(
