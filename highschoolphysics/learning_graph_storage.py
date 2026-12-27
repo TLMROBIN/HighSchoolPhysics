@@ -321,11 +321,16 @@ def _rebuild(c, row):
     return raw
 
 
-def _chain_hash(c, row):
+def _chain_hash(c, row, prefix=None):
     # A healthy replica must not mask corrupted authoritative bytes. Hash
     # compressed spans without replaying patches on every latest read.
-    digest = hashlib.sha256()
-    for part in _chain(c, row):
+    # Extend only a prefix verified in this write transaction. Checkpoints
+    # always start their own chain. Never carry digest state between reads.
+    extend = prefix is not None and row['depth'] > 0
+    if extend:
+        _validate(row, 20)
+    digest = prefix.copy() if extend else hashlib.sha256()
+    for part in ((row,) if extend else _chain(c, row)):
         raw = part['codec'] == 'raw-v1'
         size = part['raw_size'] if raw else part['psize']
         digest.update(struct.pack('>QQQ', part['version'], part['raw_size'], size))
@@ -333,7 +338,7 @@ def _chain_hash(c, row):
         digest.update(part['codec'].encode())
         for data in _chunks(c, TABLE, 'graph_json' if raw else 'payload', part['rid'], size):
             digest.update(data)
-    return digest.digest()
+    return digest
 
 
 def _check_watermark(c, school, latest):
@@ -346,7 +351,7 @@ def _head(c, row, chain_hash=None, expected=None):
     head = c.execute("""select rowid,typeof(raw_bytes),length(raw_bytes),
                         case when length(chain_sha256)=32 then chain_sha256 end from learning_graph_heads
                         where school_id=? and version=?""", (row['school_id'], row['version'])).fetchone()
-    if head and head[1] == 'blob' and head[2] == row['raw_size'] and head[3] == (chain_hash if chain_hash is not None else _chain_hash(c, row)):
+    if head and head[1] == 'blob' and head[2] == row['raw_size'] and head[3] == (chain_hash if chain_hash is not None else _chain_hash(c, row).digest()):
         # Treat the caller's previous JSON only as a hint. The current chain and
         # digest must agree even when a caller retained it across transactions.
         if (isinstance(expected, dict) and expected.get('school_id') == row['school_id'] and expected.get('id') == row['id']
@@ -361,8 +366,7 @@ def _head(c, row, chain_hash=None, expected=None):
     return None
 
 
-def _read_bytes(c, school, release_id=None):
-    version = schema_version(c)
+def _release_row(c, version, school, release_id=None):
     query = _metadata(version) + 'where school_id=? '
     if release_id is None:
         row = c.execute(query + 'order by version desc limit 1', (school,)).fetchone()
@@ -370,17 +374,19 @@ def _read_bytes(c, school, release_id=None):
             _check_watermark(c, school, row)
     else:
         row = c.execute(query + 'and id=?', (school, release_id)).fetchone()
-    if row is None:
-        return None, None
-    _validate(row, version)
-    raw = _head(c, row) if version == 20 and release_id is None else None
-    return row, raw if raw is not None else _rebuild(c, row)
+    if row is not None:
+        _validate(row, version)
+    return row
 
 
 def read(c, school, release_id=None):
     with _snapshot(c):
-        row, raw = _read_bytes(c, school, release_id)
-        return _logical(row, raw) if row is not None else (None, {'nodes': [], 'edges': [], 'cards': {}})
+        version = schema_version(c)
+        row = _release_row(c, version, school, release_id)
+        if row is None:
+            return None, {'nodes': [], 'edges': [], 'cards': {}}
+        raw = _head(c, row) if version == 20 and release_id is None else None
+        return _logical(row, raw if raw is not None else _rebuild(c, row))
 
 
 _diagnosis_lock = Lock()
@@ -401,13 +407,24 @@ def diagnostic_view(c, school, card_id):
             except OSError:
                 pass
         with _snapshot(c):
-            row, raw = _read_bytes(c, school)
-        if row is None:
-            return None, {'cards': {}}
-        key = None
-        if identity and len(raw) <= 16 << 20:
-            key = (identity, school, row['id'], row['version'], row['digest'] or hashlib.sha256(raw).digest())
-        if key is not None and _diagnosis_cache and _diagnosis_cache[0] == key:
+            version = schema_version(c)
+            row = _release_row(c, version, school)
+            if row is None:
+                return None, {'cards': {}}
+            # Verify the actual payloads, including ancestors, on every B8 hit.
+            # Only a verified miss needs to materialize the full head again.
+            chain = _chain_hash(c, row).digest() if version == 20 else None
+            raw = None if chain else _rebuild(c, row)
+            key = None
+            if identity and row['raw_size'] <= 16 << 20:
+                key = (identity, school, version, row['id'], row['version'],
+                       chain or row['digest'] or hashlib.sha256(raw).digest())
+            hit = key is not None and _diagnosis_cache is not None and _diagnosis_cache[0] == key
+            if not hit and chain:
+                raw = _head(c, row, chain)
+                if raw is None:
+                    raw = _rebuild(c, row)
+        if hit:
             graph = _diagnosis_cache[1]
         else:
             graph = _logical(row, raw)[1]
@@ -446,7 +463,7 @@ def iter_releases(c, school=None):
 
 
 def insert_graph(c, graph, **metadata):
-    write_prepared(c, prepare_graph(c, graph, **metadata))
+    write_prepared(c, prepare_graph(c, graph, **metadata), check_base=False)
 
 
 def prepare_graph(c, graph, *, expected=None, **metadata):
@@ -460,7 +477,7 @@ def prepare_graph(c, graph, *, expected=None, **metadata):
 
 
 def insert_release(c, row, *, rowid=None, policy=None):
-    write_prepared(c, _prepare(c, row, rowid, policy, generated=False))
+    write_prepared(c, _prepare(c, row, rowid, policy, generated=False), check_base=False)
 
 
 def _full_payload(raw, delta):
@@ -513,7 +530,7 @@ def _prepare(c, row, rowid, policy, *, generated, expected=None):
             _validate(previous, version)
             _check(previous['version'] < row['version'], 'Graph versions must be appended')
             guard = _chain_hash(c, previous)
-            base = _head(c, previous, guard, expected)
+            base = _head(c, previous, guard.digest(), expected)
             if base is None:
                 base = _rebuild(c, previous)
             same_policy = c.execute('select 1 from learning_graph_heads where school_id=? and version=? '
@@ -533,7 +550,7 @@ def _prepare(c, row, rowid, policy, *, generated, expected=None):
     return version, values, raw, policy, guard
 
 
-def write_prepared(c, prepared, *, check_base=False):
+def write_prepared(c, prepared, *, check_base=True):
     version, values, raw, policy, guard = prepared
     if check_base:
         _check(schema_version(c) == version, 'Graph storage format changed')
@@ -543,20 +560,30 @@ def write_prepared(c, prepared, *, check_base=False):
             _check_watermark(c, values['school_id'], row)
             if row is not None:
                 _validate(row, version)
-            _check((_chain_hash(c, row) if row is not None else None) == guard,
+            current = _chain_hash(c, row) if row is not None else None
+            _check((current is None and guard is None) or
+                   (current is not None and guard is not None and current.digest() == guard.digest()),
                    'Graph publication bytes changed while preparing write')
+            if values['depth']:
+                _check(row is not None and values['depth'] == row['depth'] + 1 and
+                       values['base_version'] == row['version'], 'Broken graph ancestry')
+            guard = current
     names = ','.join(values)
     slots = ','.join('?' for _ in values)
+    before = c.total_changes if c.in_transaction else None
     c.execute(f'insert into learning_graph_releases ({names}) values ({slots})', tuple(values.values()))
 
     if version == 20:
         inserted = c.execute(_metadata(20) + 'where school_id=? and version=?',
                              (values['school_id'], values['version'])).fetchone()
+        # Autocommit and side effects from triggers invalidate prefix reuse.
+        prefix = guard if before is not None and c.total_changes == before + 1 else None
+        checksum = _chain_hash(c, inserted, prefix).digest()
         c.execute("""insert into learning_graph_heads(school_id,version,write_policy,chain_sha256,raw_bytes)
             values(?,?,?,?,?)
             on conflict(school_id) do update set version=excluded.version,
                 write_policy=excluded.write_policy,chain_sha256=excluded.chain_sha256,raw_bytes=excluded.raw_bytes""",
-            (values['school_id'], values['version'], policy, _chain_hash(c, inserted), raw))
+            (values['school_id'], values['version'], policy, checksum, raw))
 
 
 def verify(c):

@@ -284,6 +284,67 @@ class StorageTests(unittest.TestCase):
             "select depth from learning_graph_releases order by version")])
         self.assertEqual(8, storage.verify(c))
 
+    def test_incremental_chain_matches_full_scan_and_resets_at_checkpoint(self):
+        c = self.database()
+        for n in range(1, 11):
+            with c, patch.object(storage, '_chain', wraps=storage._chain) as scan:
+                c.execute('begin immediate')
+                storage.insert_release(c, release(n, body=history(n)))
+                # One verification of the base and a fresh chain at each checkpoint.
+                self.assertEqual(int(n > 1) + int(n in (1, 9)), scan.call_count)
+            self.assertEqual(n, storage.verify(c))
+        c.execute('create table events(v)')
+        c.execute('create trigger side_effect after insert on learning_graph_releases '
+                  'begin insert into events values(new.version); end')
+        with c, patch.object(storage, '_chain', wraps=storage._chain) as scan:
+            c.execute('begin immediate')
+            storage.insert_release(c, release(11, body=history(11)))
+            self.assertEqual(2, scan.call_count)
+        self.assertEqual(11, storage.verify(c))
+
+    def test_incremental_chain_checks_new_metadata_before_commit(self):
+        c = self.database()
+        with c:
+            storage.insert_release(c, release(1, body=history(1)))
+        with self.assertRaises(ERROR), storage.write_transaction(c):
+            storage.insert_release(c, dict(release(2, body=history(2)), source=b'invalid'))
+        meta, data = graph.latest(c, 'a')
+        prepared = graph.prepare_publication(c, 'a', data, expected=meta)
+        prepared[2][1]['depth'] = 3
+        with self.assertRaisesRegex(ERROR, 'Broken graph ancestry'), storage.write_transaction(c):
+            graph.commit_publication(c, 'a', meta, prepared)
+        self.assertEqual(1, storage.verify(c))
+
+    def test_prepared_chain_rechecked_after_snapshot_ends(self):
+        c = self.database()
+        with c:
+            storage.insert_release(c, release(1, body=history(1)))
+        with storage._snapshot(c):
+            meta, data = graph.latest(c, 'a')
+            plan = graph.prepare_publication(c, 'a', data, expected=meta)
+        c.execute('drop trigger graph_release_no_update')
+        with c:
+            c.execute("update learning_graph_releases set payload=x'01'")
+        with self.assertRaises(ERROR), storage.write_transaction(c):
+            graph.commit_publication(c, 'a', meta, plan)
+        self.assertEqual(1, c.execute('select count(*) from learning_graph_releases').fetchone()[0])
+
+    def test_diagnosis_reuses_view_only_after_matching_complete_chain(self):
+        with tempfile.TemporaryDirectory() as folder, closing(connect(Path(folder)/'graph.db')) as c:
+            self.database().backup(c)
+            for n in (1, 2):
+                storage.insert_release(c, release(n, body=history(n)))
+            c.commit()
+            storage.diagnostic_view(c, 'a', 'unknown')
+            with patch.object(storage, '_head', side_effect=AssertionError), patch.object(
+                    storage, '_parse', side_effect=AssertionError):
+                meta, _ = storage.diagnostic_view(c, 'a', 'unknown')
+                self.assertEqual('a-2', meta['id'])
+            c.execute('drop trigger graph_release_no_update')
+            c.execute("update learning_graph_releases set payload=x'01' where version=1")
+            with self.assertRaises(ERROR):
+                storage.diagnostic_view(c, 'a', 'unknown')
+
     def test_partial_compression_respects_full_stream_cutoff(self):
         raw = b''.join(hashlib.sha256(str(i).encode()).hexdigest().encode() for i in range(5000))
         full = zlib.compress(raw, 3)
