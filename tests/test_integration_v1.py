@@ -760,15 +760,19 @@ class Handoff(unittest.TestCase):
                         data = wire.parse(response.read())
                         self.assertEqual(200, response.status)
                         self.assertEqual("1", response.getheader("X-HSP-Nav-Switched"))
+                        owner_ts = int(response.getheader("X-HSP-Nav-Owner-Ts"))
                         cookies = response.headers.get_all("Set-Cookie")
                     self.assertFalse(any(value.startswith(api.EPOCH+"=") for value in cookies))
                     new_cookie = next(value.split(";", 1)[0] for value in cookies if value.startswith("hsp_session="))
                     self.assertIsNone(AuthService(c).user_from_token(old.token))
-                    self.assertEqual(("stu-1001", wire.sha(epoch)), tuple(c.execute(
-                        "select user_id,campus_epoch_hash from auth_sessions where campus_epoch_hash is not null"
+                    self.assertEqual(("stu-1001", wire.sha(epoch), owner_ts), tuple(c.execute(
+                        "select user_id,campus_epoch_hash,campus_owner_ts from auth_sessions where campus_epoch_hash is not null"
                     ).fetchone()))
                     self.assertTrue(data["path"].startswith("/physics/app?trial="))
                     headers["Cookie"] = new_cookie + f"; {api.EPOCH}={epoch}"
+                    status, replay_headers, _ = server.request("POST", url, payload, headers)
+                    self.assertEqual(200, status)
+                    self.assertEqual(str(owner_ts), replay_headers["X-HSP-Nav-Owner-Ts"])
                     self.assertEqual(200, server.request("GET", api.API+"navigation/"+nav, headers=headers)[0])
                     with c:
                         c.execute("delete from campus_accounts where user_id='stu-1001'")

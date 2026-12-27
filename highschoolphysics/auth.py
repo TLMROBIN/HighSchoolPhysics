@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
+from time import time_ns
+from typing import Optional
 import uuid
 
 from .errors import InvalidRequest, PermissionDenied, ResourceNotFound
@@ -11,6 +13,7 @@ from .security import hash_password, hash_token, new_session_token, verify_passw
 class LoginResult:
     token: str
     user: dict
+    campus_owner_ts: Optional[int] = None
 
 
 def _row_to_dict(row):
@@ -83,13 +86,20 @@ class AuthService:
         if campus_epoch_hash is not None:
             self.conn.execute("update auth_sessions set campus_epoch_hash=? where token_hash=?",
                               (campus_epoch_hash, hash_token(token)))
+        campus_owner_ts = None
+        if source == "campus_sso":
+            # The session insert holds SQLite's write lock while this value is issued.
+            previous = self.conn.execute("select max(campus_owner_ts) from auth_sessions").fetchone()[0]
+            campus_owner_ts = max(time_ns() // 1_000_000, (previous or 0) + 1)
+            self.conn.execute("update auth_sessions set campus_owner_ts=? where token_hash=?",
+                              (campus_owner_ts, hash_token(token)))
         audit_action = "campus_sso_login" if source == "campus_sso" else "sso_login"
         self._identity_audit(row["id"], audit_action, row["id"], {"user_agent": user_agent})
         if commit:
             self.conn.commit()
         user = _row_to_dict(row)
         user.pop("password_hash", None)
-        return LoginResult(token=token, user=user)
+        return LoginResult(token=token, user=user, campus_owner_ts=campus_owner_ts)
 
     def session_source(self, token):
         if not token:

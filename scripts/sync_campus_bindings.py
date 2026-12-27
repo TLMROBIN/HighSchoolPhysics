@@ -93,10 +93,11 @@ def _record(row, blocked):
     grade = campus._compact_text(row["grade_level"])
     name = campus.normalized_name(row["name"])
     class_name = campus._compact_text(row["class_name"])
+    class_grade = class_name[:2]
     number = row["number"].strip()
     unique = row.get("unique_name_in_class", False)
     if (grade not in campus._GRADE_NUMBERS or "," in class_name or not isinstance(unique, bool)
-        or number in blocked):
+        or number in blocked or (class_grade in campus._GRADE_NUMBERS and class_grade != grade)):
         raise ValueError
     identity = dict(school_id=row["campus_school_id"], external_id=row["external_id"],
                     number=number, name=name, role="student")

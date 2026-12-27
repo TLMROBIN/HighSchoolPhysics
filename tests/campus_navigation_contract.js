@@ -6,6 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const script = new vm.Script(fs.readFileSync(path.join(__dirname, '../highschoolphysics/assets/campus-navigation.js'), 'utf8'));
 const appScript = new vm.Script(fs.readFileSync(path.join(__dirname, '../highschoolphysics/assets/app.js'), 'utf8'));
+const ownerScript = new vm.Script(fs.readFileSync(path.join(__dirname, '../highschoolphysics/assets/campus-owner.js'), 'utf8'));
 const origin = 'https://campus.test';
 const name = 'campus_learning_nav_stack';
 const owner = 'hsp-nav-owner';
@@ -30,12 +31,12 @@ const save = frames => sessionStorage.setItem(name,JSON.stringify({v:1,frames}))
 const read = () => JSON.parse(sessionStorage.getItem(name)).frames;
 const tick = () => new Promise(resolve=>setImmediate(resolve));
 
-function ordinaryPage(campusOwner, tabStorage=storage()) {
+function ordinaryPage(campusOwner, ts, tabStorage=storage()) {
   const events = {};
   const calls = [];
   const location = {origin, replace: target=>location.target=target};
   const document = {
-    body:{dataset:{basePath:'/physics', hspCampusOwner:campusOwner}},
+    body:{dataset:{basePath:'/physics', hspCampusOwner:campusOwner, hspCampusOwnerTs:ts}},
     documentElement:{style:{}}, querySelector:()=>null, getElementById:()=>null,
     addEventListener:()=>{}, baseURI:origin+'/physics/exams',
   };
@@ -44,14 +45,16 @@ function ordinaryPage(campusOwner, tabStorage=storage()) {
     dispatchEvent:event=>events[event.type]?.(event),
     fetch:async (url, options)=>{calls.push({url, options}); return {status:200};},
   };
-  appScript.runInNewContext({
+  const context = vm.createContext({
     window, document, location, sessionStorage:tabStorage, localStorage, URL, Headers, Event,
   });
+  ownerScript.runInContext(context);
+  appScript.runInContext(context);
   return {events, calls, location, window, tabStorage};
 }
 
 async function open({incoming, login, campusOnly=false, recovery=false, account='alice', switched=false,
-                     route=trial, source, nav=uid(2)}={}) {
+                     ownerTs=null, route=trial, source, nav=uid(2)}={}) {
   const result = {links:[], buttons:[], events:{}, errors:[]};
   const launch = incoming && {dataset:{campusLaunch:origin, campusOnly:campusOnly?'1':''},
     querySelector:()=>result, append:link=>result.links.push(link)};
@@ -68,7 +71,8 @@ async function open({incoming, login, campusOnly=false, recovery=false, account=
     querySelectorAll:()=>source?[element]:[],open:()=>{},write:()=>result.rendered=true,close:()=>{}
   };
   const fetch = async (endpoint,opts) => {
-    const headers = {get:k=>({'Content-Type':'text/html','X-HSP-Nav-Owner':account,'X-HSP-Nav-Switched':switched?'1':''})[k]};
+    const headers = {get:k=>({'Content-Type':'text/html','X-HSP-Nav-Owner':account,
+      'X-HSP-Nav-Owner-Ts':ownerTs,'X-HSP-Nav-Switched':switched?'1':''})[k]};
     let body;
     if (endpoint.endsWith('/consume')) {
       if (login) return {ok:false,status:401,json:async()=>({error:'login_required',resume:'opaque'})};
@@ -89,7 +93,9 @@ async function open({incoming, login, campusOnly=false, recovery=false, account=
     IntersectionObserver:class {constructor(cb){this.cb=cb;} observe(target){this.cb([{isIntersecting:true,target}]);} unobserve(){}},
     MutationObserver:class {observe(){}}
   };
-  script.runInNewContext(context);
+  vm.createContext(context);
+  ownerScript.runInContext(context);
+  script.runInContext(context);
   await tick();
   if (!campusOnly) assert.equal(result.textContent,undefined);
   return result;
@@ -186,33 +192,55 @@ async function open({incoming, login, campusOnly=false, recovery=false, account=
   assert.equal(sessionStorage.getItem(owner),null);
 
   const ownerKey = 'hsp-campus-active-owner';
-  const original = ordinaryPage('a'.repeat(64));
+  const a = 'a'.repeat(64), b = 'b'.repeat(64);
+  localStorage.setItem(ownerKey,a);
+  const original = ordinaryPage(a,90);
+  assert.deepEqual(JSON.parse(localStorage.getItem(ownerKey)),{owner:a,ts:90});
   original.tabStorage.setItem(name,JSON.stringify({v:1,frames:[oldTrial]}));
-  original.tabStorage.setItem(owner,'a'.repeat(64));
-  ordinaryPage('a'.repeat(64));
-  original.events.storage({key:ownerKey,newValue:'a'.repeat(64),storageArea:localStorage});
+  original.tabStorage.setItem(owner,a);
+  ordinaryPage(a,100);
+  original.events.storage({key:ownerKey,newValue:localStorage.getItem(ownerKey),storageArea:localStorage});
   await original.window.fetch('api/learning/bank');
-  assert.equal(original.calls[0].options.headers.get('X-HSP-Document-Owner'),'a'.repeat(64));
+  assert.equal(original.calls[0].options.headers.get('X-HSP-Document-Owner'),a);
   assert.equal(original.location.target,undefined);
   assert.ok(original.tabStorage.getItem(name));
 
-  const switched = ordinaryPage('b'.repeat(64));
-  const secondOldTab = ordinaryPage('a'.repeat(64));
-  localStorage.setItem(ownerKey,'b'.repeat(64));
-  secondOldTab.events.storage({key:ownerKey,newValue:'b'.repeat(64),storageArea:localStorage});
-  assert.equal(secondOldTab.location.target,'/physics/app?campus_reopen=1');
-  assert.equal(secondOldTab.calls.length,0);
+  const switched = ordinaryPage(b,200);
+  const lateStorage = storage();
+  lateStorage.setItem(name, JSON.stringify({v:1,frames:[oldTrial]}));
+  const late = ordinaryPage(a,100,lateStorage);
+  assert.equal(late.location.target,'/physics/app?campus_reopen=1');
+  await assert.rejects(late.window.fetch('api/learning/bank'), /请从学校中控重新打开/);
+  assert.equal(late.calls.length,0);
+  assert.equal(lateStorage.getItem(name),null);
+  ordinaryPage('',undefined);
+  ordinaryPage(undefined,undefined);
+  ordinaryPage(b,150);
+  assert.deepEqual(JSON.parse(localStorage.getItem(ownerKey)),{owner:b,ts:200});
+  // An old storage event can reach B after B has already initialized.
+  switched.events.storage({key:ownerKey,newValue:JSON.stringify({owner:a,ts:100}),storageArea:localStorage});
+  await switched.window.fetch('api/learning/bank');
+  assert.equal(switched.location.target,undefined);
+
+  const lateHandoff = await open({incoming:chat,campusOnly:true,account:a,ownerTs:'100'});
+  assert.equal(lateHandoff.textContent,'请从学校中控重新打开');
+  assert.equal(lateHandoff.rendered,undefined);
+  assert.deepEqual(JSON.parse(localStorage.getItem(ownerKey)),{owner:b,ts:200});
+  const freshHandoff = await open({incoming:chat,account:b,ownerTs:'201'});
+  assert.ok(freshHandoff.rendered);
+  assert.deepEqual(JSON.parse(localStorage.getItem(ownerKey)),{owner:b,ts:201});
+
   await assert.rejects(original.window.fetch('/physics/api/student/wrongs'), /请从学校中控重新打开/);
-  original.events.storage({key:ownerKey,newValue:'b'.repeat(64),storageArea:localStorage});
+  original.events.storage({key:ownerKey,newValue:localStorage.getItem(ownerKey),storageArea:localStorage});
   assert.equal(original.calls.length,1);
   assert.equal(original.location.target,'/physics/app?campus_reopen=1');
   assert.equal(original.tabStorage.getItem(name),null);
   assert.equal(original.tabStorage.getItem(owner),null);
-  assert.equal(localStorage.getItem(ownerKey),'b'.repeat(64));
+  assert.deepEqual(JSON.parse(localStorage.getItem(ownerKey)),{owner:b,ts:201});
 
   localStorage.removeItem(ownerKey);
   switched.events.storage({key:ownerKey,newValue:null,storageArea:localStorage});
   await assert.rejects(switched.window.fetch('api/learning/bank'), /请从学校中控重新打开/);
-  assert.equal(switched.calls.length,0);
+  assert.equal(switched.calls.length,1);
   assert.equal(switched.location.target,'/physics/app?campus_reopen=1');
 })().catch(err=>{console.error(err);process.exitCode=1;});

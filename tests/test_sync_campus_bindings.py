@@ -198,6 +198,26 @@ class CampusBindingSyncTests(unittest.TestCase):
             conn.rollback()
             self.assertEqual(0, conn.execute("select count(*) from child").fetchone()[0])
 
+    def test_conflicting_grade_prefix_rolls_back_even_for_excluded_class(self):
+        baseline = list(self.conn.iterdump())
+        second = dict(STUDENT, number="9527812", name="合成隐私字段乙",
+                      external_id="private-external-2", grade_level="高二")
+        for class_name in ("高三1班", "高 三 １ 班", "高三压测班"):
+            with self.subTest(class_name=class_name):
+                self.write([STUDENT, dict(second, class_name=class_name)])
+                status, report = self.sync("--apply", "--rollback-out", str(self.rollback))
+                self.assertEqual(1, status)
+                self.assertEqual(1, report["by_grade"]["高二"]["conflicts"])
+                self.assertNotIn("INTEGRATION_ALLOWED_CLASSES", report)
+                self.assertEqual(baseline, list(self.conn.iterdump()))
+                self.assertFalse(self.rollback.exists())
+        for valid in ("1班", "高二1班"):
+            with self.subTest(class_name=valid):
+                self.write([dict(second, class_name=valid)])
+                status, report = self.sync()
+                self.assertEqual(0, status)
+                self.assertEqual(valid, report["INTEGRATION_ALLOWED_CLASSES"])
+
     def test_existing_read_only_source_is_required(self):
         self.write([STUDENT])
         missing = self.path.with_name("missing.sqlite3")

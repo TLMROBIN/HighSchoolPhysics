@@ -66,6 +66,9 @@ def migrate(conn):
     with conn:
         conn.execute("begin immediate")
         _ensure_column(conn, "auth_sessions", "campus_epoch_hash text")
+        _ensure_column(conn, "auth_sessions", "campus_owner_ts integer")
+        conn.execute("""update auth_sessions set campus_owner_ts=rowid
+                        where source='campus_sso' and campus_owner_ts is null""")
 
 
 def config_file_path():

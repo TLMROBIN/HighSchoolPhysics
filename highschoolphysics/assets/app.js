@@ -1,12 +1,8 @@
 (function () {
   const owner = document.body.dataset.hspCampusOwner;
-  const ownerKey = "hsp-campus-active-owner";
-  if (owner === undefined) return;
-  try {
-    if (owner) localStorage.setItem(ownerKey, owner);
-    else localStorage.removeItem(ownerKey);
-  } catch (_) {}
-  if (!owner) return;
+  const ts = Number(document.body.dataset.hspCampusOwnerTs);
+  if (!owner || !Number.isSafeInteger(ts)) return;
+  const marker = window.hspCampusOwner;
 
   const base = document.body.dataset.basePath || "";
   let frozen = false;
@@ -24,13 +20,13 @@
   }
   function checkOwner() {
     try {
-      if (localStorage.getItem(ownerKey) !== owner) freeze();
+      if (marker.read()?.owner !== owner) freeze();
     } catch (_) {}
     return !frozen;
   }
   window.addEventListener("storage", event => {
     if ((!event.storageArea || event.storageArea === localStorage) &&
-        (event.key === null || (event.key === ownerKey && event.newValue !== owner))) freeze();
+        (event.key === null || event.key === marker.key)) checkOwner();
   });
   window.addEventListener("pageshow", checkOwner);
   document.addEventListener("submit", event => {
@@ -56,6 +52,9 @@
         (await response.clone().json().catch(() => ({})))?.error === "campus_session_invalidated") freeze();
     return response;
   };
+  try {
+    if (!marker.publish(owner, ts)) freeze();
+  } catch (_) {}
 })();
 
 // Pages outside the learning workspace also offer explicit logout.

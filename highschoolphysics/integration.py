@@ -473,6 +473,8 @@ def consume(repo, user, hid, p, jar, bridge, updates, *, nav_headers=None):
                 "campus_session_invalidated" if pure_campus(row["identity"]) else "handoff_expired")
     require(nav == p["nav_id"] and p["return_to"] == row["return_path"])
     mine = same(c, user, row)
+    if nav_headers is not None and mine and user.get("campus_owner_ts") is not None:
+        nav_headers["X-HSP-Nav-Owner-Ts"] = str(user["campus_owner_ts"])
     clear = cookie(PROOF + nav, "", 0)
     if done:
         require(mine or not user, "handoff_used")
@@ -543,6 +545,8 @@ def consume(repo, user, hid, p, jar, bridge, updates, *, nav_headers=None):
             binding=identities.pairs(row["identity"])["campus"],
             campus_epoch_hash=sha(jar[EPOCH]),
         )
+        if nav_headers is not None:
+            nav_headers["X-HSP-Nav-Owner-Ts"] = str(session.campus_owner_ts)
         updates.extend([cookie("hsp_session", session.token, 2592000), cookie("hsp_id_token_hint", "", 0)])
         if FLOW in jar:
             c.execute("delete from integration_flow where browser_hash=?", (sha(jar[FLOW]),))
@@ -810,7 +814,8 @@ def launch(handler, c, user, parsed):
             + (' data-campus-only="1"' if campus_only else '')
             + (' data-campus-switched="1"' if switched else '') +
             '><p role="status">正在核对练习…</p><a href="/app">返回首页</a></main>'
-            '<script src="/assets/campus-navigation.js?v=integration-v141-4"></script></body></html>',
+            '<script src="/assets/campus-owner.js?v=1"></script>'
+            '<script src="/assets/campus-navigation.js?v=integration-v141-5"></script></body></html>',
             no_store=True,
         )
         return True

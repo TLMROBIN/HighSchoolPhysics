@@ -1,5 +1,6 @@
 (function () {
   'use strict';
+  if (document.body.dataset.hspCampusFrozen === '1') return;
   const launch = document.querySelector('[data-campus-launch]');
   const session = document.querySelector('[data-campus-parent]');
   const base = document.body.dataset.basePath || '';
@@ -14,6 +15,7 @@
   const started = Date.now();
   let active=true;
   let consumedOwner;
+  let publishedOwner = false;
   const controller = new AbortController();
   const lock=()=>{active=false;controller.abort();document.documentElement.style.visibility='hidden';};
   const guard=()=>{if(!active)throw Error('页面已切换，请重新打开。');};
@@ -101,10 +103,16 @@
     }
     if (endpoint.endsWith('/consume')) {
       consumedOwner = r.headers.get('X-HSP-Nav-Owner');
-      account(consumedOwner, r.headers.get('X-HSP-Nav-Switched')==='1');
-      if (consumedOwner) {
-        try {localStorage.setItem(activeOwnerName, consumedOwner);} catch(e) {}
+      const rawTs = r.headers.get('X-HSP-Nav-Owner-Ts');
+      if (consumedOwner && rawTs && Number.isSafeInteger(Number(rawTs))) {
+        let accepted = true;
+        try {
+          accepted = window.hspCampusOwner.publish(consumedOwner, Number(rawTs));
+          publishedOwner = accepted;
+        } catch(e) {}
+        if (!accepted) throw Object.assign(Error(reopen),{status:401,code:'campus_session_invalidated'});
       }
+      account(consumedOwner, r.headers.get('X-HSP-Nav-Switched')==='1');
     }
     return result;
   };
@@ -115,9 +123,13 @@
     if(e.persisted && !document.body.dataset.hspCampusFrozen){mask();location.reload();}
   });
   window.addEventListener('storage',e=>{
-    if (consumedOwner && (!e.storageArea || e.storageArea === localStorage) &&
-        (e.key === null || (e.key === activeOwnerName && e.newValue !== consumedOwner))) {
-      clearSession();mask();location.replace(base+'/app?campus_reopen=1');
+    if (publishedOwner && (!e.storageArea || e.storageArea === localStorage) &&
+        (e.key === null || e.key === activeOwnerName)) {
+      try {
+        if (window.hspCampusOwner.read()?.owner !== consumedOwner) {
+          clearSession();mask();location.replace(base+'/app?campus_reopen=1');
+        }
+      } catch(e) {}
     } else if (e.key==='hsp-logout' && !document.body.dataset.hspCampusOwner && Number(e.newValue)>=started) {
       clearSession();mask();location.reload();
     }

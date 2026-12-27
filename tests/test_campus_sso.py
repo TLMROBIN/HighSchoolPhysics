@@ -419,8 +419,8 @@ class CampusSsoUnitTests(unittest.TestCase):
             campus_sso.migrate(legacy)
             campus_sso.migrate(legacy)
             legacy.execute("insert into auth_sessions(token_hash,source) values('rollback','sso')")
-            self.assertEqual([("old","campus_sso",None), ("rollback","sso",None)], [tuple(row) for row in legacy.execute(
-                "select token_hash,source,campus_epoch_hash from auth_sessions order by token_hash"
+            self.assertEqual([("old","campus_sso",None,1), ("rollback","sso",None,None)], [tuple(row) for row in legacy.execute(
+                "select token_hash,source,campus_epoch_hash,campus_owner_ts from auth_sessions order by token_hash"
             )])
 
     def test_teacher_phone_and_staff_id_matching_and_auto_creation(self):
@@ -596,6 +596,7 @@ class CampusSsoHttpTests(unittest.TestCase):
 
     @patch.dict("os.environ", INTEGRATION_PUBLIC_ORIGIN="https://school.example.test",
                 INTEGRATION_SCHOOL_ID="school-demo", INTEGRATION_IDENTITY_FILE="/unused/identity.json")
+    @patch("highschoolphysics.auth.time_ns", new=lambda: 1_800_000_000_000_000_000)
     def test_epoch_reuse_rotation_and_trusted_api_invalidation(self):
         from contextlib import closing
 
@@ -613,23 +614,35 @@ class CampusSsoHttpTests(unittest.TestCase):
         self.assertTrue(epoch["secure"] and epoch["httponly"])
         epoch_cookie = integration.EPOCH + "=" + previous
         owner_pattern = rb'data-hsp-campus-owner="([0-9a-f]{64})"'
+        ts_pattern = rb'data-hsp-campus-owner-ts="([0-9]+)"'
         first_page = self._request("GET", "/app", headers=dict(gateway, Cookie=first+"; "+epoch_cookie))[2]
         document_owner = re.search(owner_pattern, first_page).group(1).decode()
+        first_ts = int(re.search(ts_pattern, first_page).group(1))
+        self.assertIn(b'/physics/assets/campus-owner.js?v=1', first_page)
         _, second = self._complete_login(
             route, student, extra_headers=dict(gateway, Cookie=first + "; " + epoch_cookie)
         )
         self.assertEqual(previous, self.confirm_cookies[integration.EPOCH].value)
-        self.assertEqual(200, self._request("GET", "/app", headers=dict(gateway, Cookie=first+"; "+epoch_cookie))[0])
+        older_status, _, older_page = self._request("GET", "/app", headers=dict(gateway, Cookie=first+"; "+epoch_cookie))
+        self.assertEqual(200, older_status)
+        self.assertEqual(first_ts, int(re.search(ts_pattern, older_page).group(1)))
         same = dict(gateway, Cookie=second+"; "+epoch_cookie, **{"X-HSP-Document-Owner": document_owner})
         status, _, page = self._request("GET", "/app", headers=same)
         self.assertEqual(200, status)
         self.assertEqual(document_owner, re.search(owner_pattern, page).group(1).decode())
+        second_ts = int(re.search(ts_pattern, page).group(1))
+        self.assertGreater(second_ts, first_ts)
 
         teacher = dict(student, external_id="ext-t", number="13900000001", role="teacher", name="周新师")
         _, third = self._complete_login(route, teacher, extra_headers=dict(gateway, Cookie=second + "; " + epoch_cookie))
         rotated = self.confirm_cookies[integration.EPOCH].value
         self.assertNotEqual(previous, rotated)
         self.assertNotEqual(previous[32:], rotated[32:])
+        _, _, teacher_page = self._request("GET", "/teacher", headers=dict(gateway, Cookie=f"{third}; {integration.EPOCH}={rotated}"))
+        self.assertGreater(int(re.search(ts_pattern, teacher_page).group(1)), second_ts)
+        self.assertNotEqual(document_owner, re.search(owner_pattern, teacher_page).group(1).decode())
+        _, _, login_page = self._request("GET", "/login", headers=gateway)
+        self.assertNotIn(b"data-hsp-campus-owner", login_page)
         switched = dict(same, Cookie=f"{third}; {integration.EPOCH}={rotated}")
         status, response, data = self._request("GET", "/api/student/wrongs", headers=switched)
         self.assertEqual(401, status)
