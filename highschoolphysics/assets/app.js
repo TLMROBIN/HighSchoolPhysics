@@ -1,14 +1,16 @@
 (function () {
   const owner = document.body.dataset.hspCampusOwner;
-  const ts = Number(document.body.dataset.hspCampusOwnerTs);
-  if (!owner || !Number.isSafeInteger(ts)) return;
-  const marker = window.hspCampusOwner;
+  const rawTs = document.body.dataset.hspCampusOwnerTs;
+  const ts = rawTs !== undefined && rawTs !== null && String(rawTs).trim() !== "" ? Number(rawTs) : NaN;
+  if (!owner || !window.hspCampusOwner) return;
 
   const base = document.body.dataset.basePath || "";
   let frozen = false;
+  const ownership = window.hspCampusOwner.track(owner, ts, freeze);
   function freeze() {
     if (frozen) return;
     frozen = true;
+    ownership.stop();
     document.body.dataset.hspCampusFrozen = "1";
     try {
       sessionStorage.removeItem("campus_learning_nav_stack");
@@ -20,13 +22,16 @@
   }
   function checkOwner() {
     try {
-      if (marker.read()?.owner !== owner) freeze();
+      return ownership.check();
     } catch (_) {}
     return !frozen;
   }
   window.addEventListener("storage", event => {
-    if ((!event.storageArea || event.storageArea === localStorage) &&
-        (event.key === null || event.key === marker.key)) checkOwner();
+    try { ownership.onStorage(event); } catch (_) {}
+  });
+  window.addEventListener("hsp-campus-logout", () => {
+    frozen = true;
+    ownership.stop();
   });
   window.addEventListener("pageshow", checkOwner);
   document.addEventListener("submit", event => {
@@ -52,20 +57,19 @@
         (await response.clone().json().catch(() => ({})))?.error === "campus_session_invalidated") freeze();
     return response;
   };
-  try {
-    if (!marker.publish(owner, ts)) freeze();
-  } catch (_) {}
+  try { ownership.start(); } catch (_) {}
 })();
 
 // Pages outside the learning workspace also offer explicit logout.
 document.addEventListener("click", event => {
   if (event.defaultPrevented || !event.target.closest('a[href$="/logout"]') ||
       document.querySelector("[data-campus-parent]")) return;
+  window.dispatchEvent(new Event("hsp-campus-logout"));
   try {
     sessionStorage.removeItem("campus_learning_nav_stack");
     sessionStorage.removeItem("hsp-nav-owner");
-    localStorage.removeItem("hsp-campus-active-owner");
     localStorage.setItem("hsp-logout", String(Date.now()));
+    localStorage.removeItem("hsp-campus-active-owner");
   } catch (_) {}
 });
 

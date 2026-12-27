@@ -67,7 +67,7 @@ from .question_export import (
 from .question_content import visible_question_asset_ids
 
 
-ASSET_VERSION = "20261227-campus-owner-v2"
+ASSET_VERSION = "20261227-campus-owner-v3"
 QUESTION_ASSET_VERSION = "20261217-review"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
@@ -202,7 +202,7 @@ def render_layout(title, user, body, active="", question_math=False):
             % (integration.identities.nav_owner(user), campus_ts) if campus_ts is not None else ""
         ),
         campus_owner_script=(
-            '<script src="/assets/campus-owner.js?v=1"></script>' if campus_ts is not None else ""
+            '<script src="/assets/campus-owner.js?v=2"></script>' if campus_ts is not None else ""
         ),
         asset_version=escape(ASSET_VERSION),
         toolbox_html=toolbox_html,
@@ -3239,7 +3239,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             '<title>校园登录恢复</title><body><main data-campus-recovery>'
             f'<p role="status">{CAMPUS_REOPEN}</p>'
             '<a href="/sso/login">使用统一平台登录</a></main>'
-            '<script src="/assets/campus-navigation.js?v=integration-v141-5"></script></body></html>',
+            '<script src="/assets/campus-navigation.js?v=integration-v141-6"></script></body></html>',
             HTTPStatus.UNAUTHORIZED, no_store=True,
         )
 
@@ -3513,7 +3513,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                             f'<div data-campus-parent="{escape(parent)}" data-codes="{escape(dumps(codes))}" '
                             f'data-campus-owner="{integration.identities.nav_owner(user)}" '
                             f'data-origin="{escape(integration.env("PUBLIC_ORIGIN"))}"></div>'
-                            + body + '<script src="/assets/campus-navigation.js?v=integration-v141-5" defer></script>'
+                            + body + '<script src="/assets/campus-navigation.js?v=integration-v141-6" defer></script>'
                         )
                         self._send_html(render_layout("我的学习", user, body, "app", question_math=True), no_store='original' in params)
                     else:

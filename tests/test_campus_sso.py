@@ -618,7 +618,7 @@ class CampusSsoHttpTests(unittest.TestCase):
         first_page = self._request("GET", "/app", headers=dict(gateway, Cookie=first+"; "+epoch_cookie))[2]
         document_owner = re.search(owner_pattern, first_page).group(1).decode()
         first_ts = int(re.search(ts_pattern, first_page).group(1))
-        self.assertIn(b'/physics/assets/campus-owner.js?v=1', first_page)
+        self.assertIn(b'/physics/assets/campus-owner.js?v=2', first_page)
         _, second = self._complete_login(
             route, student, extra_headers=dict(gateway, Cookie=first + "; " + epoch_cookie)
         )

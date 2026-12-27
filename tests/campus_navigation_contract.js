@@ -31,26 +31,34 @@ const save = frames => sessionStorage.setItem(name,JSON.stringify({v:1,frames}))
 const read = () => JSON.parse(sessionStorage.getItem(name)).frames;
 const tick = () => new Promise(resolve=>setImmediate(resolve));
 
-function ordinaryPage(campusOwner, ts, tabStorage=storage()) {
+function ordinaryPage(campusOwner, ts, tabStorage=storage(), sharedStorage=localStorage) {
   const events = {};
+  const docEvents = {};
+  const addListener = map => (name, fn) => {
+    const list = map[name] ? map[name].list : [];
+    list.push(fn);
+    const dispatch = event => list.forEach(cb => cb(event));
+    dispatch.list = list;
+    map[name] = dispatch;
+  };
   const calls = [];
   const location = {origin, replace: target=>location.target=target};
   const document = {
     body:{dataset:{basePath:'/physics', hspCampusOwner:campusOwner, hspCampusOwnerTs:ts}},
     documentElement:{style:{}}, querySelector:()=>null, getElementById:()=>null,
-    addEventListener:()=>{}, baseURI:origin+'/physics/exams',
+    addEventListener:addListener(docEvents), baseURI:origin+'/physics/exams',
   };
   const window = {
-    addEventListener:(name, fn)=>events[name]=fn,
+    addEventListener:addListener(events),
     dispatchEvent:event=>events[event.type]?.(event),
     fetch:async (url, options)=>{calls.push({url, options}); return {status:200};},
   };
   const context = vm.createContext({
-    window, document, location, sessionStorage:tabStorage, localStorage, URL, Headers, Event,
+    window, document, location, sessionStorage:tabStorage, localStorage:sharedStorage, URL, Headers, Event,
   });
   ownerScript.runInContext(context);
   appScript.runInContext(context);
-  return {events, calls, location, window, tabStorage};
+  return {events, docEvents, calls, location, document, window, tabStorage};
 }
 
 async function open({incoming, login, campusOnly=false, recovery=false, account='alice', switched=false,
@@ -87,9 +95,9 @@ async function open({incoming, login, campusOnly=false, recovery=false, account=
     return {ok:true,headers,json:async()=>body};
   };
   const context = {
-    URL, AbortController, sessionStorage, localStorage, document, location, fetch, scrollY:32,
+    URL, AbortController, Event, sessionStorage, localStorage, document, location, fetch, scrollY:32,
     navigator:{onLine:true}, history:{replaceState:(_,__,v)=>result.clean=v},
-    window:{addEventListener:(k,fn)=>result.events[k]=fn,HSPUUID:()=>uid(9)},
+    window:{addEventListener:(k,fn)=>result.events[k]=fn,dispatchEvent:e=>result.events[e.type]?.(e),HSPUUID:()=>uid(9)},
     IntersectionObserver:class {constructor(cb){this.cb=cb;} observe(target){this.cb([{isIntersecting:true,target}]);} unobserve(){}},
     MutationObserver:class {observe(){}}
   };
@@ -243,4 +251,170 @@ async function open({incoming, login, campusOnly=false, recovery=false, account=
   await assert.rejects(switched.window.fetch('api/learning/bank'), /请从学校中控重新打开/);
   assert.equal(switched.calls.length,1);
   assert.equal(switched.location.target,'/physics/app?campus_reopen=1');
+  assert.equal(localStorage.getItem(ownerKey),null);
+
+  // Strict interleaved Stage 2E TOCTOU race: A(100) reads empty and pauses,
+  // B(200) initializes and writes {B, 200}, then A resumes and writes {A, 100}.
+  const c = 'c'.repeat(64);
+  const backing = new Map();
+  const queue = [];
+  const tabs = [];
+  const makeBusStorage = (peer, hooks={}) => {
+    const area = {
+      getItem(k) {
+        const value = backing.has(k) ? backing.get(k) : null;
+        if (hooks.onGet) return hooks.onGet(k, value);
+        return value;
+      },
+      setItem(k, v) {
+        const next = String(v);
+        const prev = backing.has(k) ? backing.get(k) : null;
+        backing.set(k, next);
+        if (hooks.onSet) hooks.onSet(k, next);
+        if (prev !== next) queue.push({from: peer, key: k, newValue: next});
+      },
+      removeItem(k) {
+        const had = backing.has(k);
+        backing.delete(k);
+        if (had) queue.push({from: peer, key: k, newValue: null});
+      },
+    };
+    peer.area = area;
+    return area;
+  };
+  const drainStorageEvents = () => {
+    let delivered = 0;
+    while (queue.length) {
+      assert.ok(++delivered < 20, 'storage event loop should terminate quickly');
+      const item = queue.shift();
+      for (const peer of tabs) {
+        if (peer !== item.from && peer.page) {
+          peer.page.events.storage({key: item.key, newValue: item.newValue, storageArea: peer.area});
+        }
+      }
+    }
+  };
+
+  const peerA = {name: 'A'}, peerB = {name: 'B'};
+  const tabStorageA = storage(), tabStorageB = storage();
+  tabStorageA.setItem(name, JSON.stringify({v:1, frames:[oldTrial]}));
+  tabStorageB.setItem(name, JSON.stringify({v:1, frames:[oldTrial]}));
+  let pausedA = false;
+  const areaA = makeBusStorage(peerA, {
+    onGet(k, value) {
+      if (k === ownerKey && !pausedA) {
+        pausedA = true;
+        // Pause A after reading empty; B runs full initialization and writes {B, 200}.
+        peerB.page = ordinaryPage(b, 200, tabStorageB, makeBusStorage(peerB));
+        tabs.push(peerB);
+        assert.deepEqual(JSON.parse(backing.get(ownerKey)), {owner: b, ts: 200});
+      }
+      return value;
+    },
+  });
+  peerA.page = ordinaryPage(a, 100, tabStorageA, areaA);
+  tabs.push(peerA);
+  // A's stale setItem({A, 100}) overwrote B before storage events drained.
+  assert.deepEqual(JSON.parse(backing.get(ownerKey)), {owner: a, ts: 100});
+  assert.equal(queue[queue.length - 1].from, peerA);
+  assert.deepEqual(JSON.parse(queue[queue.length - 1].newValue), {owner: a, ts: 100});
+  // Drain cross-tab storage events: B heals to {B, 200}, then {B, 200} freezes A.
+  drainStorageEvents();
+  assert.deepEqual(JSON.parse(backing.get(ownerKey)), {owner: b, ts: 200});
+  assert.equal(peerB.page.location.target, undefined);
+  assert.equal(peerB.page.document.body.dataset.hspCampusFrozen, undefined);
+  assert.ok(tabStorageB.getItem(name));
+  await peerB.page.window.fetch('api/learning/bank');
+  assert.equal(peerB.page.calls.length, 1);
+  assert.equal(peerB.page.calls[0].options.headers.get('X-HSP-Document-Owner'), b);
+  assert.equal(peerA.page.location.target, '/physics/app?campus_reopen=1');
+  assert.equal(peerA.page.document.body.dataset.hspCampusFrozen, '1');
+  assert.equal(tabStorageA.getItem(name), null);
+  await assert.rejects(peerA.page.window.fetch('api/learning/bank'), /请从学校中控重新打开/);
+
+  // Same-user re-login (B, ts=250) keeps B alive and advances B's local ts to 250.
+  const peerB2 = {name: 'B2'};
+  peerB2.page = ordinaryPage(b, 250, storage(), makeBusStorage(peerB2));
+  tabs.push(peerB2);
+  drainStorageEvents();
+  assert.equal(peerB.page.location.target, undefined);
+  assert.deepEqual(JSON.parse(backing.get(ownerKey)), {owner: b, ts: 250});
+  // Stale foreign write at ts=220 (< 250) must self-heal back to {B, 250}, not freeze B.
+  backing.set(ownerKey, JSON.stringify({owner: a, ts: 220}));
+  peerB.page.events.storage({key: ownerKey, newValue: backing.get(ownerKey), storageArea: peerB.area});
+  assert.equal(peerB.page.location.target, undefined);
+  assert.deepEqual(JSON.parse(backing.get(ownerKey)), {owner: b, ts: 250});
+  drainStorageEvents();
+
+  // Empty-owner pages must never overwrite or clear {B, 250}.
+  ordinaryPage('', undefined, storage(), makeBusStorage({name: 'empty1'}));
+  ordinaryPage(undefined, undefined, storage(), makeBusStorage({name: 'empty2'}));
+  assert.deepEqual(JSON.parse(backing.get(ownerKey)), {owner: b, ts: 250});
+
+  // True account switch C (ts=300) freezes B and clears B's nav stack.
+  const peerC = {name: 'C'};
+  peerC.page = ordinaryPage(c, 300, storage(), makeBusStorage(peerC));
+  tabs.push(peerC);
+  drainStorageEvents();
+  assert.deepEqual(JSON.parse(backing.get(ownerKey)), {owner: c, ts: 300});
+  assert.equal(peerB.page.location.target, '/physics/app?campus_reopen=1');
+  assert.equal(peerB.page.document.body.dataset.hspCampusFrozen, '1');
+  assert.equal(tabStorageB.getItem(name), null);
+  await assert.rejects(peerB.page.window.fetch('api/learning/bank'), /请从学校中控重新打开/);
+
+  // Explicit logout removeItem freezes active C and never resurrects on stale events.
+  const peerC2 = {name: 'C2'};
+  peerC2.page = ordinaryPage(c, 300, storage(), makeBusStorage(peerC2));
+  tabs.push(peerC2);
+  peerC2.page.docEvents.click({defaultPrevented: false, target: {closest: sel => sel === 'a[href$="/logout"]'}});
+  drainStorageEvents();
+  assert.equal(backing.has(ownerKey), false);
+  assert.equal(peerC.page.location.target, '/physics/app?campus_reopen=1');
+  await assert.rejects(peerC.page.window.fetch('api/learning/bank'), /请从学校中控重新打开/);
+  await assert.rejects(peerC2.page.window.fetch('api/learning/bank'), /请从学校中控重新打开/);
+  // Stale storage event after logout must never cause either C tab to resurrect ownerKey.
+  peerC.page.events.storage({key: ownerKey, newValue: JSON.stringify({owner: a, ts: 100}), storageArea: peerC.area});
+  peerC2.page.events.storage({key: ownerKey, newValue: JSON.stringify({owner: a, ts: 100}), storageArea: peerC2.area});
+  assert.equal(backing.has(ownerKey), false);
+
+  // Immediate post-write getItem verification: newer concurrent write self-freezes,
+  // while repeated stale overwrites stop after the bounded retry cap (3).
+  const readbackStore = new Map();
+  let clobberCount = 0;
+  const clobberingStorage = {
+    getItem: k => readbackStore.has(k) ? readbackStore.get(k) : null,
+    setItem(k, v) {
+      readbackStore.set(k, String(v));
+      if (k === ownerKey) {
+        clobberCount += 1;
+        readbackStore.set(k, JSON.stringify({owner: c, ts: 500}));
+      }
+    },
+    removeItem: k => readbackStore.delete(k),
+  };
+  const selfFrozen = ordinaryPage(b, 200, storage(), clobberingStorage);
+  assert.equal(clobberCount, 1);
+  assert.equal(selfFrozen.location.target, '/physics/app?campus_reopen=1');
+
+  const retryStore = new Map();
+  let healWrites = 0;
+  const noisyStorage = {
+    getItem: k => retryStore.has(k) ? retryStore.get(k) : null,
+    setItem(k, v) {
+      retryStore.set(k, String(v));
+      if (k === ownerKey) {
+        healWrites += 1;
+        retryStore.set(k, JSON.stringify({owner: a, ts: 100}));
+      }
+    },
+    removeItem: k => retryStore.delete(k),
+  };
+  const bounded = ordinaryPage(b, 200, storage(), noisyStorage);
+  assert.equal(bounded.location.target, undefined);
+  assert.equal(healWrites, 3);
+  bounded.events.storage({key: ownerKey, newValue: JSON.stringify({owner: a, ts: 100}), storageArea: noisyStorage});
+  assert.equal(bounded.location.target, undefined);
+  assert.equal(healWrites, 4);
+  bounded.events.storage({key: ownerKey, newValue: JSON.stringify({owner: a, ts: 100}), storageArea: noisyStorage});
+  assert.equal(healWrites, 4);
 })().catch(err=>{console.error(err);process.exitCode=1;});

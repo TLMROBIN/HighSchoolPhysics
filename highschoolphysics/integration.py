@@ -814,8 +814,8 @@ def launch(handler, c, user, parsed):
             + (' data-campus-only="1"' if campus_only else '')
             + (' data-campus-switched="1"' if switched else '') +
             '><p role="status">正在核对练习…</p><a href="/app">返回首页</a></main>'
-            '<script src="/assets/campus-owner.js?v=1"></script>'
-            '<script src="/assets/campus-navigation.js?v=integration-v141-5"></script></body></html>',
+            '<script src="/assets/campus-owner.js?v=2"></script>'
+            '<script src="/assets/campus-navigation.js?v=integration-v141-6"></script></body></html>',
             no_store=True,
         )
         return True

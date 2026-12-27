@@ -15,10 +15,15 @@
   const started = Date.now();
   let active=true;
   let consumedOwner;
-  let publishedOwner = false;
+  let ownership;
   const controller = new AbortController();
-  const lock=()=>{active=false;controller.abort();document.documentElement.style.visibility='hidden';};
-  const guard=()=>{if(!active)throw Error('页面已切换，请重新打开。');};
+  const lock=()=>{active=false;if(ownership)ownership.stop();controller.abort();document.documentElement.style.visibility='hidden';};
+  const guard=()=>{
+    if (active && ownership) {
+      try {ownership.check();} catch(e) {}
+    }
+    if(!active)throw Error('页面已切换，请重新打开。');
+  };
   const query = uri.searchParams;
   const id = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
   const titles = {studyagent:'返回答疑',edusimu:'返回动画',hsp:'返回练习'};
@@ -105,11 +110,11 @@
       consumedOwner = r.headers.get('X-HSP-Nav-Owner');
       const rawTs = r.headers.get('X-HSP-Nav-Owner-Ts');
       if (consumedOwner && rawTs && Number.isSafeInteger(Number(rawTs))) {
+        ownership = window.hspCampusOwner.track(consumedOwner, Number(rawTs), () => {
+          clearSession();lock();location.replace(base+'/app?campus_reopen=1');
+        });
         let accepted = true;
-        try {
-          accepted = window.hspCampusOwner.publish(consumedOwner, Number(rawTs));
-          publishedOwner = accepted;
-        } catch(e) {}
+        try {accepted = ownership.start();} catch(e) {}
         if (!accepted) throw Object.assign(Error(reopen),{status:401,code:'campus_session_invalidated'});
       }
       account(consumedOwner, r.headers.get('X-HSP-Nav-Switched')==='1');
@@ -118,18 +123,14 @@
   };
   const mask = lock;
   window.addEventListener('hsp-campus-frozen', mask);
+  window.addEventListener('hsp-campus-logout', mask);
   window.addEventListener('pagehide',mask);
   window.addEventListener('pageshow',e=>{
     if(e.persisted && !document.body.dataset.hspCampusFrozen){mask();location.reload();}
   });
   window.addEventListener('storage',e=>{
-    if (publishedOwner && (!e.storageArea || e.storageArea === localStorage) &&
-        (e.key === null || e.key === activeOwnerName)) {
-      try {
-        if (window.hspCampusOwner.read()?.owner !== consumedOwner) {
-          clearSession();mask();location.replace(base+'/app?campus_reopen=1');
-        }
-      } catch(e) {}
+    if (ownership) {
+      try {ownership.onStorage(e);} catch(e) {}
     } else if (e.key==='hsp-logout' && !document.body.dataset.hspCampusOwner && Number(e.newValue)>=started) {
       clearSession();mask();location.reload();
     }
@@ -243,9 +244,10 @@
   }
   function logout() {
     clearSession();mask();
+    window.dispatchEvent(new Event('hsp-campus-logout'));
     try {
-      localStorage.removeItem(activeOwnerName);
       localStorage.setItem('hsp-logout', String(Date.now()));
+      localStorage.removeItem(activeOwnerName);
     } catch(e) {}
     const leave=()=>{
       try {localStorage.removeItem('hsp-logout-pending');} catch(e) {}
