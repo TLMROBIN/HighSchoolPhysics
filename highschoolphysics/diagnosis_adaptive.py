@@ -1,6 +1,7 @@
 """Evidence-led branches. Existing card/session evidence remains immutable."""
 import json
 import uuid
+from threading import Lock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from .diagnosis import dumps, now, fingerprint
@@ -258,6 +259,37 @@ def state(c,s):
     return out
 
 
+# SQLite serializes writers. Keep a class starting together from repeatedly
+# backing off in the busy handler while their graph snapshots are already ready.
+_start_lock = Lock()
+
+
+def _insert_session(c, values):
+    from .learning_graph_storage import schema_version
+
+    sql = """insert or ignore into diagnostic_sessions(
+        id,school_id,student_id,wrong_id,question_id,fingerprint,card_id,mode,
+        self_report,steps_json,created_at,updated_at,effective_card_json,
+        graph_mapping_json,graph_release_id,protocol_version)
+        values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
+    if c.in_transaction or schema_version(c) != 20:
+        c.execute(sql, values)
+        c.commit()
+        return
+    # Advisory only. Other processes and long waits still use SQLite arbitration.
+    acquired = _start_lock.acquire(timeout=1.0)
+    try:
+        c.execute('begin immediate')
+        c.execute(sql, values)
+        c.commit()
+    except BaseException:
+        c.rollback()
+        raise
+    finally:
+        if acquired:
+            _start_lock.release()
+
+
 def api(repo,user,action,p,g,w,data,card,s,*,content=None,snapshot=None):
     c=repo.conn
     if action=='diagnosis-state':return dict(available=True,state=state(c,s) if s else None,protocol_version=3,reports=REPORTS)
@@ -271,7 +303,10 @@ def api(repo,user,action,p,g,w,data,card,s,*,content=None,snapshot=None):
         frozen=dict(json.loads(card['card_json']),adaptive=validate(content))
         from .learning_goals import session_mapping
         mappings,release_id=session_mapping(c,card,content,snapshot=snapshot)
-        c.execute('insert or ignore into diagnostic_sessions(id,school_id,student_id,wrong_id,question_id,fingerprint,card_id,mode,self_report,steps_json,created_at,updated_at,effective_card_json,graph_mapping_json,graph_release_id,protocol_version) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',('ds-'+uuid.uuid4().hex,user['school_id'],user['id'],g['id'],w['question_id'],fingerprint(data),card['id'],mode,report,'[]',now(),now(),dumps(frozen),dumps(mappings),release_id,3));c.commit()
+        values = ('ds-'+uuid.uuid4().hex, user['school_id'], user['id'], g['id'], w['question_id'],
+                  fingerprint(data), card['id'], mode, report, '[]', now(), now(), dumps(frozen),
+                  dumps(mappings), release_id, 3)
+        _insert_session(c, values)
         s=c.execute('select * from diagnostic_sessions where student_id=? and wrong_id=? and question_id=? and fingerprint=?',(user['id'],g['id'],w['question_id'],fingerprint(data))).fetchone();return dict(available=True,state=state(c,s))
     if action!='diagnosis-event' or not s or s['id']!=p.get('session_id'):raise InvalidRequest('诊断记录无效')
     event=p.get('event');key=p.get('request_key');value={k:p.get(k) for k in ('event','cursor','answer','reason','confirmation','mode','self_report')}

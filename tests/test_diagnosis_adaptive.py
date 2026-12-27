@@ -37,6 +37,67 @@ class AdaptiveTests(unittest.TestCase):
         s=self.start();s=self.event(s,'probe',answer=0);s=self.event(s,'probe',answer=1)
         return self.event(s,'locate',reason='not_recalled')
 
+    def test_format_18_keeps_original_start_transaction(self):
+        with patch.object(adaptive, '_start_lock') as lock:
+            self.start()
+            lock.acquire.assert_not_called()
+
+    def test_b8_parallel_start_keeps_one_frozen_session(self):
+        import sqlite3
+        import tempfile
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import closing
+        from pathlib import Path
+        from tests.test_learning_graph_storage import change_format
+        from highschoolphysics.db import connect
+        from highschoolphysics.repository import PhysicsRepository
+
+        change_format(self.c, 20)
+        gate = threading.Barrier(6, timeout=5)
+        insert = adaptive._insert_session
+
+        def simultaneous(c, values):
+            gate.wait()
+            insert(c, values)
+
+        def start(_):
+            with closing(connect(path)) as c:
+                result = diagnosis.api(PhysicsRepository(c), self.user, 'diagnosis-start',
+                                       dict(self.p, protocol_version=3, mode='deep'))
+                return result['state']['session_id']
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'sessions.db'
+            with closing(sqlite3.connect(path)) as seed:
+                self.c.backup(seed)
+            with patch.object(adaptive, '_insert_session', simultaneous), ThreadPoolExecutor(6) as pool:
+                ids = list(pool.map(start, range(6)))
+            self.assertEqual(len(set(ids)), 1)
+            with closing(connect(path)) as c:
+                rows = c.execute('select id, protocol_version from diagnostic_sessions').fetchall()
+                self.assertEqual([tuple(r) for r in rows], [(ids[0], 3)])
+                self.assertEqual(c.execute('pragma foreign_key_check').fetchall(), [])
+
+    def test_b8_start_failure_rolls_back_and_releases_gate(self):
+        import sqlite3
+        from tests.test_learning_graph_storage import change_format
+
+        change_format(self.c, 20)
+        self.c.execute("create trigger fail_start after insert on diagnostic_sessions "
+                       "begin select raise(abort,'test failure'); end")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'test failure'):
+            self.start()
+        self.assertFalse(self.c.in_transaction)
+        self.assertFalse(adaptive._start_lock.locked())
+        self.assertEqual(self.c.execute('select count(*) from diagnostic_sessions').fetchone()[0], 0)
+        self.c.execute('drop trigger fail_start')
+        with patch.object(adaptive, '_start_lock') as lock:
+            lock.acquire.return_value = False
+            self.start()
+            lock.acquire.assert_called_once_with(timeout=1.0)
+            lock.release.assert_not_called()
+
     def test_existing_protocol_uses_frozen_card_without_reading_graph(self):
         from highschoolphysics import learning_graph_storage as storage
 
