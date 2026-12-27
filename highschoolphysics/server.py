@@ -67,7 +67,7 @@ from .question_export import (
 from .question_content import visible_question_asset_ids
 
 
-ASSET_VERSION = "20261227-campus-nav"
+ASSET_VERSION = "20261227-campus-owner"
 QUESTION_ASSET_VERSION = "20261217-review"
 DOCUMENT_ASSET_VERSION = "20261101-weekly3-import-fixes-v1"
 _CAMPUS_COOKIE = "hsp_campus_confirmation"
@@ -144,7 +144,7 @@ _GITHUB_FOOTER_HTML = (
 )
 
 
-def render_layout(title, user, body, active="", question_math=False):
+def render_layout(title, user, body, active="", question_math=False, *, signed_out=False):
     is_campus_sso = bool(user and user.get("session_source") == "campus_sso")
     if is_campus_sso:
         toolbox_html = '<button class="toolbox-link" type="button" data-action="campus-toolbox-blocked" aria-label="于博的工具箱">于博的工具箱</button>'
@@ -178,7 +178,7 @@ def render_layout(title, user, body, active="", question_math=False):
   {review_styles}
   {math_assets}
 </head>
-<body data-active="{active}">
+<body data-active="{active}"{campus_owner}>
   <header class="topbar">
     <div class="toolbox-heading">{toolbox_html}<a class="brand" href="/">高中物理闭环系统</a></div>
     {user_text}
@@ -195,6 +195,10 @@ def render_layout(title, user, body, active="", question_math=False):
 </html>""".format(
         title=escape(title),
         active=escape(active),
+        campus_owner=(
+            ' data-hsp-campus-owner="%s"' % (integration.identities.nav_owner(user) if is_campus_sso else "")
+            if user or signed_out else ""
+        ),
         asset_version=escape(ASSET_VERSION),
         toolbox_html=toolbox_html,
         user_text=user_text,
@@ -218,7 +222,7 @@ def render_layout(title, user, body, active="", question_math=False):
     )
 
 
-def render_login_page(error="", demo_mode=False):
+def render_login_page(error="", demo_mode=False, *, signed_out=False):
     error_html = "<p class='form-error'>%s</p>" % escape(error) if error else ""
     body = """
 <section class="login-shell">
@@ -230,7 +234,7 @@ def render_login_page(error="", demo_mode=False):
 </section>""".format(
         error_html=error_html,
     )
-    return render_layout("登录 - 高中物理闭环系统", None, body, "login")
+    return render_layout("登录 - 高中物理闭环系统", None, body, "login", signed_out=signed_out)
 
 
 def render_change_password_page(user, error=""):
@@ -3152,7 +3156,9 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         if "campus_reopen" in query:
             self._send_campus_recovery()
             return True
-        if not integration.trusted(self):
+        trusted = integration.trusted(self)
+        document_owner = self.headers.get("X-HSP-Document-Owner")
+        if not trusted and document_owner is None:
             return False
         epoch = self._cookie_value(integration.EPOCH)
         tag = integration.identities.extract_campus_epoch_tag(epoch)
@@ -3160,6 +3166,9 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         incoming_app = (path == "/app" and self.headers.get("X-Campus-Request") != "1"
                         and {"handoff_id", "nav_id"} <= query.keys())
         if not token:
+            if document_owner is not None:
+                self._send_campus_document_mismatch(path)
+                return True
             if path == "/app" and tag and not incoming_app:
                 self._send_campus_recovery()
                 return True
@@ -3167,10 +3176,20 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         from .security import hash_token
         with closing(connect(self.db_path)) as conn:
             session = conn.execute(
-                """select s.*, datetime(s.expires_at) > datetime('now') and u.status='active' as live
+                """select s.*, u.school_id, datetime(s.expires_at) > datetime('now') and u.status='active' as live
                    from auth_sessions s join users u on u.id=s.user_id where s.token_hash=?""",
                 (hash_token(token),),
             ).fetchone()
+            if document_owner is not None and (
+                session is None or not session["live"] or session["revoked_at"]
+                or document_owner != integration.identities.nav_owner(
+                    {"school_id": session["school_id"], "id": session["user_id"]}
+                )
+            ):
+                self._send_campus_document_mismatch(path)
+                return True
+            if not trusted:
+                return False
             if session is None:
                 if path == "/app" and tag and not incoming_app:
                     self._clear_campus_session = True
@@ -3198,12 +3217,15 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             integration.API + r"handoffs/[A-Za-z0-9_-]+/consume", self.path
         )):
             return False
+        self._send_campus_document_mismatch(path)
+        return True
+
+    def _send_campus_document_mismatch(self, path):
         if path == "/app":
             self._send_campus_recovery()
         else:
             error = integration.Error("campus_session_invalidated")
             self._send_json(error.data, error.status, no_store=True)
-        return True
 
     def _send_campus_recovery(self):
         self._send_html(
@@ -3212,7 +3234,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             '<title>校园登录恢复</title><body><main data-campus-recovery>'
             f'<p role="status">{CAMPUS_REOPEN}</p>'
             '<a href="/sso/login">使用统一平台登录</a></main>'
-            '<script src="/assets/campus-navigation.js?v=integration-v141-3"></script></body></html>',
+            '<script src="/assets/campus-navigation.js?v=integration-v141-4"></script></body></html>',
             HTTPStatus.UNAUTHORIZED, no_store=True,
         )
 
@@ -3266,7 +3288,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             if "token" in query_params:
                 self._auth_route("campus_start", self._handle_campus_prepare, parsed)
                 return
-            self._send_html(render_login_page("", self.demo_mode))
+            self._send_html(render_login_page("", self.demo_mode, signed_out=not self._session_token()))
             return
         if path == "/logout":
             self._handle_logout()
@@ -3486,7 +3508,7 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                             f'<div data-campus-parent="{escape(parent)}" data-codes="{escape(dumps(codes))}" '
                             f'data-campus-owner="{integration.identities.nav_owner(user)}" '
                             f'data-origin="{escape(integration.env("PUBLIC_ORIGIN"))}"></div>'
-                            + body + '<script src="/assets/campus-navigation.js?v=integration-v141-3" defer></script>'
+                            + body + '<script src="/assets/campus-navigation.js?v=integration-v141-4" defer></script>'
                         )
                         self._send_html(render_layout("我的学习", user, body, "app", question_math=True), no_store='original' in params)
                     else:

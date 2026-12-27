@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -8,6 +9,7 @@ import tempfile
 import unittest
 
 from highschoolphysics import db
+from scripts.sync_campus_bindings import _apply
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "sync_campus_bindings.py"
@@ -104,7 +106,13 @@ class CampusBindingSyncTests(unittest.TestCase):
             {k: row[k] for k in ("number","external_id")} for row in (STUDENT, other)
         ]))
         self.write({"roster": "roster.json", "bindings": "bindings.json"})
-        code, result = self.sync("--apply", "--rollback-out", str(self.rollback))
+        code, mismatch = self.sync("--expected-school-id", "other-campus", "--apply",
+                                   "--rollback-out", str(self.rollback))
+        self.assertEqual(1, code)
+        self.assertNotIn("INTEGRATION_ALLOWED_CLASSES", mismatch)
+        self.assertFalse(self.rollback.exists())
+        code, result = self.sync("--expected-school-id", STUDENT["campus_school_id"], "--apply",
+                                 "--rollback-out", str(self.rollback))
         self.assertEqual(0, code)
         self.assertEqual({
             "new_classes": 1, "new_users": 0, "claimed_users": 1, "upgraded_prebindings": 1,
@@ -130,8 +138,9 @@ class CampusBindingSyncTests(unittest.TestCase):
         for bad in (
             dict(valid, external_id="conflicting-id"),
             dict(valid, number="9527812"),
-            dict(valid, number="9527813", external_id="blocked-id", grade_level="高三", class_name="高三压测班"),
+            dict(valid, number="9527813", external_id="excluded-unknown", grade_level="初三", class_name="高三压测班"),
             dict(valid, number="9527814", external_id="blocked-id"),
+            dict(valid, number="9527814", external_id="blocked-excluded", grade_level="高三", class_name="高三压测班"),
             dict(valid, number="9527815", external_id="ambiguous-id", name=STUDENT["name"]),
             dict(valid, external_id=""),
         ):
@@ -140,10 +149,54 @@ class CampusBindingSyncTests(unittest.TestCase):
                 code, report = self.sync("--apply", "--rollback-out", str(self.rollback))
                 self.assertEqual(1, code)
                 self.assertEqual(1, sum(row["conflicts"] for row in report["by_grade"].values()))
-                self.assertEqual("", report["INTEGRATION_ALLOWED_CLASSES"])
+                self.assertNotIn("INTEGRATION_ALLOWED_CLASSES", report)
                 self.assertFalse(self.rollback.exists())
                 self.assertEqual(0, self.conn.execute("select count(*) from campus_accounts").fetchone()[0])
                 self.assertEqual(0, self.conn.execute("select count(*) from class_groups where school_year=?", (YEAR,)).fetchone()[0])
+
+    def test_expected_school_and_duplicate_ids_reject_flat_batch(self):
+        other = dict(STUDENT, number="9527812", name="合成隐私字段乙", external_id="private-external-2")
+        for bad in (dict(other, campus_school_id="other-campus"), dict(other, number=STUDENT["number"]),
+                    dict(other, external_id=STUDENT["external_id"]), STUDENT):
+            with self.subTest(case=bad):
+                self.write([STUDENT, bad])
+                code, report = self.sync("--expected-school-id", STUDENT["campus_school_id"],
+                                         "--apply", "--rollback-out", str(self.rollback))
+                self.assertEqual(1, code)
+                self.assertNotIn("INTEGRATION_ALLOWED_CLASSES", report)
+                self.assertEqual(1, report["by_grade"]["高一"]["conflicts"])
+                self.assertFalse(self.rollback.exists())
+                self.assertEqual(0, self.conn.execute("select count(*) from campus_accounts").fetchone()[0])
+
+    def test_excluded_class_is_skipped_and_never_advertised(self):
+        excluded = dict(STUDENT, number="9527812", name="合成隐私字段乙",
+                        external_id="private-external-2", grade_level="高三", class_name="压测班")
+        self.write([excluded])
+        code, report = self.sync()
+        self.assertEqual(0, code)
+        self.assertNotIn("INTEGRATION_ALLOWED_CLASSES", report)
+        self.assertEqual(1, report["by_grade"]["高三"]["skipped"])
+
+        self.write([STUDENT, excluded])
+        code, report = self.sync("--apply", "--rollback-out", str(self.rollback))
+        self.assertEqual(0, code)
+        self.assertEqual("高一7班", report["INTEGRATION_ALLOWED_CLASSES"])
+        self.assertEqual(1, report["by_grade"]["高三"]["skipped"])
+        self.assertEqual([STUDENT["external_id"]],
+                         [r[0] for r in self.conn.execute("select external_id from campus_accounts")])
+        self.assertEqual(0, self.conn.execute("select count(*) from class_groups where name like '%压测班%'").fetchone()[0])
+
+    def test_apply_removes_new_rollback_file_when_commit_fails(self):
+        with sqlite3.connect(":memory:") as conn:
+            conn.execute("pragma foreign_keys=on")
+            conn.execute("create table parent(id integer primary key)")
+            conn.execute("create table child(parent_id references parent(id) deferrable initially deferred)")
+            conn.execute("insert into child values(1)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                _apply(conn, self.rollback, [{"operation": "created_binding", "id": 1}])
+            self.assertFalse(self.rollback.exists())
+            conn.rollback()
+            self.assertEqual(0, conn.execute("select count(*) from child").fetchone()[0])
 
     def test_existing_read_only_source_is_required(self):
         self.write([STUDENT])

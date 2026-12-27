@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const script = new vm.Script(fs.readFileSync(path.join(__dirname, '../highschoolphysics/assets/campus-navigation.js'), 'utf8'));
+const appScript = new vm.Script(fs.readFileSync(path.join(__dirname, '../highschoolphysics/assets/app.js'), 'utf8'));
 const origin = 'https://campus.test';
 const name = 'campus_learning_nav_stack';
 const owner = 'hsp-nav-owner';
@@ -28,6 +29,26 @@ const sessionStorage = storage(), localStorage = storage();
 const save = frames => sessionStorage.setItem(name,JSON.stringify({v:1,frames}));
 const read = () => JSON.parse(sessionStorage.getItem(name)).frames;
 const tick = () => new Promise(resolve=>setImmediate(resolve));
+
+function ordinaryPage(campusOwner, tabStorage=storage()) {
+  const events = {};
+  const calls = [];
+  const location = {origin, replace: target=>location.target=target};
+  const document = {
+    body:{dataset:{basePath:'/physics', hspCampusOwner:campusOwner}},
+    documentElement:{style:{}}, querySelector:()=>null, getElementById:()=>null,
+    addEventListener:()=>{}, baseURI:origin+'/physics/exams',
+  };
+  const window = {
+    addEventListener:(name, fn)=>events[name]=fn,
+    dispatchEvent:event=>events[event.type]?.(event),
+    fetch:async (url, options)=>{calls.push({url, options}); return {status:200};},
+  };
+  appScript.runInNewContext({
+    window, document, location, sessionStorage:tabStorage, localStorage, URL, Headers, Event,
+  });
+  return {events, calls, location, window, tabStorage};
+}
 
 async function open({incoming, login, campusOnly=false, recovery=false, account='alice', switched=false,
                      route=trial, source, nav=uid(2)}={}) {
@@ -163,4 +184,35 @@ async function open({incoming, login, campusOnly=false, recovery=false, account=
   await open({recovery:true});
   assert.deepEqual(read(),[]);
   assert.equal(sessionStorage.getItem(owner),null);
+
+  const ownerKey = 'hsp-campus-active-owner';
+  const original = ordinaryPage('a'.repeat(64));
+  original.tabStorage.setItem(name,JSON.stringify({v:1,frames:[oldTrial]}));
+  original.tabStorage.setItem(owner,'a'.repeat(64));
+  ordinaryPage('a'.repeat(64));
+  original.events.storage({key:ownerKey,newValue:'a'.repeat(64),storageArea:localStorage});
+  await original.window.fetch('api/learning/bank');
+  assert.equal(original.calls[0].options.headers.get('X-HSP-Document-Owner'),'a'.repeat(64));
+  assert.equal(original.location.target,undefined);
+  assert.ok(original.tabStorage.getItem(name));
+
+  const switched = ordinaryPage('b'.repeat(64));
+  const secondOldTab = ordinaryPage('a'.repeat(64));
+  localStorage.setItem(ownerKey,'b'.repeat(64));
+  secondOldTab.events.storage({key:ownerKey,newValue:'b'.repeat(64),storageArea:localStorage});
+  assert.equal(secondOldTab.location.target,'/physics/app?campus_reopen=1');
+  assert.equal(secondOldTab.calls.length,0);
+  await assert.rejects(original.window.fetch('/physics/api/student/wrongs'), /请从学校中控重新打开/);
+  original.events.storage({key:ownerKey,newValue:'b'.repeat(64),storageArea:localStorage});
+  assert.equal(original.calls.length,1);
+  assert.equal(original.location.target,'/physics/app?campus_reopen=1');
+  assert.equal(original.tabStorage.getItem(name),null);
+  assert.equal(original.tabStorage.getItem(owner),null);
+  assert.equal(localStorage.getItem(ownerKey),'b'.repeat(64));
+
+  localStorage.removeItem(ownerKey);
+  switched.events.storage({key:ownerKey,newValue:null,storageArea:localStorage});
+  await assert.rejects(switched.window.fetch('api/learning/bank'), /请从学校中控重新打开/);
+  assert.equal(switched.calls.length,0);
+  assert.equal(switched.location.target,'/physics/app?campus_reopen=1');
 })().catch(err=>{console.error(err);process.exitCode=1;});

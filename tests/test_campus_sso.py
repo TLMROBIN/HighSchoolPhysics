@@ -612,19 +612,32 @@ class CampusSsoHttpTests(unittest.TestCase):
         self.assertEqual(("/", "Lax"), (epoch["path"], epoch["samesite"]))
         self.assertTrue(epoch["secure"] and epoch["httponly"])
         epoch_cookie = integration.EPOCH + "=" + previous
+        owner_pattern = rb'data-hsp-campus-owner="([0-9a-f]{64})"'
+        first_page = self._request("GET", "/app", headers=dict(gateway, Cookie=first+"; "+epoch_cookie))[2]
+        document_owner = re.search(owner_pattern, first_page).group(1).decode()
         _, second = self._complete_login(
             route, student, extra_headers=dict(gateway, Cookie=first + "; " + epoch_cookie)
         )
         self.assertEqual(previous, self.confirm_cookies[integration.EPOCH].value)
         self.assertEqual(200, self._request("GET", "/app", headers=dict(gateway, Cookie=first+"; "+epoch_cookie))[0])
+        same = dict(gateway, Cookie=second+"; "+epoch_cookie, **{"X-HSP-Document-Owner": document_owner})
+        status, _, page = self._request("GET", "/app", headers=same)
+        self.assertEqual(200, status)
+        self.assertEqual(document_owner, re.search(owner_pattern, page).group(1).decode())
 
         teacher = dict(student, external_id="ext-t", number="13900000001", role="teacher", name="周新师")
-        self._complete_login(route, teacher, extra_headers=dict(gateway, Cookie=second + "; " + epoch_cookie))
+        _, third = self._complete_login(route, teacher, extra_headers=dict(gateway, Cookie=second + "; " + epoch_cookie))
         rotated = self.confirm_cookies[integration.EPOCH].value
         self.assertNotEqual(previous, rotated)
         self.assertNotEqual(previous[32:], rotated[32:])
+        switched = dict(same, Cookie=f"{third}; {integration.EPOCH}={rotated}")
+        status, response, data = self._request("GET", "/api/student/wrongs", headers=switched)
+        self.assertEqual(401, status)
+        self.assertEqual("campus_session_invalidated", json.loads(data)["error"])
+        self.assertNotIn("Set-Cookie", response)
         with closing(connect(self.db_path)) as conn:
             auth = AuthService(conn)
+            self.assertIsNotNone(auth.user_from_token(third.split("=", 1)[1]))
             self.assertIsNone(auth.user_from_token(second.split("=", 1)[1]))
             user = auth.user_from_token(first.split("=", 1)[1])
             legacy = auth.session_for_user(user["id"], source="campus_sso")

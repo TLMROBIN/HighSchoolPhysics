@@ -1,3 +1,63 @@
+(function () {
+  const owner = document.body.dataset.hspCampusOwner;
+  const ownerKey = "hsp-campus-active-owner";
+  if (owner === undefined) return;
+  try {
+    if (owner) localStorage.setItem(ownerKey, owner);
+    else localStorage.removeItem(ownerKey);
+  } catch (_) {}
+  if (!owner) return;
+
+  const base = document.body.dataset.basePath || "";
+  let frozen = false;
+  function freeze() {
+    if (frozen) return;
+    frozen = true;
+    document.body.dataset.hspCampusFrozen = "1";
+    try {
+      sessionStorage.removeItem("campus_learning_nav_stack");
+      sessionStorage.removeItem("hsp-nav-owner");
+    } catch (_) {}
+    window.dispatchEvent(new Event("hsp-campus-frozen"));
+    document.documentElement.style.visibility = "hidden";
+    location.replace(base + "/app?campus_reopen=1");
+  }
+  function checkOwner() {
+    try {
+      if (localStorage.getItem(ownerKey) !== owner) freeze();
+    } catch (_) {}
+    return !frozen;
+  }
+  window.addEventListener("storage", event => {
+    if ((!event.storageArea || event.storageArea === localStorage) &&
+        (event.key === null || (event.key === ownerKey && event.newValue !== owner))) freeze();
+  });
+  window.addEventListener("pageshow", checkOwner);
+  document.addEventListener("submit", event => {
+    if (!checkOwner()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+
+  const fetchRequest = window.fetch.bind(window);
+  window.fetch = async (input, options) => {
+    const url = new URL(input.url || input, document.baseURI);
+    if (url.origin !== location.origin ||
+        (!url.pathname.startsWith("/api/") && !url.pathname.startsWith(base + "/api/"))) {
+      return fetchRequest(input, options);
+    }
+    if (!checkOwner()) throw new Error("请从学校中控重新打开");
+    const headers = new Headers(options && options.headers !== undefined ? options.headers : input.headers);
+    headers.set("X-HSP-Document-Owner", owner);
+    const response = await fetchRequest(input, {...options, headers});
+    if (!checkOwner()) throw new Error("请从学校中控重新打开");
+    if (response.status === 401 &&
+        (await response.clone().json().catch(() => ({})))?.error === "campus_session_invalidated") freeze();
+    return response;
+  };
+})();
+
 // Pages outside the learning workspace also offer explicit logout.
 document.addEventListener("click", event => {
   if (event.defaultPrevented || !event.target.closest('a[href$="/logout"]') ||
@@ -5,12 +65,13 @@ document.addEventListener("click", event => {
   try {
     sessionStorage.removeItem("campus_learning_nav_stack");
     sessionStorage.removeItem("hsp-nav-owner");
+    localStorage.removeItem("hsp-campus-active-owner");
     localStorage.setItem("hsp-logout", String(Date.now()));
   } catch (_) {}
 });
 
 function recoverCampusSession(payload) {
-  if (payload.error !== "campus_session_invalidated") return;
+  if (payload.error !== "campus_session_invalidated" || document.body.dataset.hspCampusFrozen) return;
   try {
     sessionStorage.removeItem("campus_learning_nav_stack");
     sessionStorage.removeItem("hsp-nav-owner");

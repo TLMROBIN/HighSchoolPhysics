@@ -82,7 +82,7 @@ def _load_input(path):
     return rows, roster
 
 
-def _record(row, blocked, excluded):
+def _record(row, blocked):
     if not isinstance(row, dict):
         raise ValueError
     for key, limit in REQUIRED_FIELDS.items():
@@ -96,7 +96,6 @@ def _record(row, blocked, excluded):
     number = row["number"].strip()
     unique = row.get("unique_name_in_class", False)
     if (grade not in campus._GRADE_NUMBERS or "," in class_name or not isinstance(unique, bool)
-        or class_name in excluded or campus._compact_text(grade + class_name) in excluded
         or number in blocked):
         raise ValueError
     identity = dict(school_id=row["campus_school_id"], external_id=row["external_id"],
@@ -105,10 +104,16 @@ def _record(row, blocked, excluded):
     return identity, entry
 
 
-def _sync(conn, rows, config, school_year, excluded, blocked):
+def _excluded_class(grade, name, excluded):
+    name = campus._compact_text(name)
+    return name in excluded or grade + name in excluded
+
+
+def _sync(conn, rows, config, school_year, excluded, blocked, expected_school):
     summary = defaultdict(lambda: Counter(dict.fromkeys(COUNTS, 0)))
     allowed = set()
     operations = []
+    numbers, external_ids = set(), set()
     for row in rows:
         grade = campus._compact_text(row["grade_level"]) if (
             isinstance(row, dict) and isinstance(row.get("grade_level"), str)
@@ -117,18 +122,30 @@ def _sync(conn, rows, config, school_year, excluded, blocked):
         changes = []
         conn.execute("savepoint campus_binding")
         try:
-            identity, entry = _record(row, blocked, excluded)
+            identity, entry = _record(row, blocked)
+            expected_school = expected_school or identity["school_id"]
+            if (identity["school_id"] != expected_school or identity["number"] in numbers
+                or identity["external_id"] in external_ids):
+                raise ValueError
+            numbers.add(identity["number"])
+            external_ids.add(identity["external_id"])
+            if _excluded_class(grade, entry["class_name"], excluded):
+                count["skipped"] += 1
+                continue
             user = campus._resolve_user(conn, identity, entry, config, school_year=school_year, changes=changes)
             class_name = "".join(conn.execute(
                 "select name from class_groups where id=?", (user["class_id"],),
             ).fetchone()[0].split())
-            if campus._compact_text(class_name) in excluded or "," in class_name or not class_name.isprintable():
+            if "," in class_name or not class_name.isprintable():
                 raise ValueError
+            if _excluded_class(grade, class_name, excluded):
+                conn.execute("rollback to campus_binding")
+                count["skipped"] += 1
+                continue
         except (ValueError, campus.CampusLoginError, sqlite3.IntegrityError):
             conn.execute("rollback to campus_binding")
             count["conflicts"] += 1
         else:
-            conn.execute("release campus_binding")
             allowed.add(class_name)
             operations.extend(changes)
             for change in changes:
@@ -137,12 +154,13 @@ def _sync(conn, rows, config, school_year, excluded, blocked):
                     count[category] += 1
             if not changes:
                 count["skipped"] += 1
-            continue
-        conn.execute("release campus_binding")
+        finally:
+            conn.execute("release campus_binding")
     conflicts = any(count["conflicts"] for count in summary.values())
-    return {"by_grade": summary, "INTEGRATION_ALLOWED_CLASSES": ",".join(sorted(allowed)) if not conflicts else ""}, (
-        None if conflicts else operations
-    )
+    report = {"by_grade": summary}
+    if allowed and not conflicts:
+        report["INTEGRATION_ALLOWED_CLASSES"] = ",".join(sorted(allowed))
+    return report, None if conflicts else operations
 
 
 def _open_database(path, apply):
@@ -190,7 +208,8 @@ def main(argv=None):
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--db", type=Path, required=True, help="existing HSP SQLite database")
     parser.add_argument("--school-year", help="YYYY-YYYY, defaults to HSP's inferred school year")
-    parser.add_argument("--exclude-classes", default="高三压测班", help="comma-separated excluded class names")
+    parser.add_argument("--exclude-classes", default="高三压测班", help="skip these comma-separated classes")
+    parser.add_argument("--expected-school-id", help="required campus school ID for every input record")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="commit only if there are no conflicts")
     mode.add_argument("--dry-run", action="store_true", help="simulate without changing the database (default)")
@@ -199,6 +218,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.apply and not args.rollback_out:
         parser.error("--apply requires --rollback-out")
+    if args.expected_school_id is not None and not args.expected_school_id.strip():
+        parser.error("--expected-school-id must not be empty")
     try:
         rows, input_config = _load_input(args.input)
         if not isinstance(rows, list) or not rows:
@@ -208,6 +229,7 @@ def main(argv=None):
                for obj in (config, input_config)):
             raise ValueError
         blocked = campus._blocked_student_numbers(config) | campus._blocked_student_numbers(input_config)
+        expected_school = args.expected_school_id or config.get("school_id") or input_config.get("school_id")
         local_id = args.local_school_id or input_config.get("local_school_id") or config.get("local_school_id")
         excluded = {campus._compact_text(name) for name in args.exclude_classes.split(",") if name.strip()}
         with closing(_open_database(args.db, args.apply)) as conn:
@@ -220,7 +242,8 @@ def main(argv=None):
             year = args.school_year or campus._infer_school_year(conn, school)
             if not re.fullmatch(r"[0-9]{4}-[0-9]{4}", year) or int(year[-4:]) != int(year[:4]) + 1:
                 raise ValueError
-            report, operations = _sync(conn, rows, {"local_school_id": school}, year, excluded, blocked)
+            report, operations = _sync(conn, rows, {"local_school_id": school}, year, excluded, blocked,
+                                       expected_school)
             if operations is not None and args.apply:
                 _apply(conn, args.rollback_out, operations)
             else:
