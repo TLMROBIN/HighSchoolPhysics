@@ -22,6 +22,22 @@ def sample():
 
 
 class AdaptiveTests(unittest.TestCase):
+    def test_next_action_follows_current_mode(self):
+        state = self.start(mode='quick')
+        self.assertIn('精细诊断', state['summary']['next_action'])
+        state = self.event(state, 'select-mode', mode='deep', self_report='unsure')
+        state = self.event(state, 'finish')
+        self.assertEqual('insufficient', state['summary']['category'])
+        self.assertNotIn('精细诊断', state['summary']['next_action'])
+        self.assertIn('重做', state['summary']['next_action'])
+
+    def test_completed_deep_check_does_not_offer_deep_again(self):
+        state = self.start()
+        for _ in range(3):
+            state = self.event(state, 'probe', answer=0)
+        self.assertEqual('completed', state['status'])
+        self.assertNotIn('精细诊断', state['summary']['next_action'])
+
     def setUp(self):
         from tests.test_diagnosis import DiagnosisTests
         DiagnosisTests.setUp(self)

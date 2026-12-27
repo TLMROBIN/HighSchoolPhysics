@@ -69,6 +69,13 @@ class LearningTests(unittest.TestCase):
   learning.api(self.repo,{'id':uid,'role':'student'},'solution',{'wrong_id':self.w['id']})
   three=learning.submit(self.repo,uid,dict(p,request_key='another'))
   self.assertEqual(three['purpose'],'learn')
+ def test_practice_feedback_does_not_assume_solution_was_opened(self):
+  for replay in (False, True):
+   message = learning.progress_feedback_message({}, {}, 'correct', 'learn', replay=replay)
+   self.assertIn('已记为今日练习', message)
+   self.assertIn('巩固次数', message)
+   self.assertNotIn('查看过', message)
+  self.assertIn('教师', learning.progress_feedback_message({}, {}, 'pending', 'learn'))
  def test_choice_and_uncertain_fill(self):
   self.assertEqual(learning.check({'type':'multiple_choice','answer':['B','D']},'D B'),'correct')
   self.assertEqual(learning.check({'type':'multiple_choice','answer':['B','D']},'B'),'wrong')

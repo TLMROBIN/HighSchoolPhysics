@@ -5,7 +5,7 @@ from threading import Lock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from .diagnosis import dumps, now, fingerprint
-from .diagnosis_reasoning import REPORTS, REASONS, CATEGORIES
+from .diagnosis_reasoning import REPORTS, REASONS, CATEGORIES, diagnosis_advice
 from .errors import InvalidRequest, StateConflict
 
 CATEGORIES={**CATEGORIES,'knowledge_gap':('基础知识需补查：遗忘或理解困难','先回顾本次受阻动作的概念含义，再用一个不同例子检查；暂不区分遗忘与长期未理解。')}
@@ -197,7 +197,7 @@ def summarize(s,content,evs):
     for i,a in enumerate(content['actions']):
         e=observed.get('a:'+str(i));trace.append(dict(stage=a['name'],label='尚未检查' if not e else '无提示通过' if e['passed'] is True else '说不清' if e['passed'] is None else '仍需检查'))
     title,advice=CATEGORIES[category]
-    return dict(category=category,label=title,location=location,strength='分支证据支持的待验证候选' if category not in ('insufficient','answer_context') else '目前线索',evidence=basis,cautions=cautions,alternatives=[CATEGORIES[x][0] for x in alternatives],next_action=advice,trace=trace,confirmation=confirmation,message='学生回顾、当前检查、提示反应和学生更正分别保存。',classification_version='adaptive-v1')
+    return dict(category=category,label=title,location=location,strength='分支证据支持的待验证候选' if category not in ('insufficient','answer_context') else '目前线索',evidence=basis,cautions=cautions,alternatives=[CATEGORIES[x][0] for x in alternatives],next_action=diagnosis_advice(category, s['mode'], advice),trace=trace,confirmation=confirmation,message='学生回顾、当前检查、提示反应和学生更正分别保存。',classification_version='adaptive-v1')
 
 
 def focused(content,evs):

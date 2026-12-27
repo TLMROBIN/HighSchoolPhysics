@@ -7,6 +7,15 @@ from highschoolphysics import diagnosis,diagnosis_reasoning as reasoning,learnin
 from highschoolphysics.errors import InvalidRequest,PermissionDenied,StateConflict
 
 class ReasoningDiagnosisTests(unittest.TestCase):
+    def test_next_action_follows_current_mode(self):
+        state = self.start(mode='quick')
+        self.assertIn('精细诊断', state['summary']['next_action'])
+        state = self.event(state, 'select-mode', mode='deep', self_report='unsure')
+        state = self.event(state, 'finish')
+        self.assertEqual('insufficient', state['summary']['category'])
+        self.assertNotIn('精细诊断', state['summary']['next_action'])
+        self.assertIn('重做', state['summary']['next_action'])
+
     def setUp(self):
         from tests.test_diagnosis import DiagnosisTests
         DiagnosisTests.setUp(self)

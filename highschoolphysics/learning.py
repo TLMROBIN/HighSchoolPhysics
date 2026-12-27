@@ -182,7 +182,7 @@ def progress_feedback_message(before, after, outcome, purpose, *, reset_on_wrong
     if outcome == 'pending':
         return '已提交，等待教师确认结果。'
     if purpose == 'learn':
-        return '本次查看过答案或解析，已记为今日练习，待独立复测时再计入巩固次数。'
+        return '本次重做已记为今日练习，不增加巩固次数。下次复习时，请先独立作答。'
     if outcome in ('wrong', 'blank'):
         if after.get('manually_mastered'):
             return '本次做错了；如需重新纳入复习计划，可点击「恢复为待掌握」。'
