@@ -1,0 +1,342 @@
+/* Teacher AI Agent Hub styles aligned with HighSchoolPhysics tokens. */
+.agent-hub-page {
+  display: block;
+}
+
+.agent-hub-hero {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: var(--space-4, 1rem);
+  padding: 1.25rem 1.5rem;
+  border: 1px solid #d5e2f0;
+  border-radius: var(--radius-card, 12px);
+  background: linear-gradient(180deg, #f7fbff 0%, #ffffff 100%);
+  box-shadow: var(--shadow-card, 0 2px 10px rgba(15, 23, 42, 0.05));
+}
+
+.agent-hub-hero-text {
+  flex: 1 1 20rem;
+  margin-right: 1rem;
+}
+
+.agent-hub-hero-text h1 {
+  margin: 0 0 0.4rem;
+  font-size: 1.5rem;
+}
+
+.agent-hub-hero-text p {
+  margin: 0;
+  color: #334155;
+  line-height: 1.55;
+}
+
+.agent-hub-downloads {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 0.75rem;
+}
+
+.agent-hub-downloads a,
+.agent-hub-downloads button {
+  margin: 0 0.5rem 0.5rem 0;
+}
+
+.agent-btn-primary,
+.agent-btn-secondary,
+.agent-btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0.55rem 1rem;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 0.95rem;
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.agent-btn-primary {
+  border: 1px solid var(--color-primary, #1d4ed8);
+  background: var(--color-primary, #1d4ed8);
+  color: #ffffff;
+}
+
+.agent-btn-primary:hover {
+  background: #1e40af;
+}
+
+.agent-btn-secondary {
+  border: 1px solid #64748b;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.agent-btn-secondary:hover {
+  background: #f1f5f9;
+}
+
+.agent-btn-danger {
+  border: 1px solid #b91c1c;
+  background: #ffffff;
+  color: #b91c1c;
+  min-height: 36px;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.875rem;
+}
+
+.agent-btn-danger:hover {
+  background: #fef2f2;
+}
+
+.agent-hub-page :is(a, button, input, select):focus-visible {
+  outline: var(--focus-ring, 3px solid #1d4ed8);
+  outline-offset: 2px;
+}
+
+.agent-hub-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  grid-gap: 1rem;
+  margin: 0 0 1.25rem;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-hub-step-card {
+  padding: 1rem 1.15rem;
+  border: 1px solid #dbe5f0;
+  border-radius: var(--radius-card, 12px);
+  background: #ffffff;
+}
+
+.agent-hub-step-card h2 {
+  margin: 0 0 0.35rem;
+  font-size: 1.05rem;
+}
+
+.agent-hub-step-card p {
+  margin: 0;
+  color: #475569;
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+
+.agent-hub-section {
+  margin-bottom: 1.25rem;
+  padding: 1.25rem 1.5rem;
+  border: 1px solid #dbe5f0;
+  border-radius: var(--radius-card, 12px);
+  background: #ffffff;
+}
+
+.agent-hub-section h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1.18rem;
+}
+
+.agent-hub-hint {
+  margin: 0 0 0.9rem;
+  color: #475569;
+  font-size: 0.92rem;
+  line-height: 1.5;
+}
+
+.agent-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  margin-bottom: 0.9rem;
+}
+
+.agent-field {
+  display: flex;
+  flex-direction: column;
+  margin: 0 1rem 0.75rem 0;
+  min-width: 12rem;
+}
+
+.agent-field label {
+  margin-bottom: 0.25rem;
+  font-weight: 600;
+  font-size: 0.92rem;
+  color: #1e293b;
+}
+
+.agent-field input {
+  min-height: 44px;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid #64748b;
+  border-radius: 8px;
+  font: inherit;
+  font-size: max(1rem, 1em);
+  color: #0f172a;
+  background: #ffffff;
+  box-sizing: border-box;
+}
+
+.agent-field input[type="number"] {
+  max-width: 8rem;
+}
+
+.agent-presets {
+  display: flex;
+  flex-wrap: wrap;
+  margin-bottom: 0.75rem;
+}
+
+.agent-presets button {
+  margin: 0 0.5rem 0.5rem 0;
+}
+
+.agent-scopes-fieldset {
+  margin: 0 0 1rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+}
+
+.agent-scopes-fieldset legend {
+  padding: 0 0.35rem;
+  font-weight: 600;
+  font-size: 0.95rem;
+  color: #0f172a;
+}
+
+.agent-scope-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  grid-gap: 0.55rem 1rem;
+}
+
+.agent-scope-item {
+  display: flex;
+  align-items: flex-start;
+  font-size: 0.92rem;
+  line-height: 1.4;
+}
+
+.agent-scope-item input[type="checkbox"] {
+  width: 1.15rem;
+  height: 1.15rem;
+  margin: 0.15rem 0.5rem 0 0;
+  flex-shrink: 0;
+  accent-color: var(--color-primary, #1d4ed8);
+}
+
+.agent-scope-item small {
+  display: block;
+  color: #475569;
+  font-size: 0.82rem;
+}
+
+.agent-token-result {
+  margin-top: 1rem;
+  padding: 1rem;
+  border: 1px solid #93c5fd;
+  border-radius: 8px;
+  background: #eff6ff;
+}
+
+.agent-token-result input[readonly] {
+  width: 100%;
+  min-height: 44px;
+  margin: 0.4rem 0 0.65rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid #475569;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9rem;
+  background: #ffffff;
+  color: #0f172a;
+  box-sizing: border-box;
+}
+
+.agent-token-actions {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.agent-token-actions button {
+  margin: 0 0.5rem 0.5rem 0;
+}
+
+.agent-table-wrap {
+  overflow-x: auto;
+}
+
+.agent-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.agent-table caption {
+  text-align: left;
+  font-weight: 600;
+  color: #334155;
+  margin-bottom: 0.5rem;
+}
+
+.agent-table th,
+.agent-table td {
+  padding: 0.65rem 0.7rem;
+  border-bottom: 1px solid #e2e8f0;
+  text-align: left;
+  vertical-align: top;
+}
+
+.agent-table th {
+  background: #f8fafc;
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.agent-scope-pill {
+  display: inline-block;
+  margin: 0 0.3rem 0.25rem 0;
+  padding: 0.15rem 0.45rem;
+  border-radius: 999px;
+  background: #e0ecff;
+  color: #1e3a8a;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.agent-status-text {
+  min-height: 1.4rem;
+  margin: 0.5rem 0 0;
+  color: #1e3a8a;
+  font-weight: 500;
+}
+
+.agent-status-text[data-error="true"] {
+  color: #b91c1c;
+}
+
+.agent-endpoint-pre {
+  overflow-x: auto;
+  padding: 0.85rem 1rem;
+  border-radius: 8px;
+  background: #0f172a;
+  color: #f8fafc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+@media (max-width: 640px) {
+  .agent-hub-hero,
+  .agent-hub-section {
+    padding: 1rem;
+  }
+  .agent-field {
+    width: 100%;
+    margin-right: 0;
+  }
+}

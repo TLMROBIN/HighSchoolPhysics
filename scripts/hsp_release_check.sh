@@ -87,6 +87,7 @@ node_check() {
     highschoolphysics/assets/document-import.js
     highschoolphysics/assets/question-rendering.js
     highschoolphysics/assets/question-bank.js
+    highschoolphysics/assets/agent-hub.js
     highschoolphysics/assets/learning-graph.js
     highschoolphysics/assets/learning-regions.js
     highschoolphysics/assets/starmap.js

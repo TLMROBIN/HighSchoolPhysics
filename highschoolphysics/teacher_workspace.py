@@ -8,6 +8,7 @@ MODULES = (
     ('starmap', '/teacher?module=starmap', '知识星图', '按班级或学生查看知识点与能力星图、薄弱区域和相关题目。'),
     ('progress', '/teacher?module=progress', '学生复习进度', '查看学生复习情况、重做待确认与知识点掌握依据。'),
     ('graph', '/teacher?module=graph', '诊断卡审核', '审核诊断卡、具体学习目标和知识关联，保留教学依据。'),
+    ('agent', '/agent-hub', 'AI 助手接入', '生成权限受控的外部助手凭证，一键下载给 WorkBuddy 等 AI 工具的操作指南。'),
 )
 
 

@@ -52,7 +52,7 @@ from .exporting import build_wrong_book_html
 from .exam_import import import_bundle, get_asset, stage_chunk, staged_bundle
 from .exam_views import render_exams, image_html
 from .repository import PhysicsRepository, dumps, loads
-from . import learning, learning_views, question_bank, question_reports, integration
+from . import agent_gateway, learning, learning_views, question_bank, question_reports, integration
 from .security import hash_password
 from .sso import OidcExchangeError, OidcUnavailable, exchange_oidc_code_for_claims
 from .public_assets import read_public_asset
@@ -176,6 +176,7 @@ def render_layout(title, user, body, active="", question_math=False):
   <link rel="stylesheet" href="/assets/app.css?v={asset_version}">
   {document_styles}
   {bank_styles}
+  {agent_hub_styles}
   {review_styles}
   {math_assets}
 </head>
@@ -192,6 +193,7 @@ def render_layout(title, user, body, active="", question_math=False):
   {math_scripts}
   {document_scripts}
   {bank_scripts}
+  {agent_hub_scripts}
   {review_scripts}
 </body>
 </html>""".format(
@@ -212,6 +214,8 @@ def render_layout(title, user, body, active="", question_math=False):
         report_dialog=question_reports.dialog_html() if user and user["role"] == "student" else "",
         bank_styles='<link rel="stylesheet" href="/assets/question-bank.css?v=20261202-tag-jump-v1">' if 'data-question-bank' in body else '',
         bank_scripts='<script defer src="/assets/question-bank.js?v=20261202-tag-jump-v1"></script>' if 'data-question-bank' in body else '',
+        agent_hub_styles='<link rel="stylesheet" href="/assets/agent-hub.css?v=20261228-agent-hub-v1">' if 'data-agent-hub' in body else '',
+        agent_hub_scripts='<script defer src="/assets/agent-hub.js?v=20261228-agent-hub-v1"></script>' if 'data-agent-hub' in body else '',
         review_styles='<link rel="stylesheet" href="/assets/exam-review.css?v=20261216">' if 'data-exam-review=' in body else '',
         review_scripts='<script defer src="/assets/exam-review.js?v=20261015-v2"></script>' if 'data-exam-review' in body else '',
         math_assets=math_assets,
@@ -3313,6 +3317,25 @@ class PhysicsHandler(BaseHTTPRequestHandler):
 
         conn = connect(self.db_path)
         try:
+            if path.startswith('/api/agent/'):
+                user, agent_id = self._bank_user(conn)
+                if not user:
+                    self._send_json({'error': 'unauthorized'}, status=HTTPStatus.UNAUTHORIZED)
+                    return
+                if self._handle_agent_binary_get(conn, user, agent_id, path, parse_qs(parsed.query)):
+                    return
+                result = agent_gateway.get_api(
+                    PhysicsRepository(conn),
+                    user,
+                    path,
+                    parse_qs(parsed.query),
+                    db_path=self.db_path,
+                    base_path=self._base_path(),
+                    public_origin=self._live_public_origin(),
+                    agent_id=agent_id,
+                )
+                self._send_json({'ok': True, 'result': result})
+                return
             if path.startswith('/api/question-bank/'):
                 user, agent_id = self._bank_user(conn)
                 if not user:
@@ -3353,6 +3376,30 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                         (params.get('question_id') or [''])[0], self._base_path(),
                     )
                     self._send_html(render_layout('学生题目报错', user, body, 'teacher', question_math=True), no_store=True)
+            elif path in ('/agent-hub/guide.md', '/agent-hub/mcp-server.py'):
+                user, _agent_id = self._bank_user(conn)
+                if not user:
+                    if self.headers.get('Authorization'):
+                        self._send_json({'error': 'unauthorized'}, status=HTTPStatus.UNAUTHORIZED)
+                    else:
+                        self._redirect('/login')
+                else:
+                    question_bank.staff(user)
+                    if path == '/agent-hub/guide.md':
+                        live_base = self._live_public_origin() + self._base_path()
+                        md = agent_gateway.render_guide_markdown(live_base).encode('utf-8')
+                        self._send_document_bytes(md, 'text/markdown; charset=utf-8', 'HighSchoolPhysics-Agent-Guide.md', inline=False)
+                    else:
+                        script = agent_gateway.read_mcp_script().encode('utf-8')
+                        self._send_document_bytes(script, 'text/x-python; charset=utf-8', 'hsp_agent_mcp.py', inline=False)
+            elif path == '/agent-hub':
+                if not user:
+                    self._redirect('/login')
+                else:
+                    question_bank.staff(user)
+                    live_base = self._live_public_origin() + self._base_path()
+                    body = agent_gateway.hub_page(user, live_base)
+                    self._send_html(render_layout('AI Agent 接入中心', user, body, 'teacher'))
             elif path in ('/question-bank','/question-bank/agent-guide'):
                 if not user:
                     self._redirect('/login')
@@ -3732,6 +3779,40 @@ class PhysicsHandler(BaseHTTPRequestHandler):
             return
         if path == "/sso/confirm":
             self._auth_route("campus_confirm", self._handle_campus_confirm)
+            return
+
+        if path.startswith('/api/agent/'):
+            conn = connect(self.db_path)
+            try:
+                user, agent_id = self._bank_user(conn)
+                if not user:
+                    self._send_json({'error': 'unauthorized'}, status=HTTPStatus.UNAUTHORIZED)
+                    return
+                if not agent_id:
+                    self._require_same_origin()
+                if 'application/json' not in self.headers.get('Content-Type', '').lower():
+                    raise InvalidRequest('请使用 application/json')
+                if path == '/api/agent/documents/upload' or path.endswith('/cards/preprocess'):
+                    limit_bytes = 28 * 1024 * 1024
+                elif path.endswith('/assets') or path.endswith('/unmatched-cards'):
+                    limit_bytes = 12 * 1024 * 1024
+                else:
+                    limit_bytes = 2 * 1024 * 1024
+                payload = self._read_payload(max_bytes=limit_bytes)
+                if not isinstance(payload, dict):
+                    raise InvalidRequest('请求必须为 JSON 对象')
+                result = agent_gateway.post_api(
+                    PhysicsRepository(conn),
+                    user,
+                    path,
+                    payload,
+                    db_path=self.db_path,
+                    base_path=self._base_path(),
+                    agent_id=agent_id,
+                )
+                self._send_json({'ok': True, 'result': result})
+            finally:
+                conn.close()
             return
 
         if path.startswith('/api/question-bank/'):
@@ -5131,6 +5212,81 @@ class PhysicsHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "public, max-age=3600")
         self.end_headers()
         self.wfile.write(payload)
+
+    def _live_public_origin(self):
+        proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",", 1)[0].strip().lower()
+        if proto not in ("http", "https"):
+            proto = "http"
+        host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "127.0.0.1:8765").split(",", 1)[0].strip()
+        return f"{proto}://{host}"
+
+    def _handle_agent_binary_get(self, conn, user, agent_id, path, query):
+        from . import response_media, response_workflow
+        match = re.fullmatch(r"/api/agent/documents/tasks/([A-Za-z0-9_-]{1,96})/preview", path)
+        if match:
+            agent_gateway.require_scope(user, agent_id, "paper:ingest")
+            task_id = match.group(1)
+            row = self._document_task_row(conn, user, task_id)
+            store = DocumentStore(document_ingestion._store_for_db(self.db_path).root)
+            if row["mime_type"] == "application/pdf":
+                payload = store.read(row["storage_key"], row["sha256"], max_bytes=50 * 1024 * 1024)
+                self._send_document_bytes(payload, "application/pdf", row["original_name"], inline=True)
+                return True
+            if not row["conversion_id"]:
+                raise document_ingestion.IngestionError("preview_unavailable", "原卷网页预览尚未生成，请先下载原文件核对", 424)
+            key = "schools/%s/conversions/%s/preview.pdf" % (user["school_id"], row["conversion_id"])
+            payload = store.read(key, max_bytes=100 * 1024 * 1024)
+            self._send_document_bytes(payload, "application/pdf", Path(row["original_name"]).stem + "-preview.pdf", inline=True)
+            return True
+        match = re.fullmatch(r"/api/agent/documents/assets/([A-Za-z0-9_-]{1,64})", path)
+        if match:
+            agent_gateway.require_scope(user, agent_id, "paper:ingest")
+            task_id = (query.get("task_id") or [""])[0]
+            document_ingestion._task_for_actor(conn, user, task_id)
+            asset_id = match.group(1)
+            row = conn.execute(
+                """select asset.* from document_assets asset
+                   join conversion_asset_refs ref on ref.asset_id=asset.id
+                   join document_conversions conversion on conversion.id=ref.conversion_id
+                   join document_parse_tasks asset_task on asset_task.id=conversion.task_id
+                   join document_parse_tasks viewer_task on viewer_task.id=?
+                   join document_files asset_file on asset_file.id=asset_task.input_document_id
+                   where asset.id=? and asset.school_id=?
+                     and asset_task.school_id=viewer_task.school_id
+                     and asset_task.original_paper_id=viewer_task.original_paper_id
+                     and asset_task.created_by=viewer_task.created_by
+                     and asset_file.role in ('paper','answers','rubric')
+                   limit 1""",
+                (task_id, asset_id, user["school_id"]),
+            ).fetchone()
+            if row is None:
+                raise ResourceNotFound("Document asset not found")
+            payload = document_ingestion._store_for_db(self.db_path).read(row["storage_key"], row["sha256"], max_bytes=25 * 1024 * 1024)
+            self._send_document_bytes(payload, row["mime_type"], asset_id, inline=True)
+            return True
+        match = re.fullmatch(r"/api/agent/assessments/([A-Za-z0-9_-]{1,96})/assets/([A-Za-z0-9_-]{1,96})", path)
+        if match:
+            agent_gateway.require_any_scope(user, agent_id, ("card:grade", "decision:resolve"))
+            aid, asset_id = match.groups()
+            response_workflow.assessment(PhysicsRepository(conn), user, aid)
+            row = conn.execute(
+                "select png from exam_assets where id=? and assessment_id=? and school_id=?",
+                (asset_id, aid, user["school_id"]),
+            ).fetchone()
+            if not row:
+                raise ResourceNotFound("答题卡图片不存在")
+            data = response_media.read_image(response_media.root_for_connection(conn), row["png"])
+            mime = "image/jpeg" if data.startswith(b"\xff\xd8\xff") else "image/png"
+            self._send_document_bytes(data, mime, asset_id, inline=True)
+            return True
+        match = re.fullmatch(r"/api/agent/unmatched-cards/([A-Za-z0-9_-]{1,96})/media/(front|back)", path)
+        if match:
+            agent_gateway.require_any_scope(user, agent_id, ("card:grade", "decision:resolve"))
+            card_id, side = match.groups()
+            data, mime_type = response_workflow.unmatched_card_image(PhysicsRepository(conn), user, card_id, side)
+            self._send_document_bytes(data, mime_type, f"{card_id}-{side}", inline=True)
+            return True
+        return False
 
     def _base_path(self):
         raw = (self.headers.get("X-Forwarded-Prefix") or "").strip()

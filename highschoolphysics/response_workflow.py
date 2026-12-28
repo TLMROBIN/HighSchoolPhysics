@@ -529,13 +529,44 @@ def _decode_card_image(value, label):
         image = base64.b64decode(value, validate=True)
     except (ValueError, base64.binascii.Error) as exc:
         raise InvalidRequest("%s图片编码无效" % label) from exc
-    if len(image) > 700_000:
-        raise InvalidRequest("%s图片需小于700KB" % label)
+    if len(image) > 5_000_000:
+        raise InvalidRequest("%s图片需小于5MB" % label)
     if image.startswith(b"\xff\xd8\xff"):
-        return image, "image/jpeg"
-    if image.startswith(b"\x89PNG\r\n\x1a\n"):
-        return image, "image/png"
-    raise InvalidRequest("%s图片只支持JPEG或PNG" % label)
+        mime = "image/jpeg"
+    elif image.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    else:
+        raise InvalidRequest("%s图片只支持JPEG或PNG" % label)
+    if len(image) <= 700_000:
+        return image, mime
+    try:
+        import io
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(image)) as opened:
+            oriented = ImageOps.exif_transpose(opened)
+            if oriented.mode in ("RGBA", "LA", "P"):
+                canvas = Image.new("RGB", oriented.size, (255, 255, 255))
+                if oriented.mode == "P":
+                    oriented = oriented.convert("RGBA")
+                alpha = oriented.split()[-1] if "A" in oriented.mode else None
+                canvas.paste(oriented.convert("RGB"), mask=alpha)
+                rgb = canvas
+            else:
+                rgb = oriented.convert("RGB")
+            for max_edge, qualities in ((1800, (85, 75, 65, 55)), (1400, (65, 55))):
+                working = rgb
+                if max(working.size) > max_edge:
+                    working = working.copy()
+                    working.thumbnail((max_edge, max_edge))
+                for quality in qualities:
+                    buf = io.BytesIO()
+                    working.save(buf, format="JPEG", quality=quality, optimize=True)
+                    compressed = buf.getvalue()
+                    if len(compressed) <= 700_000:
+                        return compressed, "image/jpeg"
+    except Exception:
+        pass
+    raise InvalidRequest("%s图片需小于700KB" % label)
 
 
 def delete_unmatched_card(repo, user, p):

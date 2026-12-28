@@ -77,15 +77,28 @@ def _has_native_rich_content(block):
             or bool(re.search(r"\\(?:[A-Za-z]+|[()\[\]])", markdown)))
 
 
+def _strip_math(markdown):
+    return re.sub(r"\$\$[\s\S]*?\$\$|\$[^$]*\$", " ", markdown or "")
+
+
 def _reconcile_markitdown_blocks(native_blocks, markitdown_markdown):
     """Use MarkItDown text as the editable text layer and keep OOXML rich anchors."""
     chunks = [part.strip() for part in re.split(r"\n\s*\n+", markitdown_markdown) if part.strip()]
     output = []
     issues = []
+    extra_issues_by_id = {}
     cursor = 0
     matched = 0
     replaced = 0
     unmatched = 0
+
+    def _copy_with_extra(raw_block):
+        copied = dict(raw_block)
+        extras = extra_issues_by_id.pop(copied["id"], None)
+        if extras:
+            copied["issues"] = list(copied.get("issues", [])) + extras
+        return copied
+
     # Compare text with math removed as well: MarkItDown cannot read many
     # MathType objects and may combine several OOXML paragraphs into one chunk.
     native_plain = "\n".join(re.sub(r"\$[^$]*\$", "", block.get("markdown", "")) for block in native_blocks)
@@ -117,11 +130,14 @@ def _reconcile_markitdown_blocks(native_blocks, markitdown_markdown):
         visible = _visible_text(chunk)
         if len(visible) < 4:
             continue
+        chunk_prose = _visible_text(_strip_math(chunk))
         best_index = None
         best_ratio = 0.0
         search_end = min(len(native_blocks), cursor + 40)
         for native_index in range(cursor, search_end):
-            native_text = _visible_text(native_blocks[native_index].get("markdown", ""))
+            native_block = native_blocks[native_index]
+            native_md = native_block.get("markdown", "")
+            native_text = _visible_text(native_md)
             if not native_text:
                 continue
             ratio = difflib.SequenceMatcher(None, visible, native_text, autojunk=False).ratio()
@@ -131,8 +147,8 @@ def _reconcile_markitdown_blocks(native_blocks, markitdown_markdown):
                 best_index, best_ratio = native_index, ratio
 
         if best_index is not None and best_ratio >= 0.72:
-            output.extend(dict(block) for block in native_blocks[cursor:best_index])
-            block = dict(native_blocks[best_index])
+            output.extend(_copy_with_extra(block) for block in native_blocks[cursor:best_index])
+            block = _copy_with_extra(native_blocks[best_index])
             locator = dict(block.get("source_locator") or {})
             locator["markitdown_block_index"] = chunk_index
             block["source_locator"] = locator
@@ -172,6 +188,35 @@ def _reconcile_markitdown_blocks(native_blocks, markitdown_markdown):
             for block in native_blocks[cursor:search_end]
         )
         if not native_option_match and visible not in native_full and visible not in native_joined:
+            if len(chunk_prose) >= 12:
+                near = None
+                best_prose_ratio = 0.0
+                for native_index in range(max(0, cursor - 5), search_end):
+                    cand = native_blocks[native_index]
+                    if not _has_native_rich_content(cand):
+                        continue
+                    native_prose = _visible_text(_strip_math(cand.get("markdown", "")))
+                    if len(native_prose) < 12:
+                        continue
+                    prose_ratio = difflib.SequenceMatcher(None, chunk_prose, native_prose, autojunk=False).ratio()
+                    if chunk_prose in native_prose or native_prose in chunk_prose:
+                        prose_ratio = max(prose_ratio, min(len(chunk_prose), len(native_prose)) / max(len(chunk_prose), len(native_prose)))
+                    if prose_ratio > best_prose_ratio:
+                        near, best_prose_ratio = cand, prose_ratio
+                if near is not None and best_prose_ratio >= 0.78:
+                    diff_issue = {
+                        "code": "markitdown_content_difference",
+                        "severity": "review",
+                        "field": near["id"],
+                        "message": "两种 Word 解析结果公式或文字存在差异；已保留原生正文，请核对公式、数值和单位。",
+                    }
+                    issues.append(diff_issue)
+                    emitted = next((b for b in reversed(output) if b["id"] == near["id"]), None)
+                    if emitted is not None:
+                        emitted["issues"] = list(emitted.get("issues", [])) + [diff_issue]
+                    else:
+                        extra_issues_by_id.setdefault(near["id"], []).append(diff_issue)
+                    continue
             clean = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", chunk, flags=re.DOTALL).strip()
             if clean:
                 block_id = "md%06d" % chunk_index
@@ -197,7 +242,7 @@ def _reconcile_markitdown_blocks(native_blocks, markitdown_markdown):
                 issues.append(issue)
                 unmatched += 1
 
-    output.extend(dict(block) for block in native_blocks[cursor:])
+    output.extend(_copy_with_extra(block) for block in native_blocks[cursor:])
     return output, {
         "version": "",
         "text_block_count": len(chunks),

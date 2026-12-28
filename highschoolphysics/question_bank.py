@@ -477,19 +477,74 @@ def save_content(repo, user, qid, payload):
         c.rollback(); raise
 
 
+AGENT_SCOPES = (
+    'bank:tag',
+    'paper:ingest',
+    'assessment:manage',
+    'card:grade',
+    'decision:resolve',
+    'assessment:publish',
+)
+DEFAULT_AGENT_SCOPES = ('bank:tag',)
+FULL_WORKFLOW_SCOPES = (
+    'paper:ingest',
+    'bank:tag',
+    'assessment:manage',
+    'card:grade',
+    'decision:resolve',
+)
+
+
+def _normalize_agent_scopes(raw):
+    if raw is None:
+        return list(DEFAULT_AGENT_SCOPES)
+    if not isinstance(raw, list) or not raw:
+        raise InvalidRequest('请至少选择一个 Agent 权限范围')
+    requested = set()
+    for item in raw:
+        if not isinstance(item, str) or item not in AGENT_SCOPES:
+            raise InvalidRequest('不支持的 Agent 权限范围：%s' % item)
+        requested.add(item)
+    return [scope for scope in AGENT_SCOPES if scope in requested]
+
+
+def _parse_token_scopes(value):
+    if not value:
+        return list(DEFAULT_AGENT_SCOPES)
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+    except (TypeError, ValueError):
+        return list(DEFAULT_AGENT_SCOPES)
+    if not isinstance(parsed, list):
+        return list(DEFAULT_AGENT_SCOPES)
+    valid = [scope for scope in AGENT_SCOPES if scope in parsed]
+    return valid or list(DEFAULT_AGENT_SCOPES)
+
+
 def issue_token(repo,user,payload):
     staff(user)
     name=str(payload.get('name','')).strip()[:100]
     days=payload.get('days',30)
     if not name or type(days) is not int or not 1<=days<=90:
         raise InvalidRequest('请填写名称及 1—90 天有效期')
+    scopes=_normalize_agent_scopes(payload.get('scopes'))
     token=secrets.token_urlsafe(32)
     tid='agent-'+uuid.uuid4().hex
     expiry=(datetime.now(timezone.utc)+timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ')
-    repo.conn.execute('insert into question_bank_agent_tokens(id,school_id,actor_id,name,token_hash,expires_at) values(?,?,?,?,?,?)',(tid,user['school_id'],user['id'],name,hashlib.sha256(token.encode()).hexdigest(),expiry))
-    repo.audit(user['id'],'question_bank_agent_token_created','agent_token',tid,{'name':name,'expires_at':expiry})
+    cols={r['name'] for r in repo.conn.execute('pragma table_info(question_bank_agent_tokens)')}
+    if 'scopes_json' in cols:
+        repo.conn.execute(
+            'insert into question_bank_agent_tokens(id,school_id,actor_id,name,token_hash,expires_at,scopes_json) values(?,?,?,?,?,?,?)',
+            (tid,user['school_id'],user['id'],name,hashlib.sha256(token.encode()).hexdigest(),expiry,json.dumps(scopes)),
+        )
+    else:
+        repo.conn.execute(
+            'insert into question_bank_agent_tokens(id,school_id,actor_id,name,token_hash,expires_at) values(?,?,?,?,?,?)',
+            (tid,user['school_id'],user['id'],name,hashlib.sha256(token.encode()).hexdigest(),expiry),
+        )
+    repo.audit(user['id'],'question_bank_agent_token_created','agent_token',tid,{'name':name,'expires_at':expiry,'scopes':scopes})
     repo.conn.commit()
-    return {'id':tid,'token':token,'expires_at':expiry}
+    return {'id':tid,'token':token,'expires_at':expiry,'scopes':scopes}
 
 
 def save_type(repo, user, payload):
@@ -529,18 +584,60 @@ def save_type(repo, user, payload):
 
 
 def authenticate_agent(conn, bearer):
-    row=conn.execute('''select t.id token_id,u.* from question_bank_agent_tokens t join users u on u.id=t.actor_id
-        where t.token_hash=? and t.revoked_at is null and t.expires_at>? and t.school_id=u.school_id''',(hashlib.sha256(bearer.encode()).hexdigest(),now())).fetchone()
+    cols={r['name'] for r in conn.execute('pragma table_info(question_bank_agent_tokens)')}
+    extra=(',t.scopes_json,t.name token_name,t.expires_at token_expires_at'
+           if 'scopes_json' in cols else ',t.name token_name,t.expires_at token_expires_at')
+    row=conn.execute(
+        f'''select t.id token_id{extra},u.* from question_bank_agent_tokens t join users u on u.id=t.actor_id
+            where t.token_hash=? and t.revoked_at is null and t.expires_at>? and t.school_id=u.school_id''',
+        (hashlib.sha256(bearer.encode()).hexdigest(),now()),
+    ).fetchone()
     if not row:
         raise PermissionDenied('Agent 凭证无效、过期或已撤销')
     user=dict(row)
+    tid=user.pop('token_id')
+    user['_agent_token_name']=user.pop('token_name','')
+    user['_agent_expires_at']=user.pop('token_expires_at','')
+    raw_scopes=user.pop('scopes_json',None)
+    user['_agent_scopes']=_parse_token_scopes(raw_scopes)
     staff(user)
-    return user,user.pop('token_id')
+    if 'last_used_at' in cols and not conn.in_transaction:
+        try:
+            conn.execute('update question_bank_agent_tokens set last_used_at=? where id=?',(now(),tid))
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    return user,tid
 
 
 def tokens(repo,user):
     staff(user)
-    return [dict(r) for r in repo.conn.execute('select id,name,expires_at,revoked_at from question_bank_agent_tokens where actor_id=? and school_id=? order by created_at desc',(user['id'],user['school_id']))]
+    cols={r['name'] for r in repo.conn.execute('pragma table_info(question_bank_agent_tokens)')}
+    if 'scopes_json' in cols:
+        rows=repo.conn.execute(
+            'select id,name,scopes_json,expires_at,revoked_at,last_used_at,created_at from question_bank_agent_tokens where actor_id=? and school_id=? order by created_at desc',
+            (user['id'],user['school_id']),
+        ).fetchall()
+        return [
+            {
+                'id':r['id'],
+                'name':r['name'],
+                'scopes':_parse_token_scopes(r['scopes_json']),
+                'expires_at':r['expires_at'],
+                'revoked_at':r['revoked_at'],
+                'last_used_at':r['last_used_at'],
+                'created_at':r['created_at'],
+            }
+            for r in rows
+        ]
+    rows=repo.conn.execute(
+        'select id,name,expires_at,revoked_at,created_at from question_bank_agent_tokens where actor_id=? and school_id=? order by created_at desc',
+        (user['id'],user['school_id']),
+    ).fetchall()
+    return [dict(r, scopes=list(DEFAULT_AGENT_SCOPES), last_used_at=None) for r in rows]
 
 
 def revoke_token(repo,user,tid):
@@ -571,6 +668,8 @@ def get_api(repo,user,path,params,base_path='',agent_id=None):
 
 def post_api(repo,user,path,payload,agent_id=None):
     if path=='/api/question-bank/tags':
+        if agent_id and 'bank:tag' not in set(user.get('_agent_scopes') or DEFAULT_AGENT_SCOPES):
+            raise PermissionDenied('缺少 Agent 权限范围：bank:tag')
         return save_tags(repo,user,payload,agent_id)
     if agent_id:
         raise PermissionDenied('Agent 凭证仅允许读取题库与修改标签')
@@ -625,12 +724,12 @@ def page(user):
       <form data-bank-save-paper class="bank-save-paper"><h2>保存为一套试卷</h2><label>试卷名称<input name="title" required maxlength="240"></label><button type="submit">保存所选题目为试卷</button><a href="/teacher?module=exams#new-exam">新建考试</a></form>
       <details class="bank-agent"><summary>外部 Agent 标签接口</summary><p>凭证绑定当前账号与学校，仅允许读取题目和修改标签，最长有效期 90 天。创建后仅显示一次，请交给需要接入的 Agent。</p>
       <form data-bank-token><label>Agent 名称<input name="name" required maxlength="100"></label><label>有效天数<input name="days" type="number" min="1" max="90" value="30" required></label><button type="submit">创建接入凭证</button></form>
-      <div data-bank-token-result></div><div data-bank-tokens></div><a href="/question-bank/agent-guide">查看接口说明</a></details>
+      <div data-bank-token-result></div><div data-bank-tokens></div><a href="/question-bank/agent-guide">查看接口说明</a> · <a href="/agent-hub">前往 AI Agent 接入中心（全流程凭证与可下载指南）</a></details>
     </div></div></section>'''.replace('data-question-bank>', 'data-question-bank data-actor-id="'+html.escape(user['id'],quote=True)+'">')
 
 
 def agent_guide():
-    return '''<section class="panel"><h1>Agent 标签接口</h1><a href="/question-bank">返回题库</a>
+    return '''<section class="panel"><h1>Agent 标签接口</h1><p><a href="/question-bank">返回题库</a> · <a href="/agent-hub">前往 AI Agent 接入中心（全流程凭证与可下载指南）</a> · <a href="/agent-hub/guide.md">下载给 WorkBuddy 的完整指南 (.md)</a></p>
     <p>以部署地址下的 /api/question-bank/ 为接口根路径（学校代理地址需带 /physics 前缀）。请求使用 Authorization: Bearer &lt;接入凭证&gt;；POST 使用 application/json。</p>
     <ol><li>GET library：列出批次、试卷与完整题目。可传 batch_id、paper_id、search、offset、page_size（10/20/50 道大题，默认 20）、question_type（single_choice/multiple_choice/experiment/solution/fill/unknown）、tag_family、tag_id。上级标签包含下级；匹配小问时保留完整大题。scope_question_ids 提供当前筛选全部小题 ID。</li><li>GET taxonomy：读取启用的 knowledge、ability、literacy 标签 ID、名称和 parent_id 层级。</li><li>GET question?id=题目ID：读取完整题目 document、答案解析、units 中的小问标签及版本。bank_type 为题库整题类型，question_type 为小问判分格式。</li><li>POST tags：原子批量保存三类标签。每次最多 500 道小题；每类最多 3 个标签，可为空。只接受当前学校启用的标签 ID。</li></ol>
     <pre>{"entries":[{"question_id":"题目ID","question_version":1,"expected_revision":0,"knowledge":["知识点ID"],"ability":["能力ID"],"literacy":["素养ID"]}]}</pre>

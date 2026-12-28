@@ -228,6 +228,24 @@ class Batch:
                 ids = published["published"][0]["question_ids"]
                 if len(ids) != len(candidate["points"]):
                     raise StateConflict("小问与保存题目数量不一致")
+                raw_tags = candidate.get("tags")
+                if raw_tags:
+                    from . import question_bank
+                    tag_entries = []
+                    for qid, spec in zip(ids, raw_tags):
+                        if not isinstance(spec, dict):
+                            continue
+                        q_row = self.repo.get_question(qid)
+                        tag_entries.append(dict(
+                            question_id=qid,
+                            question_version=q_row["version"],
+                            expected_revision=question_bank.tag_revision(self.conn, qid),
+                            knowledge=list(spec.get("knowledge") or []),
+                            ability=list(spec.get("ability") or []),
+                            literacy=list(spec.get("literacy") or []),
+                        ))
+                    if tag_entries:
+                        question_bank.save_tags(self.repo, self.actor, {"entries": tag_entries})
                 items.extend(dict(question_id=qid, points=points)
                              for qid, points in zip(ids, candidate["points"]))
             except (InvalidRequest, StateConflict, documents.IngestionError) as exc:
@@ -278,12 +296,14 @@ def review_question(item, verdict):
     for unit in units:
         label = str(unit["label"]) if labels else ""
         value = points[label]
-        if type(value) is not int or value <= 0 or not unit.get("answer_md", "").strip():
+        unit_kind = unit.get("bank_type") if unit.get("bank_type") in {"single_choice", "multiple_choice"} else unit["kind"]
+        is_choice = unit_kind in {"single_choice", "multiple_choice"}
+        if (type(value) is not int or value < 0 or (value == 0 and not is_choice)
+                or not unit.get("answer_md", "").strip()):
             raise InvalidRequest("answer_or_points_pending")
         if label in partial_points:
             partial = partial_points[label]
-            kind = unit.get("bank_type") if unit.get("bank_type") == "multiple_choice" else unit["kind"]
-            if kind != "multiple_choice" or type(partial) is not int or not 0 <= partial < value:
+            if unit_kind != "multiple_choice" or type(partial) is not int or not 0 <= partial < value:
                 raise InvalidRequest("partial_points_invalid")
             unit["grading_rule"] = {**(unit.get("grading_rule") or {}), "partial_points": partial}
         values.append(value)
@@ -294,8 +314,21 @@ def review_question(item, verdict):
         raise InvalidRequest("choice_key_pending")
     if omitted:
         note = (note + "；待补 " + "；".join(f"{label} {reason}" for label, reason in omitted.items()))[:1000]
-    return dict(id=item["id"], revision=item["revision"], document=doc,
-                points=values, note=note, resolved=sorted(pending), omitted=omitted)
+    tags_payload = verdict.get("tags")
+    if tags_payload is not None:
+        if isinstance(tags_payload, dict) and set(tags_payload) <= set(points):
+            tags_list = [tags_payload.get(str(unit["label"]) if labels else "") for unit in units]
+        elif isinstance(tags_payload, list) and len(tags_payload) == len(units):
+            tags_list = tags_payload
+        else:
+            raise InvalidRequest("tags_invalid")
+    else:
+        tags_list = None
+    result = dict(id=item["id"], revision=item["revision"], document=doc,
+                  points=values, note=note, resolved=sorted(pending), omitted=omitted)
+    if tags_list is not None:
+        result["tags"] = tags_list
+    return result
 
 
 def _effective(conn, aid):

@@ -156,12 +156,12 @@ def _separate_numbered_questions(blocks):
             images = re.findall(r"!\[[^\]]*\]\(asset:[^)]+\)", text)
             if images:
                 pending_heading_figures.append(dict(block, type="figure", markdown="\n\n".join(images)))
-            heading = re.split(r'[（(]', text, maxsplit=1)[0]
+            heading = re.split(r'[（(]', plain, maxsplit=1)[0]
             section_kind = (None if "非选择" in heading else "multiple_choice" if "多选" in heading or "多项选择" in heading
                             else "single_choice" if "选择" in heading or "单选" in heading
                             else "experiment" if "实验" in heading else None)
             choice_ranges = [(int(start), int(end), 'multiple_choice' if label.startswith('多') else 'single_choice')
-                             for start, end, label in re.findall(r'(\d+)\s*[-—–~～至]\s*(\d+)\s*(?:题|为|是|均为|均是|为\s*单项)?\s*(单选|多选|单项选择|多项选择)', text)]
+                             for start, end, label in re.findall(r'(\d+)\s*[-—–~～至]\s*(\d+)\s*(?:题|为|是|均为|均是|为\s*单项)?\s*(单选|多选|单项选择|多项选择)', plain)]
         matches = _question_starts(text)
         if not matches:
             if current is None or _is_section_heading(block):

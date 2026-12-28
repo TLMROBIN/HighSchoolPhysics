@@ -228,6 +228,56 @@ def _migrate_tagging_queue_v13(conn):
         raise
 
 
+def _migrate_agent_gateway(conn):
+    feature = "agent_gateway"
+    exists = conn.execute(
+        "select 1 from sqlite_master where type='table' and name='app_schema_migrations'"
+    ).fetchone()
+    if exists is None:
+        return
+    version = conn.execute(
+        "select version from app_schema_migrations where feature=?", (feature,)
+    ).fetchone()
+    if version:
+        if version[0] > 1:
+            raise RuntimeError("Agent gateway schema is newer than this application")
+        return
+    if conn.in_transaction:
+        conn.commit()
+    migration_path = Path(__file__).with_name("migrations") / "v16_agent_gateway.sql"
+    script = migration_path.read_text(encoding="utf-8")
+    conn.execute("begin immediate")
+    try:
+        token_table = conn.execute(
+            "select 1 from sqlite_master where type='table' and name='question_bank_agent_tokens'"
+        ).fetchone()
+        if token_table is not None:
+            _ensure_column(
+                conn,
+                "question_bank_agent_tokens",
+                "scopes_json text not null default '[\"bank:tag\"]'",
+            )
+            _ensure_column(conn, "question_bank_agent_tokens", "last_used_at text")
+        _execute_sqlite_script(conn, script)
+        fk_errors = conn.execute("pragma foreign_key_check").fetchall()
+        if fk_errors:
+            raise sqlite3.IntegrityError(
+                "Foreign key check failed during agent gateway migration: %r"
+                % (fk_errors[:5],)
+            )
+        conn.execute(
+            """insert into app_schema_migrations(feature,version)
+               values(?,1)
+               on conflict(feature) do update set
+                 version=excluded.version,applied_at=current_timestamp""",
+            (feature,),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def _migrate_admin_provider_operations(conn):
     feature = "admin_provider_operations"
     version = conn.execute("select version from app_schema_migrations where feature=?", (feature,)).fetchone()
@@ -335,6 +385,8 @@ def initialize_database(conn):
         except Exception:
             conn.rollback()
             raise
+
+    _migrate_agent_gateway(conn)
 
     # Progress looks up a student's original responses; difficulty aggregates
     # by question. Neither access pattern is covered by the snapshot unique key.

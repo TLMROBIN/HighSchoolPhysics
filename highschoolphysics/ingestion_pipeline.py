@@ -73,7 +73,7 @@ def source_numbers(path):
     numbers = []
     for paragraph in root.iter(W+'p'):
         text = ''.join(t.text or '' for t in paragraph.iter(W+'t'))
-        match = re.match(r'^\s*(\d{1,3})[.．、](?!\d)', text)
+        match = re.match(r'^\s*(\d{1,3})(?:[．、]|\.(?!\d)|\.(?=[ \t]*20\d{2}年))', text)
         if match:
             numbers.append(match[1])
     if len(numbers) != len(set(numbers)):
@@ -96,7 +96,7 @@ def raw_question_xml(path, number):
     numbered = []
     for index, node in enumerate(body):
         text = ''.join(t.text or '' for t in node.iter(W+'t'))
-        match = re.match(r'^\s*(\d{1,3})[.．、](?!\d)', text)
+        match = re.match(r'^\s*(\d{1,3})(?:[．、]|\.(?!\d)|\.(?=[ \t]*20\d{2}年))', text)
         if match:
             numbered.append((index, match[1]))
     runs = []
@@ -242,9 +242,9 @@ def apply_patches(document, result, stage, allow_option_structure_change=False,
         elif not isinstance(value, str) or len(value) > 100000:
             raise Halt('invalid_patch_text')
         target[patch['field']] = value
-    # No new, moved or removed figure references via prose edits.
+    # No new, moved or removed unique figure references via prose edits.
     def refs(value):
-        return sorted(ASSET_URI_RE.findall(json.dumps(value, ensure_ascii=False)))
+        return sorted(set(ASSET_URI_RE.findall(json.dumps(value, ensure_ascii=False))))
     changed_asset_refs = set(out.get('asset_refs', [])) ^ set(document.get('asset_refs', []))
     if refs(out) != refs(document) and not (
             allow_source_verified_asset_change and 1 <= len(changed_asset_refs) <= 4):

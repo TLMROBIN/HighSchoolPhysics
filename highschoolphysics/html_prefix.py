@@ -4,7 +4,7 @@ import re
 from html.parser import HTMLParser
 
 LOCAL = re.compile(
-    r"^/(?:$|(?:app|login|logout|change-password|teacher|admin|sso|documents|question-bank|exams|exam-review|backup|export|review-pack|assets|api)(?:[/?#]|$))"
+    r"^/(?:$|(?:app|login|logout|change-password|teacher|admin|sso|documents|question-bank|agent-hub|exams|exam-review|backup|export|review-pack|assets|api)(?:[/?#]|$))"
 )
 ATTR = re.compile(r"""([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?""")
 

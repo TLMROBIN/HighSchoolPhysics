@@ -175,10 +175,21 @@ def build_records(batch, aid, sources, directory, receipt, issues, *, units):
             continue
         seen_pages.add(page_sha)
         identity = identities.get(page_sha, {})
+        if identity.get("checked_source") is True and (identity.get("side") == "back" or identity.get("skip") is True):
+            continue
+        class_id = identity.get("class_id")
+        student_id_hint = str(identity.get("student_id") or "").strip()
         number = str(identity.get("student_no") or "").strip()
-        names = [entry for entry in roster if number and number == entry["student_no"]
-                 and entry["class_id"] == identity.get("class_id")]
         name = str(identity.get("observed_name") or "").strip()
+        class_roster = [entry for entry in roster if not class_id or entry["class_id"] == class_id]
+        if student_id_hint:
+            names = [entry for entry in class_roster if entry["id"] == student_id_hint]
+        elif number:
+            names = [entry for entry in class_roster if number == (entry["student_no"] or "").strip()]
+        elif name:
+            names = [entry for entry in class_roster if name == (entry["display_name"] or "").strip()]
+        else:
+            names = []
         if identity.get("checked_source") is not True or len(names) != 1 or (name and name != names[0]["display_name"]):
             issues.append(dict(page=page, code="awaiting_student"))
             continue
@@ -272,3 +283,67 @@ def batch_key(prefix, *parts):
 
 def read_cached(path):
     return json.loads(path.read_text()) if path.exists() else None
+
+
+def preprocess_card_pages(raw_bytes, filename, *, max_pages=100, preview_max_edge=1400):
+    """Split PDF/image scans, normalize pale pages, and score front/back heuristics."""
+    import base64
+    from PIL import Image, ImageOps
+
+    if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+        raise InvalidRequest("扫描文件内容为空")
+    raw = bytes(raw_bytes)
+    if len(raw) > 20 * 1024 * 1024:
+        raise InvalidRequest("单个扫描文件不能超过 20MB")
+    if not raw.startswith((b"%PDF-", b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+        raise InvalidRequest("扫描文件仅支持 PDF、PNG 或 JPEG")
+    results = []
+    with tempfile.TemporaryDirectory(prefix="hsp-preprocess-") as temp:
+        page_paths = list(_pages([{"data": base64.b64encode(raw).decode()}], Path(temp)))
+        if len(page_paths) > max_pages:
+            raise InvalidRequest(f"单次最多预处理 {max_pages} 页")
+        for number, path in enumerate(page_paths, 1):
+            page_bytes = path.read_bytes()
+            page_sha = hashlib.sha256(page_bytes).hexdigest()
+            with Image.open(io.BytesIO(page_bytes)) as opened:
+                gray = ImageOps.exif_transpose(opened).convert("L")
+                w, h = gray.size
+                hist = gray.histogram()
+                total = max(1, w * h)
+                dark_ratio = sum(hist[:180]) / total
+                # Light-scan contrast stretch using 1st/99th percentiles when content is pale.
+                lo = next((i for i in range(256) if sum(hist[:i + 1]) >= total * 0.01), 0)
+                hi = next((i for i in range(255, -1, -1) if sum(hist[i:]) >= total * 0.01), 255)
+                normalized = False
+                if dark_ratio < 0.025 and hi > lo and hi - lo < 180:
+                    scale = 255.0 / max(1, hi - lo)
+                    gray = gray.point(lambda p: max(0, min(255, int((p - lo) * scale))))
+                    normalized = True
+                top_strip = gray.crop((0, 0, w, max(1, int(h * 0.12))))
+                bot_strip = gray.crop((0, max(0, int(h * 0.88)), w, h))
+                top_ink = _ink(top_strip)
+                bot_ink = _ink(bot_strip)
+                # Front answer sheets typically carry a denser header and bottom barcode strip.
+                likely_front = top_ink >= 0.025 or bot_ink >= 0.025
+                preview = gray.convert("RGB")
+                if max(preview.size) > preview_max_edge:
+                    preview.thumbnail((preview_max_edge, preview_max_edge))
+                buf = io.BytesIO()
+                preview.save(buf, format="JPEG", quality=78, optimize=True)
+                preview_bytes = buf.getvalue()
+                results.append(dict(
+                    page=number,
+                    filename=filename,
+                    sha256=page_sha,
+                    width=w,
+                    height=h,
+                    dark_ratio=round(dark_ratio, 4),
+                    top_ink=round(top_ink, 4),
+                    bottom_ink=round(bot_ink, 4),
+                    contrast_normalized=normalized,
+                    likely_side="front" if likely_front else "back_or_blank",
+                    preview_mime="image/jpeg",
+                    preview_bytes=len(preview_bytes),
+                    preview_base64=base64.b64encode(preview_bytes).decode("ascii"),
+                ))
+    return results

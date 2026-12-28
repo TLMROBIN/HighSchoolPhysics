@@ -765,7 +765,7 @@ def _answer_group_inputs(store, keys):
 
 
 def _split_answer_groups(answer_task_id, raw, source):
-    from .question_splitter import _question_starts, split_document_ir
+    from .question_splitter import _question_starts, _starts_answer_section, split_document_ir
 
     try:
         layout = json.loads(raw.decode("utf-8"))
@@ -797,7 +797,8 @@ def _split_answer_groups(answer_task_id, raw, source):
         for span in question.get("source_spans", [])
         if isinstance(span, dict)
     }
-    solution_heading = re.compile(r"(\d{1,2})\s*题\s*(?:详\s*)?解")
+    analysis_lead_re = re.compile(r"^\s*(?:\*\*|__)?【\s*(?:详解|解析|分析|点睛|解答)\s*】")
+    solution_heading = re.compile(r"(?<![第A-Za-z0-9])(\d{1,2})\s*题\s*(?:详\s*)?解")
     answer_key_heading = re.compile(r"【\s*答案\s*】|答\s*")
     answer_key_number = re.compile(r"(?<![A-Za-z0-9])(\d{1,2})\s*[.．、]\s*(?=(?:[①-⑳]|[A-E]|（|\())")
     answer_key_groups = {}
@@ -858,7 +859,7 @@ def _split_answer_groups(answer_task_id, raw, source):
 
     for block in blocks:
         text = block.get("markdown", "")
-        headings = list(solution_heading.finditer(text))
+        headings = [] if analysis_lead_re.match(text) else list(solution_heading.finditer(text))
         if headings:
             for index, heading in enumerate(headings):
                 flush_solution()
@@ -887,6 +888,11 @@ def _split_answer_groups(answer_task_id, raw, source):
             continue
         solution_part(block, text)
     flush_solution()
+    explicit_solution_count = len(solution_groups)
+    has_detailed_analysis = any(
+        re.search(r"【\s*(?:详解|解析|分析|解答)\s*】", b.get("markdown", ""))
+        for b in answer_blocks
+    )
     for number, entries in answer_key_groups.items():
         if number not in solution_groups:
             solution_groups[number] = {
@@ -894,7 +900,7 @@ def _split_answer_groups(answer_task_id, raw, source):
                 "source_spans": [span for entry in entries for span in entry["source_spans"]],
                 "asset_refs": sorted({asset for entry in entries for asset in entry["asset_refs"]}),
             }
-    if len(solution_groups) >= 4:
+    if explicit_solution_count >= 4 or (len(solution_groups) >= 4 and not has_detailed_analysis):
         return {number: [entry] for number, entry in solution_groups.items()}
 
     groups = {}
@@ -914,6 +920,17 @@ def _split_answer_groups(answer_task_id, raw, source):
 
     for block in answer_blocks:
         text = block.get("markdown", "")
+        if current_number is None and _starts_answer_section(block):
+            continue
+        if current_number is not None and analysis_lead_re.match(text):
+            current_parts.append({
+                "markdown": text.strip(),
+                "span": {
+                    "block_id": "answer_%s_%s" % (answer_task_id[-24:], block["id"]),
+                    "source_locator": dict(block.get("source_locator") or {}, task_id=answer_task_id, role="answers"),
+                },
+            })
+            continue
         matches = _question_starts(text)
         if not matches:
             if current_number is not None and text.strip():
