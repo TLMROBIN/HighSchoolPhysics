@@ -73,7 +73,7 @@
     const stem=document.createElement('p');
     stem.textContent='第 '+item.number+' 题　'+item.stem;
     panel.appendChild(stem);
-    if(item.chapters.length) button('#manage',item.published?'撤下讲解':'核对后向本次参考学生开放',async()=>{
+    if(item.chapters.length) button('#manage',item.published?'撤下讲解':'向本校学生开放',async()=>{
       if(!confirm('确认'+(item.published?'撤下':'开放')+'第 '+item.number+' 题讲解？'))return;
       try{await send(item,item.published?'hide':'publish');location.reload();}
       catch(e){alert(e.message);}
@@ -86,7 +86,7 @@
     quality.add(new Option('保留源文件分辨率','source'));
     panel.appendChild(quality);
     panel.appendChild(input);
-    button('#manage','上传草稿（多选按题号匹配）',async function(){
+    button('#manage','上传并向本校学生开放',async function(){
       const files=Array.from(input.files);
       if(!files.length)return alert('请选择 MP4 文件');
       const plan=files.map(f=>{
@@ -96,18 +96,18 @@
         return matches.length===1?matches[0]:null;
       });
       if(plan.includes(null)||new Set(plan).size!==plan.length)return alert('题号缺失或重复，请按第01题或Q01命名，或逐题上传');
-      if(!confirm('已存在的视频会被替换并撤回为草稿。请核对：\n'+plan.map((x,i)=>files[i].name+' → 第'+x.number+'题').join('\n')))return;
+      if(!confirm('上传后本校学生立即可看，已有视频会被替换。请核对：\n'+plan.map((x,i)=>files[i].name+' → 第'+x.number+'题').join('\n')))return;
       const mode=quality.value;
       this.disabled=quality.disabled=true;
       for(let i=0;i<plan.length;i++){
         this.textContent='上传 '+(i+1)+' / '+plan.length;
         try{await send(plan[i],'upload',files[i],mode);}
-        catch(e){alert(files[i].name+'：'+e.message+'。此前成功的草稿已保留。');break;}
+        catch(e){alert(files[i].name+'：'+e.message+'。此前成功上传的视频已开放。');break;}
       }
       location.reload();
     });
   }
-  items.forEach(item=>button('nav',(item.chapters.length?'▶ ':'')+item.number+(staff&&item.chapters.length&&!item.published?' 草稿':''),()=>show(item)));
+  items.forEach(item=>button('nav',(item.chapters.length?'▶ ':'')+item.number+(staff&&item.chapters.length&&!item.published?' 已撤下':''),()=>show(item)));
   const first=selected?items.find(x=>x.id===selected):items[0];
   if(first)show(first);
   else status.textContent='暂无开放的讲解';

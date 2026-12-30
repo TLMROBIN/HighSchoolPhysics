@@ -12,7 +12,6 @@ from urllib.parse import quote
 
 from .errors import InvalidRequest, PermissionDenied, ResourceNotFound
 from .question_content import snapshot_content
-from .question_seal import StudentSeal
 from .repository import PhysicsRepository
 
 
@@ -28,20 +27,25 @@ def migrate(c):
         question_id text primary key, series text not null, number integer not null)""")
 
 
-def groups(repo, user, aid, *, seal=None):
+    c.execute("""create table if not exists video_paper(
+        school_id text not null, series text not null, pdf_digest text,
+        original_id text, pages text not null, primary key(school_id,series))""")
+
+
+def groups(repo, user, aid):
     c = repo.conn
     student = user['role'] == 'student'
     if user['role'] not in ('teacher', 'admin', 'student'):
         raise PermissionDenied('无法访问讲解')
-    a = repo.assessment_detail(user['id'], aid, 'view' if student else 'grade')
-    if a['school_id'] != user['school_id'] or '高考' in a['title'] and '真题' in a['title']:
-        raise PermissionDenied('该试卷未开放讲解')
     if student:
-        if a['grading_status'] != 'published' or not c.execute(
-            "select 1 from assessment_participants where student_id=? and assessment_id=? and status='present'",
-            (user['id'], aid)).fetchone():
-            raise PermissionDenied('讲解未开放')
-        seal = seal or StudentSeal(c, user['school_id'])
+        # Only the video title and clip metadata are school-wide. Do not fetch
+        # an exam detail page or expose marks, submissions, or snapshot content.
+        a = c.execute("select title, school_id from assessment_sessions where id=? and school_id=?",
+                      (aid, user['school_id'])).fetchone()
+    else:
+        a = repo.assessment_detail(user['id'], aid, 'grade')
+    if not a or a['school_id'] != user['school_id']:
+        raise PermissionDenied('该试卷未开放讲解')
     items = {}
     for row in c.execute("""select s.*, q.original_question_number, rev.group_id
             from question_version_snapshots s join questions q on q.id=s.question_id
@@ -54,13 +58,12 @@ def groups(repo, user, aid, *, seal=None):
         first = rows[0]
         sid = first['id']
         media = c.execute('select * from exam_video where snapshot_id=?', (sid,)).fetchone()
-        if student and (not media or not media['published'] or any(
-                seal.blocks(r['question_id'], snapshot=r) for r in rows)):
+        if student and (not media or not media['published']):
             continue
         doc = {} if student else (snapshot_content(c, sid, user['school_id']) or {}).get('document') or {}
         result[sid] = dict(ids=[r['id'] for r in rows],
             number=str(doc.get('number') or first['original_question_number'] or first['position']),
-            stem=str(doc.get('stem_md') or first['stem'])[:90], media=dict(media) if media else None)
+            stem='' if student else str(doc.get('stem_md') or first['stem'])[:90], media=dict(media) if media else None)
     return a, result
 
 
@@ -178,7 +181,7 @@ def upload(h, root, quality='720'):
         return key, json.dumps(chapters, ensure_ascii=False)
 
 
-def stream(h, path):
+def stream(h, path, mime='video/mp4'):
     with path.open('rb') as f:
         size = path.stat().st_size
         start, end = 0, size-1
@@ -200,7 +203,7 @@ def stream(h, path):
         h.send_response(206 if value else 200)
         if value:
             h.send_header('Content-Range', f'bytes {start}-{end}/{size}')
-        h.send_header('Content-Type','video/mp4')
+        h.send_header('Content-Type',mime)
         h.send_header('Accept-Ranges','bytes')
         h.send_header('Cache-Control','private, no-store')
         h.send_header('X-Content-Type-Options','nosniff')
@@ -218,12 +221,19 @@ def stream(h, path):
             pass
 
 
-def library_groups(c, user, aid, *, seal=None):
-    """Only explicitly indexed videos, with live paper membership and seal checks."""
+def verified_paper(c, school, aid):
+    return c.execute("""select pdf_digest,original_id,pages from video_paper v where school_id=? and series=?
+         and (pdf_digest is not null or exists(select 1 from original_papers p
+              where p.school_id=v.school_id and p.id=v.original_id and p.status='active'))""",
+         (school,aid)).fetchone()
+
+
+def library_groups(c, user, aid):
+    """Only explicitly indexed videos, with live school and paper membership checks."""
     school = user['school_id']
     if user['role'] not in ('student', 'teacher', 'admin'):
         raise PermissionDenied('无法访问讲解')
-    seal = (seal or StudentSeal(c, school)) if user['role'] == 'student' else None
+    paper = verified_paper(c, school, aid)
     result = {}
     title = ''
     for row in c.execute('''select * from video_library where school_id=? and series=?
@@ -237,7 +247,13 @@ def library_groups(c, user, aid, *, seal=None):
                     where p.id=? and p.school_id=? and q.school_id=? and q.id=?
                     and q.original_question_number=?''',
                     (aid[5:], school, school, q, str(row['number']))).fetchone()
-                    or (seal and seal.blocks(q)) for q in ids):
+                    for q in ids):
+                continue
+        elif paper:
+            if not row['published'] or c.execute('''select 1 from exam_video e
+                    join question_version_snapshots s on s.id=e.snapshot_id
+                    join assessment_sessions a on a.id=s.assessment_id
+                    where a.school_id=? and e.digest=?''', (school,row['digest'])).fetchone():
                 continue
         elif not aid.startswith('pending:') or user['role'] != 'admin':
             continue
@@ -245,7 +261,8 @@ def library_groups(c, user, aid, *, seal=None):
         result[str(row['number'])] = dict(ids=ids, number=str(row['number']), stem='', media=dict(row))
     if not result:
         raise PermissionDenied('讲解未开放')
-    return {'title': title}, result
+    return {'title': title, 'pdf': paper['pdf_digest'] if paper else None,
+            'pages': json.loads(paper['pages']) if paper else []}, result
 
 
 def catalog(h, c, user):
@@ -256,20 +273,27 @@ def catalog(h, c, user):
             '<header><a href="app">‹ 返回首页</a> 物理视频讲解</header><div style="padding:16px">']
     repo = PhysicsRepository(c)
     body.append('<h2>校内试卷</h2>')
-    seal = StudentSeal(c, user['school_id']) if user['role'] == 'student' else None
     for row in c.execute("""select distinct a.id,a.title,a.created_at from assessment_sessions a
             join question_version_snapshots s on s.assessment_id=a.id join exam_video v on v.snapshot_id=s.id
             where a.school_id=? and v.published=1 order by a.created_at desc""", (user['school_id'],)):
         try:
-            if links(repo, user, row['id'], seal=seal):
+            if links(repo, user, row['id']):
                 body.append('<p><a href="videos?exam=%s">▶ %s</a></p>' %
                             (quote(row['id']), escape(row['title'])))
         except ResourceNotFound:
             continue
+    for row in c.execute("select series from video_paper where school_id=?", (user['school_id'],)):
+        try:
+            a, items = library_groups(c, user, row['series'])
+        except PermissionDenied:
+            continue
+        href = 'videos?exam='+quote(row['series'],safe='')
+        pdf = f'<a href="{href}&amp;op=paper">查看原卷</a>' if a['pdf'] else ''
+        body.append(f'<p><a href="{href}">▶ {escape(a["title"])}</a>{pdf}</p>')
     body.append('<h2>高考真题</h2>')
     for row in c.execute('''select distinct series,title from video_library where school_id=?
                              order by series like 'pending:%',title desc''', (user['school_id'],)):
-        if not row['series'].startswith('bank:') and user['role'] != 'admin':
+        if not row['series'].startswith('bank:'):
             continue
         body.append('<p><a href="videos?exam=%s">▶ %s</a></p>' %
                     (quote(row['series']), escape(row['title'])))
@@ -286,16 +310,41 @@ def handle(h, c, user, params, post=False):
         if not staff:
             raise PermissionDenied('仅教师可管理讲解')
     root = Path(h.db_path).resolve().parent / 'exam-videos'
-    library = aid.startswith(('bank:', 'pending:'))
+    library = aid.startswith(('bank:', 'pending:', 'paper:'))
     if library:
         if post:
             raise PermissionDenied('只读讲解')
         a, items = library_groups(c, user, aid)
         staff = False
+        if op in ('paper', 'pdf', 'page'):
+            digest = a['pdf'] or ''
+            if not re.fullmatch('[a-f0-9]{64}', digest) or not (root/(digest+'.pdf')).is_file():
+                raise PermissionDenied('原卷未开放')
+            if op == 'pdf' or not a['pages']:
+                return stream(h, root/(digest+'.pdf'), 'application/pdf')
+            if op == 'page':
+                page = (params.get('page') or [''])[0]
+                if not re.fullmatch('[1-9][0-9]{0,2}', page) or int(page)>len(a['pages']):
+                    raise InvalidRequest('页码无效')
+                return stream(h, root/digest/(page+'.jpg'), 'image/jpeg')
+            href = 'videos?exam='+quote(aid,safe='')
+            body = ['<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
+                    '<title>'+escape(a['title'])+'</title><link rel="stylesheet" href="assets/exam-video.css">',
+                    f'<header><a href="{href}">‹ 逐题视频</a><a href="{href}&amp;op=pdf">打开 PDF</a></header>',
+                    '<div style="max-width:980px;margin:auto">']
+            for page, numbers in enumerate(a['pages'],1):
+                body.append(f'<p id="p{page}">第 {page} 页　')
+                for num in numbers:
+                    if str(num) in items:
+                        body.append(f'<a href="{href}&amp;q={int(num)}">▶ 第 {int(num)} 题</a>')
+                body.append(f'</p><img loading="lazy" style="width:100%" alt="试卷第{page}页" src="{href}&amp;op=page&amp;page={page}">')
+            return h._send_html(''.join(body)+'</div>')
     elif not aid and not post and not op:
         return catalog(h, c, user)
     else:
         a, items = groups(PhysicsRepository(c), user, aid)
+    if not items and not staff:
+        raise PermissionDenied("暂无可用讲解")
     if post or op:
         if sid not in items:
             raise PermissionDenied('讲解不可用')
@@ -315,11 +364,9 @@ def handle(h, c, user, params, post=False):
             return stream(h, path)
         if op == 'upload':
             key, chapters = upload(h, root, (params.get('quality') or ['720'])[0])
-            c.execute('insert or replace into exam_video values(?,?,?,0,?)',
+            c.execute('insert or replace into exam_video values(?,?,?,1,?)',
                       (sid, key, chapters, user['id']))
         elif op in ('publish','hide') and media:
-            if op=='publish' and a['grading_status']!='published':
-                raise InvalidRequest('成绩发布后才能开放讲解')
             if not c.execute('update exam_video set published=?,editor=? where snapshot_id=? and digest=?',
                              (int(op=='publish'),user['id'],sid,(params.get('version') or [''])[0])).rowcount:
                 raise InvalidRequest('视频已更换，请刷新核对')
@@ -335,23 +382,25 @@ def handle(h, c, user, params, post=False):
             chapters=json.loads(m['chapters']) if m else [], published=bool(m and m['published']),
             version=m['digest'] if staff and m else ''))
     payload = json.dumps(dict(staff=staff, items=data, exam=aid, selected=sid)).replace('<',r'\u003c')
-    back = 'videos' if library else 'exams?id='+quote(aid, safe='')
+    back = 'exams?id='+quote(aid, safe='') if staff else 'videos'
+    paper_link = ('<a href="videos?exam='+quote(aid,safe='')+
+                  '&amp;op=paper">查看原卷</a>') if library and a['pdf'] else ''
     h._send_html(f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1"><title>试卷讲解</title>
     <link rel="stylesheet" href="assets/exam-video.css"><body>
     <header><a href="{back}">‹ 返回</a><b>{escape(a['title'])}</b> · 视频讲解</header>
     <main><section><video controls playsinline preload="none"></video>
-    <div id="speed"></div></section><aside><nav></nav><div id="manage"></div>
+    <div id="speed"></div></section><aside>{paper_link}<nav></nav><div id="manage"></div>
     <h3 id="title"></h3><div id="chapters"></div><p role="status"></p></aside></main>
     <script type="application/json" id="data">{payload}</script><script src="assets/exam-video.js"></script></body></html>''')
 
 
-def links(repo, user, aid, *, seal=None):
+def links(repo, user, aid):
     if not repo.conn.execute("""select 1 from exam_video v join question_version_snapshots s
             on s.id=v.snapshot_id where s.assessment_id=? and v.published=1 limit 1""", (aid,)).fetchone():
         return {}
     try:
-        _, items = groups(repo, user, aid, seal=seal)
+        _, items = groups(repo, user, aid)
     except PermissionDenied:
         return {}
     return {i: badge(aid, key) for key, item in items.items() for i in item['ids']}

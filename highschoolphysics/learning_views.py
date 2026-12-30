@@ -938,7 +938,7 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         body.append('<h2>%s</h2>' % esc(a['title']))
     from . import exam_video
     videos = {} if staff else exam_video.links(repo, user, aid)
-    if (staff or videos) and not ('高考' in a['title'] and '真题' in a['title']):
+    if staff or videos:
         body.append('<p><a href="videos?exam=%s">▶ %s</a></p>' % (esc(aid), '管理视频讲解' if staff else '整卷视频讲解'))
     qs=c.execute('''select s.*,q.original_question_number,
                            binding.revision_id as content_revision_id,

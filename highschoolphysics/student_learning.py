@@ -1251,11 +1251,9 @@ def history(repo,user):
     rows=c.execute('''select a.id,a.title,a.created_at from assessment_sessions a join assessment_participants p on p.assessment_id=a.id
         where p.student_id=? and p.status='present' and a.grading_status='published' and a.school_id=? order by a.created_at desc,a.id''',(uid,user['school_id'])).fetchall()
     from . import exam_video
-    from .question_seal import StudentSeal
-    seal = StudentSeal(c, user['school_id'])
     for r in rows:
         video = (' <a href="videos?exam=%s">▶ 整卷讲解</a>' % quote(r['id'])
-                 if exam_video.links(repo, user, r['id'], seal=seal) else '')
+                 if exam_video.links(repo, user, r['id']) else '')
         out.append('<li><a href="exams?id=%s">%s</a>%s<time>%s</time></li>' %
                    (quote(r['id']),esc(r['title']),video,esc(r['created_at'][:10])))
     if not rows:out.append('<li>暂无已发布的考试记录。</li>')
@@ -1486,7 +1484,7 @@ def bank_page_data(repo, user, params, base_path=''):
             try:
                 series = link['series']
                 if series not in video_cache:
-                    video_cache[series] = exam_video.library_groups(c, user, series, seal=seal)[1]
+                    video_cache[series] = exam_video.library_groups(c, user, series)[1]
                 if str(link['number']) in video_cache[series]:
                     parts.append(exam_video.badge(series, str(link['number'])))
             except PermissionDenied:
@@ -1875,11 +1873,9 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
             cause_states = states_for_groups(c, user, available)
         extra = _wrong_query_url(params, page, page_size, view).split('module=wrong', 1)[1]
         from . import exam_video
-        from .question_seal import StudentSeal
-        video_seal = StudentSeal(repo.conn, user['school_id'])
         video_links = {}
         for aid in {g['anchor'].get('assessment_id') for g in available} - {None, ''}:
-            video_links.update(exam_video.links(repo, user, aid, seal=video_seal))
+            video_links.update(exam_video.links(repo, user, aid))
         for idx, g in enumerate(visible, start):
             w = g['anchor']
             title = ('第 %s 题' % g['number']) if g['number'] else ('错题 %s' % idx)
