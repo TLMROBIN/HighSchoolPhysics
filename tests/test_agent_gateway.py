@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from highschoolphysics import (
     daily_training,
     daily_training_cards,
     document_ingestion,
+    exam_video,
     ingestion_pipeline,
     learning,
     question_bank,
@@ -367,6 +369,192 @@ class AgentGatewayEndToEndTests(unittest.TestCase):
     def bearer(self, token):
         return {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
 
+    def agent(self, scopes):
+        return self.bearer(self.issue("带权限的测试凭证", scopes=scopes)["token"])
+
+    def assessment(self):
+        paper = self.repo.assemble_paper(self.teacher["id"], "补录用一题", "test",
+                                        [{"question_id": "q-newton-1", "points": 1}])["paper"]["id"]
+        row = self.repo.create_assessment_from_paper(
+            self.teacher["id"], paper, self.cls_id, "发布边界测试", "", self.grade, "2026-12-30",
+            class_ids=[self.cls_id],
+        )
+        return row["id"], self.conn.execute(
+            "select id from question_version_snapshots where assessment_id=?", (row["id"],)).fetchone()[0]
+
+    def agent_call(self, path, headers, payload=None, expected=200):
+        status, _, raw = self.req("POST" if payload is not None else "GET",
+                                  "/api/agent/assessments/" + path, payload, headers)
+        self.assertEqual(status, expected, raw)
+        return json.loads(raw).get("result") if status == 200 else None
+
+    def other_class(self):
+        self.conn.execute("""insert into class_groups(id,school_id,name,grade,school_year,status)
+            select 'agent-new-class',school_id,'合成扩班',grade,school_year,status from class_groups where id=?""",
+                          (self.cls_id,))
+        self.conn.execute("""insert into users(id,school_id,username,password_hash,role,display_name,class_id,status)
+            values('stu-ag-expanded',?,'ag_expanded','x','student','扩班学生','agent-new-class','active')""",
+                          (self.teacher["school_id"],))
+        self.conn.commit()
+        return "agent-new-class"
+
+    def test_expansion_preview_scope_school_and_idempotency(self):
+        aid, _ = self.assessment()
+        route = aid + "/classes/expand"
+        payload = {"class_ids": [self.other_class()]}
+        expand = self.agent(["assessment:expand"])
+        self.agent_call(route, self.agent(["assessment:manage"]), payload, 403)
+        self.agent_call(route, self.agent(["bank:tag"]), payload, 403)
+        self.agent_call(route, expand, dict(payload, confirm=True), 400)
+        self.agent_call(route, expand, dict(payload, confirm=True, preview_token="wrong"), 409)
+        preview = self.agent_call(route, expand, payload)
+        self.assertTrue(preview["preview"])
+        self.assertEqual(preview["added_class_ids"], payload["class_ids"])
+        self.assertEqual(self.conn.execute("select 1 from assessment_participants where assessment_id=? and student_id='stu-ag-expanded'",
+                                           (aid,)).fetchone(), None)
+        other_exam, _ = self.assessment()
+        confirm = dict(payload, confirm=True, preview_token=preview["preview_token"])
+        self.agent_call(other_exam + "/classes/expand", expand, confirm, 409)
+        self.agent_call(route, expand, dict(confirm, class_ids=[self.cls_id]), 409)
+        self.assertEqual(self.agent_call(route, expand, confirm)["added_class_ids"], payload["class_ids"])
+        self.assertEqual(self.agent_call(route, expand, confirm)["added_class_ids"], [])
+        self.conn.execute("insert into schools(id,name,org_scope) values('outside','另一校','outside')")
+        self.conn.execute("""insert into class_groups(id,school_id,name,grade,school_year,status)
+            select 'outside-class','outside','他校班级',grade,school_year,status from class_groups where id=?""", (self.cls_id,))
+        self.conn.execute("""insert into users(id,school_id,username,password_hash,role,display_name,status)
+            values('outside-agent','outside','outside_agent','x','admin','外校管理','active')""")
+        self.conn.commit()
+        self.agent_call(route, expand, {"class_ids": ["outside-class"]}, 403)
+        foreign = dict(self.conn.execute("select * from users where id='outside-agent'").fetchone())
+        outsider = self.bearer(question_bank.issue_token(self.repo, foreign, {
+            "name": "outside", "days": 1, "scopes": [
+                "assessment:expand", "card:grade", "assessment:append", "video:manage", "video:publish",
+            ],
+        })["token"])
+        self.agent_call(route, outsider, payload, 403)
+        self.agent_call(aid + "/videos", outsider, expected=403)
+        self.agent_call(aid + "/videos", outsider, {"operation": "hide"}, 403)
+        code, _, _ = self.server.request("POST", f"/api/agent/assessments/{aid}/videos?snapshot_id=snap-q1",
+                                         b"fixture", dict(outsider, **{"Content-Type": "video/mp4"}))
+        self.assertEqual(code, 403)
+        self.agent_call(aid + "/responses/import", outsider, {"append": True, "request_key": "test-outside"}, 403)
+        self.agent_call(aid + "/responses/append-rollback", outsider, {"batch_id": "outside-batch"}, 403)
+
+    def test_published_append_missing_singular_and_guarded_rollback(self):
+        self.conn.execute("update assessment_sessions set status='published',grading_status='published' where id='assess-week-1'")
+        self.conn.commit()
+        aid, sid = self.assessment()
+        append = self.agent(["card:grade", "assessment:append", "decision:resolve", "assessment:publish", "assessment:expand"])
+        missing = aid + "/missing-students/confirm"
+        self.agent_call(missing, append, {"student_id": "stu-ag-2", "status": "not_submitted"})
+        others = [r[0] for r in self.conn.execute("""select student_id from assessment_participants where assessment_id=?
+            and student_id not in ('stu-ag-1','stu-ag-2')""", (aid,))]
+        self.agent_call(missing, append, {"student_ids": others, "status": "absent"})
+        route = aid + "/responses/import"
+        initial = {"request_key": "first-real", "records": [
+            {"student_id": "stu-ag-1", "snapshot_id": sid, "answer": "B"},
+        ]}
+        preview = self.agent_call(route, append, initial)
+        self.agent_call(route, append, dict(initial, confirm=True, preview_token=preview["preview_token"]))
+        self.agent_call(aid + "/publish", append, {"confirm": True})
+        self.agent_call(missing, append, {"student_id": "stu-ag-2"}, 409)
+        expand_route = aid + "/classes/expand"
+        expansion = {"class_ids": [self.other_class()]}
+        preview = self.agent_call(expand_route, append, expansion)
+        self.agent_call(expand_route, append, dict(expansion, confirm=True, preview_token=preview["preview_token"]))
+        self.conn.execute("""insert into users(id,school_id,username,password_hash,role,display_name,class_id,status)
+            values('stu-ag-omitted',?,'ag_omitted','x','student','原班漏录',?,'active')""",
+                          (self.teacher["school_id"], self.cls_id))
+        self.conn.commit()
+        records = [{"student_id": student, "snapshot_id": sid, "answer": "A"}
+                   for student in ("stu-ag-2", "stu-ag-expanded", "stu-ag-omitted")]
+        batch = {"request_key": "supplement", "append": True, "records": records}
+        self.agent_call(route, self.agent(["card:grade"]), batch, 403)
+        self.agent_call(route, self.agent(["assessment:append"]), batch, 403)
+        self.agent_call(route, append, dict(batch, records=records + initial["records"]), 409)
+        disputed = dict(batch, request_key="manual-review", source_type="external", source_name="识别",
+                       source_reason="答案不清", records=[dict(records[0], supplied_outcome="pending")])
+        review_preview = self.agent_call(route, append, disputed)
+        self.assertEqual(review_preview["records"][0]["outcome"], "pending")
+        review = dict(disputed, confirm=True, preview_token=review_preview["preview_token"])
+        self.agent_call(route, append, review, 409)
+        self.agent_call(route, append, dict(review, append_reviews=[
+            {"student_id": "stu-ag-2", "snapshot_id": sid, "answer": "A", "outcome": "wrong", "reason": "自行确认"},
+        ]), 403)
+
+        def append_batch(data):
+            preview = self.agent_call(route, append, data)
+            confirmation = dict(data, confirm=True, preview_token=preview["preview_token"])
+            return self.agent_call(route, append, confirmation)["batch_id"]
+
+        batch_id = append_batch(batch)
+        statuses = dict(self.conn.execute("select student_id,status from assessment_participants where assessment_id=?", (aid,)))
+        self.assertTrue(all(statuses[row["student_id"]] == "present" for row in records))
+        self.assertEqual(self.conn.execute("select count(*) from student_responses where assessment_id=?", (aid,)).fetchone()[0], 4)
+        rollback = aid + "/responses/append-rollback"
+        self.agent_call(rollback, self.agent(["card:grade"]), {"batch_id": batch_id}, 403)
+        self.agent_call(rollback, append, {"batch_id": batch_id, "confirm": True}, 400)
+        undo = self.agent_call(rollback, append, {"batch_id": batch_id})
+        self.agent_call(rollback, append, {"batch_id": batch_id, "confirm": True, "preview_token": "wrong"}, 409)
+        self.assertTrue(self.agent_call(rollback, append, {
+            "batch_id": batch_id, "confirm": True, "preview_token": undo["preview_token"],
+        })["rolled_back"])
+        self.assertEqual(self.conn.execute("select status from assessment_participants where assessment_id=? and student_id='stu-ag-2'",
+                                           (aid,)).fetchone()[0], "not_submitted")
+        self.assertEqual(self.conn.execute("select initial_answer from student_responses where assessment_id=?", (aid,)).fetchall()[0][0], "B")
+        batch_id = append_batch(dict(batch, request_key="supplement-after-undo"))
+        wrong = self.conn.execute("select id from wrong_questions where assessment_id=? and student_id='stu-ag-2'", (aid,)).fetchone()[0]
+        undo = self.agent_call(rollback, append, {"batch_id": batch_id})
+        learning.submit(self.repo, "stu-ag-2", {"wrong_id": wrong, "answer": "B", "request_key": "practice", "purpose": "verify"})
+        self.agent_call(rollback, append, {"batch_id": batch_id, "confirm": True, "preview_token": undo["preview_token"]}, 409)
+
+    def test_exam_video_stage_and_publish_scopes_with_binary_http(self):
+        aid, sid = self.assessment()
+        route = aid + "/videos"
+        manage = self.agent(["video:manage"])
+        publish = self.agent(["video:publish"])
+        creator = self.agent(["assessment:manage"])
+        legacy = self.agent(["bank:tag"])
+        self.agent_call(route, legacy, expected=403)
+        self.assertIsNone(self.agent_call(route, creator)["videos"][0]["digest"])
+        upload_path = "/api/agent/assessments/" + route + "?snapshot_id=" + sid
+        data = b"fixture mp4 bytes"
+        with patch.object(exam_video, "inspect_video", return_value=[[0, "看题"], [2, "讲解"]]), \
+                patch.object(exam_video, "prepare_sections"):
+            for h in (legacy, publish):
+                self.assertEqual(self.server.request("POST", upload_path, data, dict(h, **{"Content-Type": "video/mp4"}))[0], 403)
+            self.assertEqual(self.server.request("POST", upload_path.replace(sid, "wrong-snapshot"),
+                                                 data, dict(manage, **{"Content-Type": "video/mp4"}))[0], 400)
+            code, _, raw = self.server.request("POST", upload_path, data, dict(manage, **{"Content-Type": "video/mp4"}))
+            self.assertEqual(code, 200, raw)
+            staged = json.loads(raw)["result"]
+            digest = staged["digest"]
+            self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+            self.assertEqual(staged["chapters"], [[0, "看题"], [2, "讲解"]])
+            self.assertFalse(staged["published"])
+            read_back = self.agent_call(route, publish)["videos"][0]
+            self.assertFalse(read_back["published"])
+            self.assertEqual(read_back["chapters"], staged["chapters"])
+            self.assertNotIn(str(self.server.db_path.parent), json.dumps(self.agent_call(route, manage)))
+            _, cookie, _ = self.server.login("stu_1001", "student123")
+            play = f"/videos?exam={aid}&q={sid}&op=play"
+            self.assertEqual(self.server.request("GET", play, headers={"Cookie": cookie})[0], 403)
+            change = {"snapshot_id": sid, "digest": digest, "confirm": True}
+            for op in ("publish", "hide", "unbind"):
+                self.agent_call(route, manage, dict(change, operation=op), 403)
+            self.agent_call(route, publish, dict(change, operation="publish", confirm=False), 400)
+            self.agent_call(route, publish, dict(change, operation="publish", digest="stale"), 409)
+            self.assertTrue(self.agent_call(route, publish, dict(change, operation="publish"))["published"])
+            self.assertEqual(self.server.request("GET", play)[0], 403)
+            self.assertEqual(self.server.request("GET", play, headers={"Cookie": cookie, "Range": "bytes=0-6"})[::2],
+                             (206, b"fixture"))
+            self.assertEqual(self.server.request("POST", upload_path, data, dict(manage, **{"Content-Type": "video/mp4"}))[0], 409)
+            self.assertNotEqual(self.conn.execute("select grading_status from assessment_sessions where id=?", (aid,)).fetchone()[0], "published")
+            self.assertFalse(self.agent_call(route, publish, dict(change, operation="hide"))["published"])
+            self.assertEqual(self.server.request("GET", play, headers={"Cookie": cookie})[0], 403)
+            self.assertFalse(self.agent_call(route, publish, dict(change, operation="unbind"))["bound"])
+            self.assertIsNone(self.agent_call(route, manage)["videos"][0]["digest"])
+
     def test_scope_gating_and_hub_downloads_and_mcp(self):
         # Default token keeps bank:tag only
         default_tok = self.issue("tag-only")
@@ -386,6 +574,10 @@ class AgentGatewayEndToEndTests(unittest.TestCase):
         html_text = raw.decode("utf-8")
         self.assertIn("/physics/agent-hub/guide.md", html_text)
         self.assertIn("/physics/assets/agent-hub.js", html_text)
+        boxes = dict(re.findall(r'<input type="checkbox" name="scopes" value="([^"]+)"( checked)?>', html_text))
+        self.assertEqual({name for name, checked in boxes.items() if checked}, set(question_bank.FULL_WORKFLOW_SCOPES))
+        for scope in ("assessment:expand", "assessment:append", "video:manage", "video:publish"):
+            self.assertEqual(boxes[scope], "")
 
         # Downloadable guide embeds live URL
         st, hdrs, raw = self.req("GET", "/agent-hub/guide.md", headers={"Authorization": "Bearer " + default_tok["token"], "X-Forwarded-Prefix": "/physics"})

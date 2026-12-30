@@ -20,6 +20,7 @@ from . import (
     document_ingestion,
     document_restructure,
     document_worker,
+    exam_video,
     question_bank,
     response_media,
     response_workflow,
@@ -31,6 +32,7 @@ from .repository import dumps, loads
 MAX_AGENT_DOC_BYTES = 15 * 1024 * 1024
 GUIDE_TEMPLATE_PATH = Path(__file__).resolve().parents[1] / "docs" / "agent-user-guide.md"
 MCP_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "tools" / "hsp_agent_mcp.py"
+ASSESSMENT_VIDEOS_PATH = re.compile(r"/api/agent/assessments/([A-Za-z0-9_-]{1,96})/videos")
 
 JOB_STATUSES = (
     "created",
@@ -52,6 +54,10 @@ SCOPE_META = (
     ("card:grade", "答题卡批改", "预处理扫描件、上传原图、导入作答与保存无名卡"),
     ("decision:resolve", "待决项裁定", "读取 Decision Inbox、应用批量规则、指派无名卡与确认缺卡"),
     ("assessment:publish", "发布考试（高危）", "允许在教师明确确认后公开发布成绩与错题（默认不勾选）"),
+    ("assessment:expand", "扩充考试班级", "预览并确认新增班级"),
+    ("assessment:append", "追加已发布作答", "确认补录与受控撤销"),
+    ("video:manage", "暂存逐题视频", "将未开放视频绑定至考试题目"),
+    ("video:publish", "开放逐题视频", "确认开放、撤下或解绑考试视频"),
 )
 
 
@@ -659,6 +665,18 @@ def get_api(repo, user, path, params, *, db_path, base_path="", public_origin=""
         require_any_scope(user, agent_id, ("decision:resolve", "card:grade"))
         return _build_decision_inbox(conn, repo, user, m.group(1), base_path=base_path)
 
+    m = ASSESSMENT_VIDEOS_PATH.fullmatch(path)
+    if m:
+        require_any_scope(user, agent_id, ("assessment:manage", "video:manage", "video:publish"))
+        _, items = exam_video.groups(repo, user, m.group(1))
+        videos = []
+        for sid, item in items.items():
+            media = item["media"] or {}
+            videos.append({"snapshot_id": sid, "snapshot_ids": item["ids"], "number": item["number"],
+                           "digest": media.get("digest"), "chapters": loads(media.get("chapters"), []),
+                           "published": bool(media.get("published"))})
+        return {"assessment_id": m.group(1), "videos": videos}
+
     raise ResourceNotFound("接口不存在")
 
 
@@ -907,6 +925,73 @@ def _apply_decision_rule(conn, repo, user, assessment_id, payload):
     }
 
 
+def _check_paper_video_binding(conn, school, digest):
+    # Standalone paper playback suppresses a duplicate bound to an exam, even a draft.
+    for row in conn.execute("""select distinct series from video_library where
+        school_id=? and digest=? and published=1 and series not like 'bank:%'""", (school, digest)):
+        if exam_video.verified_paper(conn, school, row["series"]):
+            raise StateConflict("该视频同时关联已开放的独立原卷，请先核对原卷视频")
+
+
+def post_assessment_video(repo, user, aid, payload, *, agent_id=None, handler=None):
+    operation = payload.get("operation")
+    staging = operation in ("upload", "stage")
+    if not staging and operation not in ("publish", "hide", "unbind"):
+        raise InvalidRequest("请选择 upload、stage、publish、hide 或 unbind")
+    require_scope(user, agent_id, "video:manage" if staging else "video:publish")
+    _, items = exam_video.groups(repo, user, aid)
+    sid = payload.get("snapshot_id")
+    if not isinstance(sid, str) or sid not in items:
+        raise InvalidRequest("请选择本次考试的主快照")
+    current = items[sid]["media"]
+    conn = repo.conn
+    if staging:
+        if handler is None:
+            raise InvalidRequest("暂存视频须以 video/mp4 发送原始文件")
+        # Replacing a visible binding would also hide it, which requires video:publish.
+        if current and current["published"]:
+            raise StateConflict("已有开放视频，请先经授权撤下再替换")
+        root = Path(handler.db_path).resolve().parent / "exam-videos"
+        digest, chapters_json = exam_video.upload(handler, root, payload.get("quality", "720"))
+        conn.execute("begin immediate")
+        try:
+            _, items = exam_video.groups(repo, user, aid)
+            if sid not in items or items[sid]["media"] != current:
+                raise StateConflict("视频绑定已变更，请刷新后重试")
+            for key in {digest, current["digest"] if current else digest}:
+                _check_paper_video_binding(conn, user["school_id"], key)
+            conn.execute("""insert into exam_video(snapshot_id,digest,chapters,published,editor) values(?,?,?,0,?)
+                on conflict(snapshot_id) do update set digest=excluded.digest,chapters=excluded.chapters,
+                    published=0,editor=excluded.editor""", (sid, digest, chapters_json, user["id"]))
+            repo.audit(user["id"], "agent_video_staged", "assessment", aid,
+                       {"snapshot_id": sid, "digest": digest, "agent_id": agent_id})
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        return {"snapshot_id": sid, "digest": digest, "chapters": loads(chapters_json, []), "published": False}
+
+    if payload.get("confirm") is not True:
+        raise InvalidRequest("开放、撤下或解绑视频须显式传入 confirm: true")
+    digest = payload.get("digest")
+    if not isinstance(digest, str) or not digest:
+        raise InvalidRequest("请提交当前视频 digest")
+    conn.execute("begin immediate")
+    with conn:
+        if operation == "unbind":
+            _check_paper_video_binding(conn, user["school_id"], digest)
+            changed = conn.execute("delete from exam_video where snapshot_id=? and digest=?", (sid, digest)).rowcount
+        else:
+            changed = conn.execute("update exam_video set published=?,editor=? where snapshot_id=? and digest=?",
+                                   (int(operation == "publish"), user["id"], sid, digest)).rowcount
+        if not changed:
+            raise StateConflict("视频已更换或解绑，请刷新核对")
+        repo.audit(user["id"], "agent_video_" + operation, "assessment", aid,
+                   {"snapshot_id": sid, "digest": digest, "agent_id": agent_id})
+    return {"snapshot_id": sid, "digest": digest, "published": operation == "publish",
+            "bound": operation != "unbind"}
+
+
 def post_api(repo, user, path, payload, *, db_path, base_path="", agent_id=None):
     conn = repo.conn
     question_bank.staff(user)
@@ -1109,11 +1194,38 @@ def post_api(repo, user, path, payload, *, db_path, base_path="", agent_id=None)
         conn.commit()
         return {"asset_id": asset_id, "sha256": sha, "bytes": len(image_bytes), "mime_type": mime_type}
 
+    m = re.fullmatch(r"/api/agent/assessments/([A-Za-z0-9_-]{1,96})/classes/expand", path)
+    if m:
+        require_scope(user, agent_id, "assessment:expand")
+        return response_workflow.expand_classes(repo, user, dict(payload, assessment_id=m.group(1)),
+                                                require_preview=True)
+
     m = re.fullmatch(r"/api/agent/assessments/([A-Za-z0-9_-]{1,96})/responses/import", path)
     if m:
         require_scope(user, agent_id, "card:grade")
         body = dict(payload, assessment_id=m.group(1))
-        return response_workflow.import_answers(repo, user, body)
+        append = body.get("append") is True
+        if append:
+            require_scope(user, agent_id, "assessment:append")
+            if body.get("append_reviews"):
+                raise PermissionDenied("待确认作答须由教师通过考试详情复核")
+        return response_workflow.import_answers(repo, user, body, allow_append=append)
+
+    m = re.fullmatch(r"/api/agent/assessments/([A-Za-z0-9_-]{1,96})/responses/append-rollback", path)
+    if m:
+        require_scope(user, agent_id, "assessment:append")
+        token = None
+        if payload.get("confirm") is True:
+            token = payload.get("preview_token")
+            if not isinstance(token, str) or not token:
+                raise InvalidRequest("确认撤销前须先获取预览标识")
+        return response_workflow.rollback_append(repo, user, {
+            "assessment_id": m.group(1), "batch_id": payload.get("batch_id"), "rollback_token": token,
+        })
+
+    m = ASSESSMENT_VIDEOS_PATH.fullmatch(path)
+    if m:
+        return post_assessment_video(repo, user, m.group(1), payload, agent_id=agent_id)
 
     m = re.fullmatch(r"/api/agent/assessments/([A-Za-z0-9_-]{1,96})/unmatched-cards", path)
     if m:
@@ -1194,18 +1306,10 @@ def post_api(repo, user, path, payload, *, db_path, base_path="", agent_id=None)
     m = re.fullmatch(r"/api/agent/assessments/([A-Za-z0-9_-]{1,96})/missing-students/confirm", path)
     if m:
         require_scope(user, agent_id, "decision:resolve")
-        if payload.get("student_id") and not payload.get("student_ids"):
-            return response_workflow.set_participant_status(
-                repo,
-                user,
-                {
-                    "assessment_id": m.group(1),
-                    "student_id": payload["student_id"],
-                    "status": payload.get("status", "absent"),
-                    "reason": payload.get("reason", ""),
-                },
-            )
-        return response_workflow.confirm_missing_students(repo, user, dict(payload, assessment_id=m.group(1)))
+        body = dict(payload, assessment_id=m.group(1))
+        if "student_ids" not in body and "student_id" in body:
+            body["student_ids"] = [body["student_id"]]
+        return response_workflow.confirm_missing_students(repo, user, body)
 
     m = re.fullmatch(r"/api/agent/assessments/([A-Za-z0-9_-]{1,96})/publish", path)
     if m:

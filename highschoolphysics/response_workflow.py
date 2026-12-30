@@ -1070,7 +1070,7 @@ def available_expansion_classes(conn, user, exam):
     return [cls for cls in classes(conn, user["school_id"]) if cls["id"] in eligible]
 
 
-def expand_classes(repo, user, payload):
+def expand_classes(repo, user, payload, *, require_preview=False):
     ids = payload.get("class_ids")
     if isinstance(ids, str):
         ids = [ids]
@@ -1088,6 +1088,23 @@ def expand_classes(repo, user, payload):
         if requested - eligible:
             raise PermissionDenied("新增班级须为本校同年级、同学年的有效班级，并处于操作权限内")
         added = [cls["id"] for cls in available if cls["id"] in requested]
+        if require_preview:
+            proposal = {"assessment_id": exam["id"], "class_ids": sorted(set(ids)), "added_class_ids": added}
+            if payload.get("confirm") is not True:
+                token = identifier("expand-preview")
+                _audit(conn, user, "assessment_expansion_preview", token, proposal)
+                conn.commit()
+                return {"preview": True, "preview_token": token, **proposal}
+            token = payload.get("preview_token")
+            if not isinstance(token, str) or not token:
+                raise InvalidRequest("确认扩班前须先获取预览标识")
+            saved = conn.execute("""select detail_json from audit_events where
+                action='assessment_expansion_preview' and school_id=? and actor_id=? and resource_id=?""",
+                (user["school_id"], user["id"], token)).fetchone()
+            prior = loads(saved[0], {}) if saved else {}
+            if (prior.get("assessment_id") != exam["id"] or prior.get("class_ids") != proposal["class_ids"]
+                    or (added and prior.get("added_class_ids") != added)):
+                raise StateConflict("扩班预览已失效，请重新核对")
         if not added:
             conn.rollback()
             return {"message": "所选班级已在考试范围内", "added_class_ids": []}

@@ -215,7 +215,7 @@ def render_layout(title, user, body, active="", question_math=False):
         bank_styles='<link rel="stylesheet" href="/assets/question-bank.css?v=20261202-tag-jump-v1">' if 'data-question-bank' in body else '',
         bank_scripts='<script defer src="/assets/question-bank.js?v=20261202-tag-jump-v1"></script>' if 'data-question-bank' in body else '',
         agent_hub_styles='<link rel="stylesheet" href="/assets/agent-hub.css?v=20261228-agent-hub-v1">' if 'data-agent-hub' in body else '',
-        agent_hub_scripts='<script defer src="/assets/agent-hub.js?v=20261228-agent-hub-v1"></script>' if 'data-agent-hub' in body else '',
+        agent_hub_scripts='<script defer src="/assets/agent-hub.js?v=20261230-agent-hub-v2"></script>' if 'data-agent-hub' in body else '',
         review_styles='<link rel="stylesheet" href="/assets/exam-review.css?v=20261216">' if 'data-exam-review=' in body else '',
         review_scripts='<script defer src="/assets/exam-review.js?v=20261015-v2"></script>' if 'data-exam-review' in body else '',
         math_assets=math_assets,
@@ -3797,6 +3797,17 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                     return
                 if not agent_id:
                     self._require_same_origin()
+                video_route = agent_gateway.ASSESSMENT_VIDEOS_PATH.fullmatch(path)
+                if video_route and self.headers.get('Content-Type') == 'video/mp4':
+                    params = parse_qs(parsed.query)
+                    result = agent_gateway.post_assessment_video(
+                        PhysicsRepository(conn), user, video_route.group(1),
+                        {"operation": "stage", "snapshot_id": (params.get("snapshot_id") or [""])[0],
+                         "quality": (params.get("quality") or ["720"])[0]},
+                        agent_id=agent_id, handler=self,
+                    )
+                    self._send_json({'ok': True, 'result': result}, no_store=True)
+                    return
                 if 'application/json' not in self.headers.get('Content-Type', '').lower():
                     raise InvalidRequest('请使用 application/json')
                 if path == '/api/agent/documents/upload' or path.endswith('/cards/preprocess'):

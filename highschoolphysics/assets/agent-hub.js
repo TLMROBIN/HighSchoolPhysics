@@ -22,6 +22,10 @@
     'card:grade': '批改导卡',
     'decision:resolve': '待决裁定',
     'assessment:publish': '发布考试',
+    'assessment:expand': '扩充班级',
+    'assessment:append': '追加作答',
+    'video:manage': '暂存视频',
+    'video:publish': '开放视频',
   };
 
   const JOB_STATUS_LABELS = {

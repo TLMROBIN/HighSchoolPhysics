@@ -484,6 +484,10 @@ AGENT_SCOPES = (
     'card:grade',
     'decision:resolve',
     'assessment:publish',
+    'assessment:expand',
+    'assessment:append',
+    'video:manage',
+    'video:publish',
 )
 DEFAULT_AGENT_SCOPES = ('bank:tag',)
 FULL_WORKFLOW_SCOPES = (
