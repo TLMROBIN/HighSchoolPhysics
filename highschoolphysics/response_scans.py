@@ -12,7 +12,7 @@ from .errors import InvalidRequest, StateConflict
 from .llm import _chat_completions_endpoint, _response_json
 from .providers import ProviderSecretStore
 from .repository import PhysicsRepository, dumps, loads
-from .response_workflow import assessment, digest, identifier, timestamp, import_answers
+from .response_workflow import append_candidates, assessment, digest, identifier, timestamp, import_answers
 from .question_content import snapshot_content
 from .providers import model_provider
 from . import response_media
@@ -31,10 +31,13 @@ def api(repo, user, action, payload):
             raise InvalidRequest('扫描任务不存在')
         result=loads(job['result_json'], {})
         if job['status']=='completed':
-            result=import_answers(repo,user,result['import_payload'],trusted_scan=True)
+            result=import_answers(repo,user,result['import_payload'],trusted_scan=True,allow_append=True)
         return dict(status=job['status'], job_id=job['id'], error=job['error'], progress=job_progress(job), **result)
-    if exam['grading_status'] == 'published':
+    append = payload.get('append') is True
+    if exam['grading_status'] == 'published' and not append:
         raise StateConflict('已发布考试不能重新导入首次作答')
+    if append and exam['grading_status'] != 'published':
+        raise StateConflict('考试尚未发布，请使用答题卡扫描件导入')
     files = payload.get('files')
     key = str(payload.get('request_key') or '')
     if not key or len(key) > 100 or not isinstance(files, list) or not 1 <= len(files) <= 30:
@@ -50,7 +53,7 @@ def api(repo, user, action, payload):
         total += len(raw)
     if total > 20 * 1024 * 1024:
         raise InvalidRequest('本批扫描件总大小需小于 20MB')
-    fingerprint = digest([exam['id'], files])
+    fingerprint = digest([exam['id'], files, True] if append else [exam['id'], files])
     old = conn.execute('select * from response_scan_jobs where created_by=? and request_key=?',
                        (user['id'], key)).fetchone()
     if old:
@@ -66,8 +69,9 @@ def api(repo, user, action, payload):
         stored = response_media.scan_files(stored, lambda value: response_media.encode_scan_file(
             value, lambda raw: response_media.write_image(media_root, raw)))
     conn.execute("""insert into response_scan_jobs(id,school_id,assessment_id,created_by,request_key,
-                    payload_hash,status,files_json,created_at) values(?,?,?,?,?,?,'queued',?,?)""",
-                 (job_id, user['school_id'], exam['id'], user['id'], key, fingerprint, stored, timestamp()))
+                    payload_hash,status,files_json,result_json,created_at) values(?,?,?,?,?,?,'queued',?,?,?)""",
+                 (job_id, user['school_id'], exam['id'], user['id'], key, fingerprint,
+                  stored, dumps({'append': True}) if append else '{}', timestamp()))
     conn.commit()
     return dict(job_id=job_id, status='queued', progress=dict(phase='queued', label='等待后台识别', processed_pages=0, total_pages=None, percent=None), message='扫描任务已提交，正在等待识别')
 
@@ -107,7 +111,7 @@ def saved_payload(repo, user, payload):
     if not job or job['status'] != 'completed':
         raise StateConflict('扫描任务尚未完成')
     stored = loads(job['result_json'], {})['import_payload']
-    return {**stored, **{k: payload[k] for k in ('confirm', 'preview_token') if k in payload}}
+    return {**stored, **{k: payload[k] for k in ('confirm', 'preview_token', 'append_reviews') if k in payload}}
 
 
 def _vision(provider, secret, image, context, system):
@@ -181,12 +185,15 @@ def run_once(db_path):
         user = dict(conn.execute('select * from users where id=?', (job['created_by'],)).fetchone())
         if user['status'] != 'active':
             raise InvalidRequest('提交账号已停用')
-        assessment(repo, user, job['assessment_id'])
+        exam = assessment(repo, user, job['assessment_id'])
+        append = loads(job['result_json'], {}).get('append') is True
+        if (exam['grading_status'] == 'published') != append:
+            raise StateConflict('考试发布状态已变化，请从考试详情页重新提交扫描任务')
         provider = model_provider(conn, job['school_id'], 'answer_card_vision')
         if provider is None:
             raise InvalidRequest('当前大模型配置未授权答题卡识别，请使用外部识别结果导入')
         secret = ProviderSecretStore.for_connection(conn).decrypt(provider['secret_ciphertext'])
-        students = [dict(r) for r in conn.execute("""select u.id,u.display_name,u.student_no,c.name class_name
+        students = append_candidates(conn, exam) if append else [dict(r) for r in conn.execute("""select u.id,u.display_name,u.student_no,c.name class_name
                      from assessment_participants p join users u on u.id=p.student_id
                      join class_groups c on c.id=u.class_id where p.assessment_id=? and p.status='present'""",
                      (job['assessment_id'],))]
@@ -270,7 +277,9 @@ def run_once(db_path):
         payload = dict(assessment_id=job['assessment_id'], records=records, source_type='external',
                        source_name='答题卡 OCR 与视觉模型', source_reason='系统识别与标准答案核对；不确定项留待教师复核',
                        request_key=job['id'])
-        preview = import_answers(repo, user, payload,trusted_scan=True)
+        if append:
+            payload['append'] = True
+        preview = import_answers(repo, user, payload,trusted_scan=True,allow_append=True)
         result = {**preview, 'import_payload': payload}
         conn.execute("update response_scan_jobs set status='completed',result_json=? where id=?", (dumps(result), job['id']))
         _progress(conn, job['id'], 'completed', total, total)

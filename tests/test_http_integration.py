@@ -416,7 +416,7 @@ class HttpIntegrationTests(unittest.TestCase):
         self.assertIn('id="exam-results"', detail)
         self.assertIn('katex.min.js', detail)
         self.assertIn('app.css?v=' + ASSET_VERSION, detail)
-        self.assertIn('learning.js?v=20261216-webview83-v2', detail)
+        self.assertIn('learning.js?v=20261230-webview83-v3', detail)
         self.assertIn('data-exam-response-summary', detail)
         self.assertIn('<form class="learning-form" data-action="answers" method="post">', detail)
         self.assertIn('<button type="submit" data-preview-answers disabled>', detail)

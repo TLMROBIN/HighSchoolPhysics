@@ -681,13 +681,17 @@ def api(repo,user,action,p,base_path=""):
         if p.get('upload_id'):
             from .exam_import import staged_bundle
             p=staged_bundle(repo,actor,p['upload_id'])
-        return response_workflow.import_answers(repo,user,p)
+        return response_workflow.import_answers(repo,user,p,allow_append=True)
     if action=='missing-student':
         return response_workflow.confirm_missing_student(repo,user,p)
     if action=='unmatched-cards':
         return response_workflow.unmatched_cards(repo,user,p)
     if action=='participant-add':
         return response_workflow.add_assessment_participant(repo,user,p)
+    if action=='assessment-expand':
+        return response_workflow.expand_classes(repo,user,p)
+    if action=='response-append-rollback':
+        return response_workflow.rollback_append(repo,user,p)
     if action in ('scan-upload','scan-status'):
         from .response_scans import api as scan_api
         return scan_api(repo,user,action,p)

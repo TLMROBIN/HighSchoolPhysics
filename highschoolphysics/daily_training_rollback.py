@@ -21,6 +21,10 @@ TRACKED = frozenset({
 })
 ACTIONS = ("insert", "update", "delete")
 IMMUTABLE_HISTORY = frozenset({"response_evidence", "response_decisions"})
+APPEND_TRACKED = frozenset({
+    "assessment_participants", "student_responses", "response_evidence", "response_decisions",
+    "wrong_questions", "response_publications",
+})
 
 
 def quoted(identifier):
@@ -67,14 +71,16 @@ def _fields(ref, columns):
 
 
 @contextmanager
-def journal(conn, user, batch):
+def journal(conn, user, batch, *, response_append=False):
     """Keep row deltas in the same transactions as existing domain mutations."""
     conn.create_function("daily_pack", -1, lambda *args: encoded(args))
     conn.create_function("daily_hash", -1, lambda *args: row_hash(args))
     media_root = response_media.root_for_connection(conn)
     active = []
+    tracked = APPEND_TRACKED if response_append else TRACKED
+    resource = "response_append" if response_append else "daily_training"
     try:
-        for table in sorted(TRACKED):
+        for table in sorted(tracked):
             cols, pk = shape(conn, table)
             if not cols:
                 raise StateConflict(f"日常训练需要当前数据库结构 ({table})")
@@ -98,7 +104,7 @@ def journal(conn, user, batch):
                     begin
                         insert into audit_events(id,school_id,actor_id,action,resource_type,resource_id,detail_json)
                         values ('daily-delta-'||lower(hex(randomblob(16))),{literal(user['school_id'])},
-                            {literal(user['id'])},'daily_training_delta','daily_training',{literal(batch)},
+                            {literal(user['id'])},{literal(resource + '_delta')},{literal(resource)},{literal(batch)},
                             json_object('table',{literal(table)},'op',{literal(action)},'columns',{columns},
                                         'key',daily_pack({_fields(row, pk)}),'old',{before},'after',{after},'archive',{archive}));
                     end""")
@@ -145,9 +151,9 @@ def _guard(conn):
             conn.execute(f"drop trigger temp.{quoted(name)}")
 
 
-def _undo(conn, delta, allowed):
+def _undo(conn, delta, allowed, tracked):
     table, op = delta["table"], delta["op"]
-    if table not in TRACKED or op not in ACTIONS:
+    if table not in tracked or op not in ACTIONS:
         raise StateConflict("回滚台账不匹配")
     cols, pk = shape(conn, table)
     if cols != json.loads(delta["columns"]):
@@ -185,19 +191,34 @@ def was_rolled_back(conn, scope):
            and school_id=? and actor_id=? and resource_id=?""", scope).fetchone() is not None
 
 
-def rollback(conn, user, batch_id, token=None):
+def rollback(conn, user, batch_id, token=None, *, response_append=False):
     scope = user["school_id"], user["id"], batch_id
+    resource = "response_append" if response_append else "daily_training"
     conn.execute("begin immediate")
     try:
-        if was_rolled_back(conn, scope):
+        if conn.execute("""select 1 from audit_events where action=? and school_id=? and actor_id=? and resource_id=?""",
+                        (resource + "_rolled_back", *scope)).fetchone():
             conn.rollback()
             return dict(batch_id=batch_id, already_rolled_back=True)
+        if response_append:
+            batch = conn.execute("""select b.assessment_id,e.detail_json from response_import_batches b
+                join audit_events e on e.resource_id=b.id and e.school_id=b.school_id and e.actor_id=b.created_by
+                where b.school_id=? and b.created_by=? and b.id=? and b.status='published'
+                and e.action='response_appended'""", scope).fetchone()
+            if not batch:
+                raise StateConflict("找不到已发布的追加批次")
+            latest = conn.execute("""select id from response_publications where assessment_id=?
+                order by version desc limit 1""", (batch["assessment_id"],)).fetchone()
+            if not latest or latest["id"] != json.loads(batch["detail_json"])["publication_id"]:
+                raise StateConflict("本考试已有后续发布或更正，须从最近一次追加开始核对")
         rows = conn.execute(
-            """select id,detail_json from audit_events where action='daily_training_delta'
-               and school_id=? and actor_id=? and resource_id=? order by rowid desc""", scope).fetchall()
+            """select id,detail_json from audit_events where action=?
+               and school_id=? and actor_id=? and resource_id=? order by rowid desc""",
+            (resource + "_delta", *scope)).fetchall()
         if not rows:
             raise StateConflict("批次没有可回滚的写入")
-        expected = "daily-undo-" + digest([batch_id, [tuple(row) for row in rows]])[:32]
+        prefix = "response-append-undo-" if response_append else "daily-undo-"
+        expected = prefix + digest([batch_id, [tuple(row) for row in rows]])[:32]
         if token is not None and token != expected:
             raise StateConflict("回滚预览已变更，请重做预演")
         deltas = [json.loads(row["detail_json"]) for row in rows]
@@ -219,17 +240,19 @@ def rollback(conn, user, batch_id, token=None):
             conn.execute(f"drop trigger {quoted(name)}")
         with _guard(conn) as allowed:
             for delta in deltas:
-                _undo(conn, delta, allowed)
+                _undo(conn, delta, allowed, APPEND_TRACKED if response_append else TRACKED)
         for _, ddl in protections:
             conn.execute(ddl)
         if conn.execute("pragma foreign_key_check").fetchone():
             raise StateConflict("检测到跨批次数据库依赖")
         output = dict(batch_id=batch_id, deltas=len(deltas))
         if token:
+            if response_append:
+                conn.execute("update response_import_batches set status='rolled_back' where id=?", (batch_id,))
             conn.execute(
                 """insert into audit_events(id,school_id,actor_id,action,resource_type,resource_id,detail_json)
-                values(?,?,?,'daily_training_rolled_back','daily_training',?,?)""",
-                (identifier("daily-undo"), *scope, json.dumps(output)))
+                values(?,?,?,?,?,?,?)""",
+                (identifier("daily-undo"), *scope[:2], resource + "_rolled_back", resource, batch_id, json.dumps(output)))
             conn.commit()
             return dict(output, rolled_back=True)
         conn.rollback()

@@ -509,7 +509,7 @@ def question_part_context(c, snapshot_row, school_id):
         return ''
     label = esc(content["child_label"])
     return '<p class="question-part-context"><strong>本次作答对应：%s小问。</strong>完整题干和其他小问一并展示。</p>' % label
-def footer(): return '<link rel="stylesheet" href="assets/learning-responses.css?v=20261216"><script src="assets/learning.js?v=20261216-webview83-v2" defer></script>'
+def footer(): return '<link rel="stylesheet" href="assets/learning-responses.css?v=20261216"><script src="assets/learning.js?v=20261230-webview83-v3" defer></script>'
 def base(user,title="错题与学习记录"):
     if user['role']=='student':
         return '<section class="panel learning"><h1>历史考试与作答</h1><nav><a href="app">学生首页</a> · <a href="app?module=history">历史测试</a></nav><p>这里保留考试首次作答与导入得分，后续练习不会覆盖这些记录。</p>'
@@ -915,6 +915,40 @@ def _assessment_list(rows, create_url):
             '<a class="button-link" href="%s">新建考试</a></header>%s</section>') % (search, esc(create_url), listing)
 
 
+def _exam_expansion(repo, user, exam):
+    from .response_workflow import available_expansion_classes
+
+    current = set(loads(exam["scope_json"], {}).get("class_ids", [])) | {exam["class_id"]}
+    choices = [cls for cls in available_expansion_classes(repo.conn, user, exam) if cls["id"] not in current]
+    if not choices:
+        return ''
+    options = ''.join('<label><input type="checkbox" name="class_ids" value="%s">%s</label>' %
+                      (esc(cls["id"]), esc(cls["name"])) for cls in choices)
+    notice = '新增班级学生可查看已发布试卷和可见的讲解视频。' if exam["grading_status"] == "published" else ''
+    return '<details class="exam-review-entry"><summary>扩充班级</summary>%s</details>' % form(
+        'assessment-expand', hidden('assessment_id', exam['id']) +
+        '<p>当前范围：%s。%s</p><fieldset><legend>新增班级</legend><div class="exam-class-picker">%s</div>'
+        '</fieldset><button type="submit">加入所选班级</button>' % (esc(scope_label(exam)), notice, options))
+
+
+def _exam_append_rollback(conn, user, aid):
+    batch = conn.execute("""select b.id,b.source_name,e.detail_json from response_publications p
+        join audit_events e on e.action='response_appended' and e.school_id=?
+            and json_extract(e.detail_json,'$.publication_id')=p.id
+        join response_import_batches b on b.id=e.resource_id
+        where p.assessment_id=? and b.created_by=? and b.status='published'
+        and p.version=(select max(version) from response_publications where assessment_id=?)""",
+        (user["school_id"], aid, user["id"], aid)).fetchone()
+    if not batch:
+        return ''
+    count = loads(batch['detail_json'], {})['count']
+    return '<details class="exam-review-entry"><summary>撤销最近一次追加</summary>%s</details>' % form(
+        'response-append-rollback', hidden('assessment_id', aid) + hidden('batch_id', batch['id']) +
+        '<p>%s · %s 条作答</p><button type="submit">检查可否撤销</button>'
+        '<button type="button" class="confirm-answers" hidden>确认撤销这批作答</button>' %
+        (esc(batch['source_name']), count))
+
+
 def exams(repo,user,aid=None,base_path="",class_ids=None):
     c=repo.conn;staff=user['role'] in ('teacher','admin')
     body = ['<section class="panel learning">', navigation('exams')] if staff else [base(user)]
@@ -981,14 +1015,23 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
             present_ids = {p['student_id'] for p in participants if p['status'] == 'present'}
             pending = sum(r['student_id'] in present_ids and r['outcome'] == 'pending' for r in rs)
             links.append('<a href="#exam-pending-reviews">待确认作答（%s）</a>' % pending)
+        else:
+            links.append('<a href="#exam-append">追加作答</a>')
         links.append('<a href="#exam-results">逐题统计</a>')
         body.append('<nav class="exam-jumps" aria-label="考试操作">%s</nav>' % ''.join(links))
+        body.append(_exam_expansion(repo, user, a))
         body.append(review_entry(repo,user,aid,class_ids))
-    if staff and not published:
-        body.append('<p>考试范围：%s · 默认范围内全部学生参加考试（%s 人）。</p>' % (esc(scope_label(a)),sum(p['status']=='present' for p in participants)))
-        body.append('<h3>作答情况导入</h3><div class="response-import-entries"><section class="response-import-entry"><h4>表格文件导入</h4><p>支持 CSV / XLSX。列名：学生姓名、题号、学生答案、得分；可增加满分、班级、结果。实验题和解答题可以只填得分。仅得分记录如需判定对错，请同时填写满分；没有满分时保留得分并待复核。重名学生请填写班级或学号。</p>')
+        if published:
+            body.append('<details id="exam-append" class="exam-review-entry"><summary>追加作答</summary>'
+                        '<p>适用于补考、补交和漏录。请提交每位学生的完整答卷。已有作答请使用「结果更正」。</p>')
+        else:
+            body.append('<p>考试范围：%s · 默认范围内全部学生参加考试（%s 人）。</p>' % (esc(scope_label(a)),sum(p['status']=='present' for p in participants)))
+            body.append('<h3>作答情况导入</h3>')
+        body.append('<div class="response-import-entries"><section class="response-import-entry"><h4>表格文件导入</h4><p>支持 CSV / XLSX。列名：学生姓名、题号、学生答案、得分；可增加满分、班级、结果。实验题和解答题可以只填得分。仅得分记录如需判定对错，请同时填写满分；没有满分时保留得分并待复核。重名学生请填写班级或学号。</p>')
+        import_fields = hidden('assessment_id', aid) + (hidden('append', 'true') if published else '')
+        confirm_label = '确认追加并发布' if published else '确认保存'
         numbering='<label>题号对应方式<select name="numbering"><option value="position">作答序号（下方小问序号）</option><option value="paper">原卷题号与小问标签</option></select></label>'
-        body.append(form('answers',hidden('assessment_id',aid)+hidden('source_type','answers')+hidden('source_name','教师表格导入')+numbering+'<label>选择表格文件<input type="file" class="answers-file" accept=".csv,.xlsx"></label><button type="button" data-response-template>下载 CSV 模板</button><label>表格内容<textarea name="csv" rows="6" placeholder="学生姓名,题号,学生答案,得分,满分,班级&#10;张三,1,A,,,"></textarea></label><button type="submit" data-preview-answers disabled>预览表格</button><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>确认保存</button>'))
+        body.append(form('answers',import_fields+hidden('source_type','answers')+hidden('source_name','教师表格导入')+numbering+'<label>选择表格文件<input type="file" class="answers-file" accept=".csv,.xlsx"></label><button type="button" data-response-template>下载 CSV 模板</button><label>表格内容<textarea name="csv" rows="6" placeholder="学生姓名,题号,学生答案,得分,满分,班级&#10;张三,1,A,,,"></textarea></label><button type="submit" data-preview-answers disabled>预览表格</button><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>%s</button>' % confirm_label))
         from .providers import model_provider
         scan_enabled = model_provider(c,user['school_id'],'answer_card_vision') is not None
         body.append('</section><section class="response-import-entry"><h4>答题卡扫描件导入</h4>')
@@ -997,8 +1040,12 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         else:
             body.append('<p class="teacher-empty-note">当前配置未授权视觉模型识别答题卡。请通过表格导入外部识别结果。</p>')
         upload_controls = '<div%s><label>选择答题卡扫描件<input type="file" class="response-scan-files" accept=".pdf,.png,.jpg,.jpeg" multiple required></label><button>识别与自动批改</button></div>' % ('' if scan_enabled else ' hidden')
-        body.append(form('scan-upload',hidden('assessment_id',aid)+upload_controls+'<div class="scan-progress" hidden><label class="scan-progress-label">等待后台识别</label><progress max="100" aria-label="答题卡识别进度"></progress><p class="scan-progress-count" aria-live="polite"></p></div><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>确认保存识别结果</button>'))
+        body.append(form('scan-upload',import_fields+upload_controls+'<div class="scan-progress" hidden><label class="scan-progress-label">等待后台识别</label><progress max="100" aria-label="答题卡识别进度"></progress><p class="scan-progress-count" aria-live="polite"></p></div><div class="response-preview"></div><button type="button" class="confirm-answers" hidden>%s</button>' % confirm_label))
         body.append('</section></div>')
+        if published:
+            body.append('</details>')
+            body.append(_exam_append_rollback(c, user, aid))
+    if staff and not published:
         body.append(_unmatched_answer_cards(c, aid))
         body.append(_student_answer_cards(c, aid))
         expected=len(present_ids)*len(qs)

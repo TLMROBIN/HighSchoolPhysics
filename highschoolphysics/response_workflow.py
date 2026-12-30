@@ -216,10 +216,42 @@ def snapshot_answer_version(snapshot, content):
     return digest([snapshot["id"], snapshot["grading_rule_json"], snapshot["options_json"], content])
 
 
-def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False, *, a=None, snapshot_inputs=None):
+def append_candidates(conn, exam):
+    class_ids = set(loads(exam.get("scope_json"), {}).get("class_ids", [])) | {exam["class_id"]}
+    return [dict(row) for row in conn.execute("""select u.id,u.display_name,u.class_id,u.username,u.student_no,
+        c.name class_name,p.status participant_status
+        from users u left join class_groups c on c.id=u.class_id
+        left join assessment_participants p on p.student_id=u.id and p.assessment_id=?
+        where u.school_id=? and u.role='student' and u.status='active'
+        and (p.student_id is not null or (c.school_id=u.school_id and c.status='active'))
+        order by u.id""", (exam["id"], exam["school_id"]))
+        if row["participant_status"] is not None or row["class_id"] in class_ids]
+
+
+def _validate_append(conn, exam, records, candidates, snapshots):
+    roster = {row["id"]: row for row in candidates}
+    existing = {row[0] for row in conn.execute(
+        "select distinct student_id from student_responses where assessment_id=?", (exam["id"],))}
+    counts = defaultdict(int)
+    for row in records:
+        counts[row["student_id"]] += 1
+    for sid, count in counts.items():
+        name, prior = roster[sid]["display_name"], roster[sid]["participant_status"]
+        if sid in existing:
+            raise StateConflict(f"{name}已有首次作答。请移除该生全部记录，已有结果通过「结果更正」处理。")
+        if prior not in (None, "present", "absent", "not_submitted"):
+            raise StateConflict(f"{name}的参试状态不允许追加，请先核对考试名单。")
+        if count != len(snapshots):
+            raise StateConflict(f"{name}缺少{len(snapshots) - count}条作答，须补齐全部小问后追加。")
+    return [{"student_id": sid, "student_name": roster[sid]["display_name"],
+             "previous_status": roster[sid]["participant_status"]} for sid in counts]
+
+
+def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False, *, a=None, snapshot_inputs=None,
+             append_roster=None):
     if a is None:
         a = assessment(repo, user, p["assessment_id"])
-    if a["grading_status"] == "published":
+    if a["grading_status"] == "published" and append_roster is None:
         raise StateConflict("已发布的首次作答不可覆盖；请使用结果更正")
     source_type = p.get("source_type", "answers")
     if source_type not in ("answers", "external"):
@@ -256,7 +288,7 @@ def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False, *, a=
     if not raw_rows or len(raw_rows)>30000:
         raise InvalidRequest("请提供 1—30000 条作答记录")
     conn=repo.conn
-    students=[dict(r) for r in conn.execute("""select u.* from users u join assessment_participants p
+    students=append_roster if append_roster is not None else [dict(r) for r in conn.execute("""select u.* from users u join assessment_participants p
                     on p.student_id=u.id where p.assessment_id=? and p.status='present' and u.school_id=?""",
                     (a["id"],user["school_id"]))]
     snapshots, contents = snapshot_inputs if snapshot_inputs is not None else assessment_snapshot_inputs(conn, a["id"])
@@ -411,7 +443,8 @@ def _prepare(repo, user, p, trusted_scan=False, grade_choice_points=False, *, a=
     return a,source_type,source_name,source_reason,prepared
 
 
-def import_answers(repo,user,p,trusted_scan=False, *, grade_choice_points=False, expected_context=None):
+def import_answers(repo,user,p,trusted_scan=False, *, grade_choice_points=False, expected_context=None,
+                   allow_append=False):
     conn=repo.conn
     if p.get('scan_job_id'):
         from .response_scans import saved_payload
@@ -424,6 +457,12 @@ def import_answers(repo,user,p,trusted_scan=False, *, grade_choice_points=False,
         if not key or len(key)>100:
             raise InvalidRequest("缺少稳定的导入标识，请刷新后重试")
         identity = {k:p.get(k) for k in ("assessment_id","csv","records","source_type","source_name","source_reason","numbering","scan_job_id")}
+        append = p.get("append") is True
+        if append:
+            if not allow_append:
+                raise PermissionDenied("请从考试详情页确认并发布追加作答")
+            identity["append"] = True
+        review_rows = p.get("append_reviews", [])
         if grade_choice_points:
             identity["grade_choice_points"] = True
         payload_hash=digest(identity)
@@ -433,22 +472,36 @@ def import_answers(repo,user,p,trusted_scan=False, *, grade_choice_points=False,
         if old:
             if old["payload_hash"]!=payload_hash:
                 raise StateConflict("同一导入标识内容不同；请重新预览")
+            if old["status"] == "rolled_back":
+                raise StateConflict("该追加批次已撤销，请重新上传并预览")
             if old["status"] in ("saved","published"):
+                if append and p.get("confirm") is True and old["context_hash"] != digest(review_rows):
+                    raise StateConflict("该批次已追加，重复确认的复核内容不同")
                 conn.rollback()
                 return dict(message="该批次已保存，未重复写入",batch_id=old["id"],already_saved=True)
+        if append and a["grading_status"] != "published":
+            raise StateConflict("考试尚未发布，请使用作答情况导入")
         snapshot_inputs = assessment_snapshot_inputs(conn, a["id"])
         ch = context_hash(conn, a["id"], include_roster_state=grade_choice_points, snapshot_inputs=snapshot_inputs)
         if expected_context is not None and ch != expected_context:
             raise StateConflict("预览后的考试快照、名单或作答已变更")
+        roster = append_candidates(conn, a) if append else None
+        if append:
+            ch = digest([ch, a["scope_json"], [(u["id"], u["display_name"], u["class_id"],
+                u["class_name"], u["username"], u["student_no"], u["participant_status"]) for u in roster]])
         a,source_type,source_name,source_reason,records=_prepare(
             repo,user,p,trusted_scan=trusted_scan,grade_choice_points=grade_choice_points,
-            a=a,snapshot_inputs=snapshot_inputs)
+            a=a,snapshot_inputs=snapshot_inputs,append_roster=roster)
+        students = _validate_append(conn, a, records, roster, snapshot_inputs[0]) if append else []
         if p.get("confirm") is True:
             if not old or p.get("preview_token")!=old["id"] or old["context_hash"]!=ch:
                 raise StateConflict("预览已失效或尚未预览；请重新核对后保存")
             stored=loads(old["records_json"],[])
             if stored!=records:
                 raise StateConflict("判定依据发生变化，请重新预览")
+            if append:
+                _commit_append(repo, user, a, old["id"], records, students, snapshot_inputs, source_reason, review_rows)
+                return dict(message="已发布追加作答，考试结果和错题已更新",batch_id=old["id"])
             for record in records:
                 _save_record(conn,user,a,old["id"],record,source_reason)
             conn.execute("update response_import_batches set status='saved' where id=?",(old["id"],))
@@ -464,8 +517,11 @@ def import_answers(repo,user,p,trusted_scan=False, *, grade_choice_points=False,
                           values(?,?,?,?,?,?,?,?,?,?,'preview',?,?)""",
                           (batch_id,user["school_id"],a["id"],user["id"],key,payload_hash,ch,source_type,source_name,source_reason,dumps(records),timestamp()))
         conn.commit()
-        return dict(message="预览 %s 条，%s 条需复核。请核对下方逐项差异。" % (len(records),sum(r["outcome"]=="pending" for r in records)),
-                    preview=True,preview_token=batch_id,records=records)
+        result = dict(message="预览 %s 条，%s 条需复核。请核对下方逐项差异。" % (len(records),sum(r["outcome"]=="pending" for r in records)),
+                      preview=True,preview_token=batch_id,records=records)
+        if append:
+            result.update(append=True, students=students)
+        return result
     except Exception:
         conn.rollback()
         raise
@@ -476,16 +532,19 @@ def _audit(conn,user,action,resource,detail):
                  (identifier("audit"),user["school_id"],user["id"],action,"response",resource,dumps(detail)))
 
 
-def _save_record(conn,user,a,batch_id,r,reason):
+def _save_record(conn,user,a,batch_id,r,reason, *, append=False, review=None):
     old=conn.execute("select * from student_responses where assessment_id=? and student_id=? and snapshot_id=?",
                      (a["id"],r["student_id"],r["snapshot_id"])).fetchone()
     rid=old["id"] if old else identifier("response")
+    if append and old:
+        raise StateConflict("已有首次作答，请使用结果更正")
     if not old:
         conn.execute("""insert into student_responses(id,school_id,assessment_id,student_id,question_id,snapshot_id,
                        raw_answer,final_answer,initial_answer,outcome,review_status,grading_status)
                        values(?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (rid,user["school_id"],a["id"],r["student_id"],r["question_id"],r["snapshot_id"],r["raw_answer"],
-                        r["raw_answer"],r["raw_answer"],r["outcome"],"pending" if r["outcome"]=="pending" else "reviewed","reviewed"))
+                        r["raw_answer"],review["answer"] if review else r["raw_answer"],r["outcome"],
+                        "pending" if r["outcome"]=="pending" else "reviewed","reviewed"))
     else:
         conn.execute("update student_responses set final_answer=?,initial_answer=?,outcome=?,review_status=? where id=?",
                      (r["raw_answer"],r["raw_answer"],r["outcome"],"pending" if r["outcome"]=="pending" else "reviewed",rid))
@@ -498,9 +557,13 @@ def _save_record(conn,user,a,batch_id,r,reason):
     did=_decision(conn,user,rid,eid,r["outcome"],r["raw_answer"],r["proposed_outcome"],r["supplied_outcome"],
                   r["method"],r["reason_code"],reason+('；'+r['decision_reason'] if r['decision_reason'] else ''),r["answer_version"],old["effective_decision_id"] if old else None)
     conn.execute("update response_review_items set status='superseded' where response_id=? and status='open'",(rid,))
-    if r["outcome"]=="pending":
+    if review:
+        _decision(conn, user, rid, eid, review["outcome"], review["answer"], review["proposed_outcome"], None,
+                  "teacher_review", "teacher_review", review["reason"], r["answer_version"], did)
+    elif r["outcome"]=="pending":
         conn.execute("insert into response_review_items(id,response_id,decision_id,category,status) values(?,?,?,?,'open')",
                      (identifier("review"),rid,did,r["category"]))
+    return rid
 
 
 def _decision(conn,user,rid,eid,outcome,answer,proposed,supplied,method,code,reason,answer_version,previous=None,key=None):
@@ -902,8 +965,10 @@ def history(repo,user,p):
 def _publication(conn,user,aid,kind):
     version=conn.execute("select coalesce(max(version),0)+1 from response_publications where assessment_id=?",(aid,)).fetchone()[0]
     records=[dict(r) for r in conn.execute("select r.id,r.effective_decision_id from student_responses r join assessment_participants p on p.assessment_id=r.assessment_id and p.student_id=r.student_id where r.assessment_id=? and p.status='present' order by r.id",(aid,))]
+    publication_id = identifier("publication")
     conn.execute("insert into response_publications(id,assessment_id,version,kind,decisions_json,created_by,created_at) values(?,?,?,?,?,?,?)",
-                 (identifier("publication"),aid,version,kind,dumps(records),user["id"],timestamp()))
+                 (publication_id,aid,version,kind,dumps(records),user["id"],timestamp()))
+    return publication_id
 
 
 def _sync_wrong(conn,r):
@@ -916,6 +981,134 @@ def _sync_wrong(conn,r):
         conn.execute("""insert into wrong_questions(id,school_id,assessment_id,student_id,question_id,response_id,
                        wrong_answer,correct_answer_json,score,max_score,is_active) values(?,?,?,?,?,?,?,?,null,null,1)""",
                        (identifier("wrong"),r["school_id"],r["assessment_id"],r["student_id"],r["question_id"],r["id"],r["initial_answer"],s[0]))
+
+
+def _append_reviews(records, snapshot_inputs, review_rows):
+    pending = {(r["student_id"], r["snapshot_id"]): r for r in records if r["outcome"] == "pending"}
+    if not isinstance(review_rows, list) or len(review_rows) != len(pending):
+        raise StateConflict("请逐项核对全部待确认作答后追加")
+    snapshots, contents = snapshot_inputs
+    by_id = {s["id"]: s for s in snapshots}
+    reviews = {}
+    for row in review_rows:
+        if not isinstance(row, dict) or any(not isinstance(row.get(k), str) for k in
+                ("student_id", "snapshot_id", "answer", "outcome", "reason")):
+            raise InvalidRequest("待确认作答的复核内容无效")
+        key = row["student_id"], row["snapshot_id"]
+        record = pending.get(key)
+        if not record or key in reviews:
+            raise InvalidRequest("仅可复核本批待确认的作答，每条只确认一次")
+        answer, outcome, reason = row["answer"], row["outcome"], row["reason"].strip()
+        if (outcome not in ("correct", "wrong", "blank") or not reason or len(reason) > 2000
+                or (outcome == "blank" and (answer.strip() or record["score_only"]))
+                or (outcome != "blank" and (not answer.strip() and not record["score_only"]))):
+            raise InvalidRequest("请填写复核依据，并核对答案与所选结果是否一致")
+        snapshot = by_id[key[1]]
+        content = contents.get(key[1])
+        decision = decide(loads(snapshot["grading_rule_json"], {}), answer, loads(snapshot["options_json"], {}),
+                          verified=content is None or content["answer_state"] == "verified")
+        reviews[key] = dict(answer=answer, outcome=outcome, reason=reason, proposed_outcome=decision["outcome"])
+    return reviews
+
+
+def _commit_append(repo, user, exam, batch_id, records, students, snapshot_inputs, reason, review_rows):
+    from .daily_training_rollback import journal
+
+    conn = repo.conn
+    reviews = _append_reviews(records, snapshot_inputs, review_rows)
+    with journal(conn, user, batch_id, response_append=True):
+        for student in students:
+            sid, prior = student["student_id"], student["previous_status"]
+            if prior != "present":
+                conn.execute("""insert into assessment_participants(assessment_id,student_id,status)
+                    values(?,?,'present') on conflict(assessment_id,student_id) do update set status='present'""",
+                             (exam["id"], sid))
+                _audit(conn, user, "response_append_participation", batch_id,
+                       {"student_id": sid, "previous_status": prior, "status": "present"})
+        for record in records:
+            review = reviews.get((record["student_id"], record["snapshot_id"]))
+            rid = _save_record(conn, user, exam, batch_id, record, reason, append=True, review=review)
+            _sync_wrong(conn, conn.execute("select * from student_responses where id=?", (rid,)).fetchone())
+        publication = _publication(conn, user, exam["id"], "append")
+        conn.execute("update response_import_batches set status='published',context_hash=? where id=?",
+                     (digest(review_rows), batch_id))
+        _audit(conn, user, "response_appended", batch_id,
+               {"assessment_id": exam["id"], "publication_id": publication,
+                "count": len(records), "student_count": len(students)})
+        conn.commit()
+
+
+def rollback_append(repo, user, payload):
+    from .daily_training_rollback import rollback
+
+    a = assessment(repo, user, payload["assessment_id"])
+    batch = repo.conn.execute("""select id from response_import_batches
+        where id=? and assessment_id=? and school_id=? and created_by=?""",
+        (payload.get("batch_id"), a["id"], user["school_id"], user["id"])).fetchone()
+    if not batch:
+        raise InvalidRequest("追加批次不存在或不属于当前操作人")
+    result = rollback(repo.conn, user, batch["id"], token=payload.get("rollback_token"), response_append=True)
+    if result.get("rollback_token"):
+        return dict(result, preview=True, preview_token=result["rollback_token"],
+                    message="确认撤销这批追加作答？本次追加的结果及错题将撤回。")
+    return dict(result, message="追加批次已撤销")
+
+
+def available_expansion_classes(conn, user, exam):
+    from .exam_workflow import classes
+
+    anchor = conn.execute("select grade,school_year from class_groups where id=? and school_id=?",
+                          (exam["class_id"], user["school_id"])).fetchone()
+    if not anchor or not anchor["grade"] or anchor["grade"] == "未分班":
+        return []
+    eligible = {row[0] for row in conn.execute("""select id from class_groups where school_id=? and
+        grade=? and school_year=? and status='active' and trim(name)<>'' and name<>'未分班'""",
+        (user["school_id"], anchor["grade"], anchor["school_year"]))}
+    if user["role"] != "admin" and exam["created_by"] != user["id"]:
+        eligible &= {row[0] for row in conn.execute("""select class_id from teacher_classes
+            where teacher_id=? and subject='physics'""", (user["id"],))}
+    return [cls for cls in classes(conn, user["school_id"]) if cls["id"] in eligible]
+
+
+def expand_classes(repo, user, payload):
+    ids = payload.get("class_ids")
+    if isinstance(ids, str):
+        ids = [ids]
+    if not isinstance(ids, list) or not ids or any(not isinstance(cid, str) or not cid for cid in ids):
+        raise InvalidRequest("请选择要新增的班级")
+    conn = repo.conn
+    conn.execute("begin immediate")
+    try:
+        exam = assessment(repo, user, payload["assessment_id"])
+        scope = loads(exam["scope_json"], {})
+        existing = list(dict.fromkeys([exam["class_id"], *scope.get("class_ids", [])]))
+        available = available_expansion_classes(conn, user, exam)
+        eligible = {cls["id"] for cls in available}
+        requested = set(ids) - set(existing)
+        if requested - eligible:
+            raise PermissionDenied("新增班级须为本校同年级、同学年的有效班级，并处于操作权限内")
+        added = [cls["id"] for cls in available if cls["id"] in requested]
+        if not added:
+            conn.rollback()
+            return {"message": "所选班级已在考试范围内", "added_class_ids": []}
+        class_ids = existing + added
+        names = {row["id"]: row["name"] for row in conn.execute(
+            "select id,name from class_groups where school_id=?", (user["school_id"],))}
+        scope.update(class_ids=class_ids, class_names=[names[cid] for cid in class_ids if cid in names],
+                     whole_grade=bool(scope.get("whole_grade")) and eligible <= set(class_ids))
+        conn.execute("update assessment_sessions set scope_json=? where id=?", (dumps(scope), exam["id"]))
+        count = 0
+        for cid in added:
+            count += conn.execute("""insert into assessment_participants(assessment_id,student_id,status)
+                select ?,id,'present' from users where school_id=? and class_id=? and role='student' and status='active'
+                on conflict(assessment_id,student_id) do nothing""", (exam["id"], user["school_id"], cid)).rowcount
+        _audit(conn, user, "assessment_classes_expanded", exam["id"],
+               {"previous_class_ids": existing, "added_class_ids": added, "student_count": count})
+        conn.commit()
+        return {"message": f"已新增{len(added)}个班级、{count}名学生", "added_class_ids": added}
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def confirm_missing_student(repo, user, p):
@@ -962,8 +1155,10 @@ def publish(repo,user,p):
             raise StateConflict("测评已发布")
         participants=conn.execute("select student_id from assessment_participants where assessment_id=? and status='present'",(a["id"],)).fetchall()
         snapshots=conn.execute("select id from question_version_snapshots where assessment_id=?",(a["id"],)).fetchall()
-        if not participants or not snapshots:
-            raise InvalidRequest("没有纳入学生或题目")
+        if not snapshots:
+            raise InvalidRequest("没有纳入题目")
+        if not participants:
+            raise StateConflict("没有可发布的真实作答")
         missing_count = conn.execute("""select count(*) from assessment_participants p
             cross join question_version_snapshots s left join student_responses r
             on r.assessment_id=p.assessment_id and r.student_id=p.student_id and r.snapshot_id=s.id
