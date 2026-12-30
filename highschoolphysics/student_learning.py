@@ -30,6 +30,8 @@ DEFAULT_BANK_PAGE_SIZE = 10
 
 
 def migrate(c):
+    from . import exam_video
+    exam_video.migrate(c)
     c.execute('''create table if not exists student_learning_preferences(
         student_id text primary key references users(id),types_json text not null default '[]',
         levels_json text not null default '[]',wrong_filters_json text not null default '{}',
@@ -1248,7 +1250,14 @@ def history(repo,user):
     out=['<h3>历史考试</h3><ul class="student-exam-list">']
     rows=c.execute('''select a.id,a.title,a.created_at from assessment_sessions a join assessment_participants p on p.assessment_id=a.id
         where p.student_id=? and p.status='present' and a.grading_status='published' and a.school_id=? order by a.created_at desc,a.id''',(uid,user['school_id'])).fetchall()
-    for r in rows:out.append('<li><a href="exams?id=%s">%s</a><time>%s</time></li>'%(quote(r['id']),esc(r['title']),esc(r['created_at'][:10])))
+    from . import exam_video
+    from .question_seal import StudentSeal
+    seal = StudentSeal(c, user['school_id'])
+    for r in rows:
+        video = (' <a href="videos?exam=%s">▶ 整卷讲解</a>' % quote(r['id'])
+                 if exam_video.links(repo, user, r['id'], seal=seal) else '')
+        out.append('<li><a href="exams?id=%s">%s</a>%s<time>%s</time></li>' %
+                   (quote(r['id']),esc(r['title']),video,esc(r['created_at'][:10])))
     if not rows:out.append('<li>暂无已发布的考试记录。</li>')
     out.append('</ul><h3>最近练习结果</h3><p>考试首次作答与后续练习分别保存；自评结果会明确标注。</p><ul class="student-history-list">')
     attempts=[dict(r) for r in c.execute('''select a.id,a.submitted_at,a.answer,a.outcome,a.self_reported,s.stem,s.question_id,
@@ -1323,6 +1332,7 @@ def bank_page_data(repo, user, params, base_path=''):
 
     c = repo.conn
     school_id = user['school_id']
+    video_cache = {}
     batch = value('batch')
     paper = value('paper')
     scoped_ids = None
@@ -1470,6 +1480,17 @@ def bank_page_data(repo, user, params, base_path=''):
             content = render_question(doc, compact_layout=True, report_buttons={'': report})
             labels = {}
         parts = ['<article class="student-bank-question">', content]
+        from . import exam_video
+        link = c.execute('select series,number from bank_video_link where question_id=?', (qid,)).fetchone()
+        if link:
+            try:
+                series = link['series']
+                if series not in video_cache:
+                    video_cache[series] = exam_video.library_groups(c, user, series, seal=seal)[1]
+                if str(link['number']) in video_cache[series]:
+                    parts.append(exam_video.badge(series, str(link['number'])))
+            except PermissionDenied:
+                pass
         active_tags = {k: value(k) for k in KINDS if value(k)}
         for r in g['rows']:
             mid = r['id']
@@ -1534,7 +1555,7 @@ def bank(repo,user,params,base_path):
                 '<a href="app?module=bank">查看全部题目</a></div>' % esc(' · '.join(labels))
             )
     out = [
-        '<div class="student-bank-toolbar"><p data-bank-summary role="status" aria-live="polite">%s</p>%s</div>' % (esc(summary), active_banner),
+        '<div class="student-bank-toolbar"><a href="videos">▶ 视频讲解</a><p data-bank-summary role="status" aria-live="polite">%s</p>%s</div>' % (esc(summary), active_banner),
         '<div class="student-bank-list" data-student-bank-list data-page="%s" data-page-size="%s" data-total-groups="%s" data-total-units="%s" data-total-pages="%s" data-loaded-end="%s">' % (
             page, data['page_size'], data['total_groups'], data['total_units'], total_pages, page
         ),
@@ -1853,6 +1874,12 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
         if cause_states is None:
             cause_states = states_for_groups(c, user, available)
         extra = _wrong_query_url(params, page, page_size, view).split('module=wrong', 1)[1]
+        from . import exam_video
+        from .question_seal import StudentSeal
+        video_seal = StudentSeal(repo.conn, user['school_id'])
+        video_links = {}
+        for aid in {g['anchor'].get('assessment_id') for g in available} - {None, ''}:
+            video_links.update(exam_video.links(repo, user, aid, seal=video_seal))
         for idx, g in enumerate(visible, start):
             w = g['anchor']
             title = ('第 %s 题' % g['number']) if g['number'] else ('错题 %s' % idx)
@@ -1876,6 +1903,7 @@ def wrong_book_page_data(repo, user, params, base_path='', *, all_wrongs=None, d
                     actions_html += form('wrong-mastered', wrong_id + '<button class="secondary wrong-action-mastered" title="本题我已掌握，不需要再复习">标为已掌握</button>')
                 actions_html += form('wrong-delete', wrong_id + '<button class="wrong-action-delete" title="本题对我没有帮助，我要删除">删除</button>')
             actions_html += original_link('wrong', w['id'], 'wrong', extra=extra)
+            actions_html += video_links.get((w.get('snapshot') or {}).get('id'), '')
             if not g['is_deleted']:
                 actions_html += ''.join(integration_buttons('wrong',m['question_id'],m['id'],m['part_label']) for m in g['members'])
             parts.append(

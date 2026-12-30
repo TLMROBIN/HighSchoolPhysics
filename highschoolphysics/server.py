@@ -3355,6 +3355,9 @@ class PhysicsHandler(BaseHTTPRequestHandler):
                 self._send_json({'ok':True,'result':result})
                 return
             user = self._current_user(conn)
+            if path == "/videos":
+                from . import exam_video
+                return exam_video.handle(self, conn, user, parse_qs(parsed.query))
             if path == "/app" and integration.launch(self,conn,user,parsed):
                 return
             if path in ("/change-password", "/sso/change-password"):
@@ -3774,6 +3777,10 @@ class PhysicsHandler(BaseHTTPRequestHandler):
     def _do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        if path == "/videos":
+            from . import exam_video
+            with closing(connect(self.db_path)) as conn:
+                return exam_video.handle(self, conn, self._current_user(conn), parse_qs(parsed.query), post=True)
         if path == "/login":
             self._handle_login()
             return

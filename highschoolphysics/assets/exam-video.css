@@ -1,0 +1,11 @@
+*{box-sizing:border-box}body{margin:0;background:#f3f6f7;color:#142e38;font:16px/1.5 system-ui,sans-serif}
+header{height:52px;padding:13px 2vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:white}
+a{color:#006e68;margin-right:24px}main{display:grid;grid-template-columns:minmax(0,1fr) clamp(285px,30vw,420px);height:calc(100vh - 52px)}
+section{background:#10232b;display:flex;flex-direction:column;justify-content:center;min-height:0}
+video{width:100%;height:calc(100% - 60px);background:#09191f;object-fit:contain}
+aside{overflow:auto;padding:16px}button{font:inherit;background:white;color:#124351;border:1px solid #ccdadd;border-radius:9px;min-height:44px;min-width:44px;margin:3px;cursor:pointer}
+button[aria-pressed=true]{background:#006b64;color:white;border-color:#028d84}
+#speed{text-align:center;padding:4px}#speed button{font-size:15px;min-width:52px}
+#chapters button{width:98%;text-align:left;padding:9px}h3{margin:14px 4px 8px}p{overflow-wrap:anywhere}
+input{max-width:100%}nav{padding-bottom:10px;border-bottom:1px solid #cfddde}
+@media(max-width:740px){main{display:block;height:auto}section{position:sticky;top:0}video{height:min(56vw,50vh)}#speed button{min-width:40px}}

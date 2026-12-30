@@ -919,6 +919,7 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
     c=repo.conn;staff=user['role'] in ('teacher','admin')
     body = ['<section class="panel learning">', navigation('exams')] if staff else [base(user)]
     if not aid:
+        body.append('<p><a href="videos">▶ 视频讲解</a></p>')
         if staff:
             body.append(_assessment_list(repo.assessment_overview(user['id']), '/teacher?module=exams#new-exam'))
         else:
@@ -935,6 +936,10 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         body.append('<h1>%s</h1>' % esc(a['title']))
     else:
         body.append('<h2>%s</h2>' % esc(a['title']))
+    from . import exam_video
+    videos = {} if staff else exam_video.links(repo, user, aid)
+    if (staff or videos) and not ('高考' in a['title'] and '真题' in a['title']):
+        body.append('<p><a href="videos?exam=%s">▶ %s</a></p>' % (esc(aid), '管理视频讲解' if staff else '整卷视频讲解'))
     qs=c.execute('''select s.*,q.original_question_number,
                            binding.revision_id as content_revision_id,
                            binding.child_key as content_child_key,
@@ -1047,6 +1052,8 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
                 content=snapshot_content(c,q['id'],user['school_id'])
                 child=content.get('child_label','') if content else ''
                 label='第%s题%s' % (number,(' · '+child) if child else '')
+                if q['id'] in videos:
+                    label += ' ▶'
                 r=response_by_snapshot.get(q['id'])
                 state=r['outcome'] if r else 'missing'
                 if not r:
@@ -1082,7 +1089,7 @@ def exams(repo,user,aid=None,base_path="",class_ids=None):
         first_content=snapshot_content(c,first['id'],user['school_id'])
         document=first_content['document'] if first_content else {}
         question_number=(document or {}).get('number') or first['original_question_number'] or first['position']
-        group_preview=question_fragment(c,first,user,base_path,whole_group=True,difficulty_stats=difficulty_stats,report_source='assessment')
+        group_preview=videos.get(first['id'], '') + question_fragment(c,first,user,base_path,whole_group=True,difficulty_stats=difficulty_stats,report_source='assessment')
         body.append('<article class="assessment-question-group"%s><details class="assessment-question-details"%s><summary><h3>测评题目 %02d · 原卷题号 第%s题 · %s个小问</h3><span>%s</span></summary>%s'%(
             '' if staff else ' id="student-exam-group-%s" hidden' % first['position'],
             " open" if staff and group_index == 0 else "", group_index + 1, esc(question_number), len(question_group),
