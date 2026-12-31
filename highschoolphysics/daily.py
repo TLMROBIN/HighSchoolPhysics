@@ -17,6 +17,7 @@ from .errors import InvalidRequest, StateConflict
 from .exam_views import esc
 from .repository import loads, dumps
 from . import learning
+from .practice_streak import count_streak
 
 DEFAULT_SIZE = learning.DEFAULT_CHOICE_LIMIT
 MAJOR_KINDS = frozenset({'experiment', 'structured', 'solution', 'short_answer'})
@@ -417,13 +418,7 @@ def done_today(c, uid, g):
 
 
 def streak(c, uid):
-    dates = _activity_dates(c, uid)
-    day = today() if today() in dates else today() - timedelta(days=1)
-    count = 0
-    while day in dates:
-        count += 1
-        day -= timedelta(days=1)
-    return count
+    return count_streak(_activity_dates(c, uid), today())
 
 
 def _eligible_member(g):
@@ -676,7 +671,7 @@ def render(repo, user, all_groups, due, params):
         )
     out.append('</header>')
     if has_any:
-        out.append('<ul class="daily-stats"><li><strong>%s</strong><span>连续练习天数</span></li><li><strong>%s</strong><span>已掌握错题</span></li>'
+        out.append('<ul class="daily-stats"><li><strong>%s</strong><span>连续练习天数<br><small>周末及假期不中断</small></span></li><li><strong>%s</strong><span>已掌握错题</span></li>'
                    '<li><strong>%s</strong><span>复测进行中</span></li><li><strong>%s</strong><span>待首次订正</span></li></ul>' % (days, mastered_total, reviewing, fresh))
     if value('completed'):
         out.append('<p class="daily-status" role="status">本轮练习已提交。</p>')

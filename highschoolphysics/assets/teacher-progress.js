@@ -332,7 +332,7 @@
   const alerts=[];
   if(st.alert_deleted)alerts.push(`<span class="review-alert-pill">删除偏多 ${st.deleted} 题</span>`);
   if(st.alert_manual_heavy)alerts.push(`<span class="review-alert-pill is-warn">手动标掌握 ${st.manual_mastered} 题</span>`);
-  const streakHtml=st.streak?`<span class="review-streak-pill">连续达标 ${st.streak} 天</span>`:'';
+  const streakHtml=st.streak?`<span class="review-streak-pill" title="周末及假期不中断">连续练习 ${st.streak} 天</span>`:'';
   const weakHtml=(st.weak_topics||[]).length
    ?st.weak_topics.map(t=>`<span class="review-topic-chip">${esc(t.tag)} · 综合 ${Math.round((t.current_rate||0)*100)}%</span>`).join('')
    :'<span class="review-meta">暂未检出明显薄弱知识点</span>';

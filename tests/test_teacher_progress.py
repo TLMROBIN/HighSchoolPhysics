@@ -2,10 +2,11 @@ import json
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
-from highschoolphysics import learning, student_learning, teacher_progress
+from highschoolphysics import daily, learning, student_learning, teacher_progress
 from highschoolphysics.db import connect, initialize_database, seed_demo_data
 from highschoolphysics.repository import PhysicsRepository
 from tests.http_support import LivePhysicsServer, seed_other_class
@@ -28,6 +29,25 @@ class TeacherProgressTests(unittest.TestCase):
 
     def tearDown(self):
         self.c.close()
+
+    def test_teacher_streak_uses_the_same_calendar_as_student_streak(self):
+        teacher = dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone())
+        student = dict(self.c.execute("select * from users where id='stu-1001'").fetchone())
+        wrong = student_learning.wrongs(self.repo, student)[0]
+        self.c.execute(
+            """insert into redo_attempts(id,school_id,wrong_question_id,student_id,outcome,purpose,submitted_at)
+               values(?,?,?,?,?,?,?)""",
+            ('holiday', student['school_id'], wrong['id'], student['id'], 'correct', 'verify', '2026-12-31T12:00:00+08:00'),
+        )
+        self.c.commit()
+
+        with patch.object(daily, 'today', return_value=date(2027, 1, 5)), \
+                patch.dict('os.environ', {'HSP_PRACTICE_HOLIDAYS': ''}):
+            for as_of, expected in [('2027-01-04', 1), ('2027-01-05', 0)]:
+                with self.subTest(as_of=as_of):
+                    data = teacher_progress.build(self.repo, teacher, {'period': ['day'], 'date': [as_of]})
+                    row = next(row for row in data['students'] if row['id'] == student['id'])
+                    self.assertEqual(expected, row['streak'])
 
     def test_historical_progress_uses_only_evidence_available_on_each_day(self):
         teacher = dict(self.c.execute("select * from users where id='user-teacher-li'").fetchone())

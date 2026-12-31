@@ -11,10 +11,11 @@ from urllib.parse import quote
 from .errors import InvalidRequest, PermissionDenied
 from .repository import loads
 from . import daily, learning
+from .practice_streak import count_streak
 from .question_content import snapshot_contents_bulk
 from .question_types import BANK_TYPES
 
-ASSET_VERSION = '20261207-teacher-supervision-v2'
+ASSET_VERSION = '20261231-teacher-supervision-v2'
 MAJOR_KINDS = daily.MAJOR_KINDS
 
 
@@ -554,11 +555,7 @@ def build(repo, user, params=None):
                 'source': '相似题复测',
             })
 
-        streak_day = as_of if as_of in activity_dates else as_of - timedelta(days=1)
-        streak_count = 0
-        while streak_day in activity_dates:
-            streak_count += 1
-            streak_day -= timedelta(days=1)
+        streak_count = count_streak(activity_dates, as_of)
 
         # Daily breakdown for the 7-day week grid.
         events_by_day = defaultdict(list)

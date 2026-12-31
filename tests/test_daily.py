@@ -1,6 +1,7 @@
 import json
+import os
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 from highschoolphysics import daily, learning, learning_views, student_learning
@@ -54,6 +55,7 @@ class DailyTaskTests(unittest.TestCase):
         self.assertIn('app?module=today', page)
         self.assertIn('back=today', page)
         self.assertIn('同班', page)
+        self.assertIn('周末及假期不中断', page)
         row = self.c.execute('select items_json from student_daily_plans where student_id=?', (self.user['id'],)).fetchone()
         self.assertEqual({'choice': ['wq-assess-week-1-stu-1001-q-newton-1'], 'major': []}, json.loads(row[0]))
         learning_views.student(self.repo, self.user, {})
@@ -81,6 +83,43 @@ class DailyTaskTests(unittest.TestCase):
         self.assertNotIn('daily-progress', page)
         self.assertNotIn('daily-stats', page)
         self.assertNotIn('0 / 0', page)
+
+    def test_streak_counts_answer_days_and_bridges_weekends_and_national_holidays(self):
+        cases = [
+            ('2026-12-10', ['2026-12-09', '2026-12-10'], 2),
+            ('2026-12-14', ['2026-12-11'], 1),
+            ('2026-12-14', ['2026-12-11', '2026-12-13', '2026-12-14'], 3),
+            ('2026-12-15', ['2026-12-11'], 0),
+            ('2026-12-15', ['2026-12-11', '2026-12-15'], 1),
+            ('2027-01-04', ['2026-12-31', '2027-01-04'], 2),
+            ('2027-02-15', ['2027-02-04', '2027-02-09', '2027-02-15'], 3),
+            ('2026-10-08', ['2026-09-30'], 1),
+            ('2025-10-09', ['2025-09-30', '2025-10-09'], 2),
+            ('2027-06-10', ['2027-06-08'], 1),
+            ('2027-09-16', ['2027-09-14'], 1),
+            ('2026-01-05', ['2025-12-31'], 1),  # 调休上班的周日仍可跳过。
+            ('2027-02-07', [], 0),
+            ('2027-02-07', ['2027-02-07'], 1),
+            ('2027-02-07', ['2027-02-08'], 0),
+            ('0001-01-01', ['0001-01-01'], 1),
+        ]
+        with patch.dict(os.environ, {'HSP_PRACTICE_HOLIDAYS': ''}):
+            for as_of, submissions, expected in cases:
+                with self.subTest(as_of=as_of, submissions=submissions), \
+                        patch.object(daily, 'today', return_value=date.fromisoformat(as_of)), \
+                        patch.object(daily, '_activity_dates', return_value={date.fromisoformat(s) for s in submissions}):
+                    self.assertEqual(expected, daily.streak(self.c, self.user['id']))
+
+    def test_streak_accepts_configured_school_holidays(self):
+        self.redo_correct(0)
+        uid = self.other['id']
+        self.c.execute("update redo_attempts set submitted_at='2027-01-18T12:00:00+08:00' where student_id=?", (uid,))
+        self.c.commit()
+        with patch.object(daily, 'today', return_value=date(2027, 1, 25)):
+            with patch.dict(os.environ, {'HSP_PRACTICE_HOLIDAYS': 'invalid,2027-01-22..2027-01-19'}):
+                self.assertEqual(0, daily.streak(self.c, uid))
+            with patch.dict(os.environ, {'HSP_PRACTICE_HOLIDAYS': '2027-01-19, 2027-01-20..2027-01-22,invalid'}):
+                self.assertEqual(1, daily.streak(self.c, uid))
 
     def test_daily_size_uses_class_setting_and_defaults_to_three(self):
         pol = learning.class_policy(self.c, self.user['class_id'])
